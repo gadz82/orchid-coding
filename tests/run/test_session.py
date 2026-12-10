@@ -25,6 +25,8 @@ from orchid_coding.run import (
     CodingTaskSpec,
     DeadlineExceeded,
     OrchidCodingRun,
+    PauseRequested,
+    RunCancelled,
     RunContext,
     RunExecutionError,
     RunNotResumableError,
@@ -68,6 +70,7 @@ class FakeStore(OrchidCodingStore):
         self.fail_update_task_at: int | None = None
         self.fail_carrier_write = False
         self.fail_run_status: str | None = None
+        self.fail_decision = False
         self.carrier_written = False
         self.carrier_before_terminal: bool | None = None
 
@@ -198,6 +201,9 @@ class FakeStore(OrchidCodingStore):
 
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
         self.calls.append("record_decision")
+        if self.fail_decision:
+            self.fail_decision = False
+            raise RuntimeError("decisions table unavailable")
         self.decisions.append(decision)
         return decision
 
@@ -205,14 +211,28 @@ class FakeStore(OrchidCodingStore):
         self.calls.append("list_decisions")
         return [decision for decision in self.decisions if decision.run_id == run_id]
 
+    async def mark_resume_requested(self, approval_id: str, *, at: str) -> bool:
+        self.calls.append("mark_resume_requested")
+        approval = self.approvals.get(approval_id)
+        if approval is None or approval.decided_at is None:
+            return False
+        self.approvals[approval_id] = replace(approval, resume_requested_at=at)
+        return True
+
+    async def find_unresumed_approvals(self) -> list[CodingApproval]:
+        self.calls.append("find_unresumed_approvals")
+        return [
+            approval
+            for approval in self.approvals.values()
+            if approval.decided_at is not None and approval.resume_requested_at is None
+        ]
+
 
 _UNUSED_STORE_METHODS = (
     "list_runs",
     "record_edit",
     "list_edits",
     "list_approvals",
-    "mark_resume_requested",
-    "find_unresumed_approvals",
     "record_usage",
     "usage_windows",
     "record_context_manifest",
@@ -338,6 +358,16 @@ class FailingPlanner:
         raise RuntimeError("planner exploded")
 
 
+class RaisingPlanner:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.calls = 0
+
+    async def plan(self, context: RunContext) -> list[CodingTaskSpec]:
+        self.calls += 1
+        raise self.error
+
+
 class FakeBudget:
     def __init__(self) -> None:
         self.exhausted = False
@@ -417,6 +447,18 @@ def seed_started_task(store: FakeStore, *, sequence: int = 1, goal: str = "seede
         .plan(at=NOW)
         .begin_attempt(started_at=NOW)
     )
+    store.tasks[task.id] = task.to_store()
+    return task
+
+
+def seed_planned_task(store: FakeStore, *, sequence: int = 1, goal: str = "seeded task") -> RunTask:
+    task = RunTask.create(
+        task_id=f"{RUN_ID}-task-{sequence:03d}",
+        run_id=RUN_ID,
+        sequence=sequence,
+        goal=goal,
+        created_at=NOW,
+    ).plan(at=NOW)
     store.tasks[task.id] = task.to_store()
     return task
 
@@ -922,7 +964,7 @@ async def test_a_planner_failure_cleans_up_and_persists_the_detail() -> None:
     stored = await run.status()
     assert stored.status == "failed"
     assert stored.tasks == ()
-    assert "planner exploded" in (stored.detail or "")
+    assert stored.detail == "RuntimeError: planner exploded"
 
 
 async def test_a_deadline_on_the_last_task_still_completes() -> None:
@@ -1122,6 +1164,254 @@ async def test_status_maps_a_cancelled_stored_run_to_aborted() -> None:
     status = await make_run(store, FakeWorkspace(), FakeExecutor()).status()
 
     assert status.status == "aborted"
+
+
+async def test_cancel_during_the_last_committed_task_still_completes() -> None:
+    store = FakeStore()
+    executor = FakeExecutor()
+    run = make_run(store, FakeWorkspace(), executor)
+
+    async def cancel_on_last(task: RunTask) -> None:
+        if task.id == TASK_2:
+            await run.cancel()
+
+    executor.on_execute = cancel_on_last
+
+    result = await run.start(tasks=[spec("one"), spec("two")])
+
+    assert result.status == "completed"
+    assert [task.status for task in result.tasks] == ["committed", "committed"]
+    assert store.runs[RUN_ID].status == "completed"
+
+
+async def test_cancel_on_a_planning_run_fails_it_and_blocks_resume() -> None:
+    store = FakeStore()
+    seed_run(store, status="planning")
+    seed_planned_task(store)
+    run = make_run(store, FakeWorkspace(), FakeExecutor())
+
+    await run.cancel()
+    stored = await run.status()
+
+    assert stored.status == "failed"
+    assert stored.detail == "planning interrupted; plan incomplete"
+    assert [task.status for task in stored.tasks] == ["planned"]
+    with pytest.raises(RunNotResumableError):
+        await make_run(store, FakeWorkspace(), FakeExecutor()).resume()
+
+
+async def test_cancel_wins_over_a_paused_task_outcome() -> None:
+    store = FakeStore()
+    executor = FakeExecutor({TASK_1: TaskOutcome.paused(approval_id="approval-1", detail="needs approval")})
+    run = make_run(store, FakeWorkspace(), executor)
+
+    async def cancel_then_pause(task: RunTask) -> None:
+        await run.cancel()
+
+    executor.on_execute = cancel_then_pause
+
+    result = await run.start(tasks=[spec("one"), spec("two")])
+
+    assert result.status == "aborted"
+    assert result.approval_id is None
+    assert result.detail == "run cancelled"
+    assert result.tasks[0].status == "editing"
+    assert result.tasks[0].last_attempt.status == "cancelled"
+    assert result.tasks[1].status == "planned"
+    stored = await make_run(store, FakeWorkspace(), FakeExecutor()).status()
+    assert stored.status == "aborted"
+    assert stored.approval_id is None
+
+
+async def test_cancel_wins_over_a_failed_task_outcome() -> None:
+    store = FakeStore()
+    executor = FakeExecutor({TASK_1: TaskOutcome.failed(detail="implementation failed")})
+    run = make_run(store, FakeWorkspace(), executor)
+
+    async def cancel_then_fail(task: RunTask) -> None:
+        await run.cancel()
+
+    executor.on_execute = cancel_then_fail
+
+    result = await run.start(tasks=[spec("one"), spec("two")])
+
+    assert result.status == "aborted"
+    assert result.approval_id is None
+    assert result.detail == "run cancelled"
+    assert result.tasks[0].last_attempt.status == "failed"
+    assert result.tasks[1].status == "planned"
+
+
+async def test_cancel_wins_over_a_pause_signal() -> None:
+    store = FakeStore()
+    executor = FakeExecutor({TASK_1: PauseRequested("need a human decision")})
+    run = make_run(store, FakeWorkspace(), executor)
+
+    async def cancel_then_pause(task: RunTask) -> None:
+        await run.cancel()
+
+    executor.on_execute = cancel_then_pause
+
+    result = await run.start(tasks=[spec("one"), spec("two")])
+
+    assert result.status == "aborted"
+    assert result.approval_id is None
+    assert result.detail == "run cancelled"
+    assert result.tasks[0].last_attempt.status == "cancelled"
+
+
+async def test_cancel_restores_the_stored_request_before_persisting() -> None:
+    original = CodingTaskSpec(
+        goal="original goal",
+        acceptance=("pytest",),
+        target_paths=("src/app.py",),
+        constraints=("no new dependency",),
+    )
+    store = FakeStore()
+    first_executor = FakeExecutor({TASK_1: TaskOutcome.paused(detail="needs approval")})
+    await make_run(store, FakeWorkspace(), first_executor, request=original).start(tasks=[spec("one")])
+
+    run = make_run(store, FakeWorkspace(), FakeExecutor(), request=CodingTaskSpec(goal="fallback goal"))
+    await run.cancel()
+
+    raw = store.tasks[TASK_1].payload
+    assert raw["request"]["goal"] == "original goal"
+    assert raw["request"]["constraints"] == ["no new dependency"]
+    assert (await run.status()).status == "aborted"
+
+
+async def test_abort_marks_the_pending_approval_resume_requested() -> None:
+    store = FakeStore()
+    seed_run(store, status="paused")
+    seed_started_task(store)
+    approval = seed_approval(store)
+
+    await make_run(store, FakeWorkspace(), FakeExecutor()).cancel()
+
+    resolved = store.approvals[approval.id]
+    assert resolved.decision == "aborted"
+    assert resolved.resume_requested_at is not None
+    assert await store.find_unresumed_approvals() == []
+
+
+async def test_a_partial_run_invalidates_a_pending_approval() -> None:
+    store = FakeStore()
+    first_executor = FakeExecutor({TASK_1: TaskOutcome.paused(detail="needs approval")})
+    await make_run(store, FakeWorkspace(), first_executor).start(tasks=[spec("one"), spec("two")])
+    approval = seed_approval(store)
+
+    second_executor = FakeExecutor({TASK_1: TaskOutcome.failed(detail="implementation failed")})
+    resumed = await make_run(store, FakeWorkspace(), second_executor).resume()
+
+    assert resumed.status == "failed"
+    resolved = store.approvals[approval.id]
+    assert resolved.decision == "aborted"
+    assert resolved.resume_requested_at is not None
+    assert await store.find_unresumed_approvals() == []
+
+
+async def test_start_cancellation_during_planning_fails_the_run() -> None:
+    store = FakeStore()
+    workspace = FakeWorkspace()
+    executor = FakeExecutor()
+    planner = RaisingPlanner(asyncio.CancelledError("cancelled while planning"))
+    run = make_run(store, workspace, executor, planner=planner)
+
+    with pytest.raises(asyncio.CancelledError):
+        await run.start()
+
+    assert store.runs[RUN_ID].status == "failed"
+    assert workspace.disposed and workspace.disposed[0].run_id == RUN_ID
+    assert executor.disposed == 1
+    stored = await run.status()
+    assert stored.status == "failed"
+    assert "planning cancelled" in (stored.detail or "")
+    with pytest.raises(RunNotResumableError):
+        await make_run(store, FakeWorkspace(), FakeExecutor()).resume()
+
+
+async def test_a_task_bearing_run_survives_a_decision_write_failure() -> None:
+    store = FakeStore()
+    store.fail_decision = True
+    run = make_run(store, FakeWorkspace(), FakeExecutor())
+
+    result = await run.start(tasks=[spec("one")])
+
+    assert result.status == "completed"
+    assert "outcome decision failed" in (result.detail or "")
+    assert store.runs[RUN_ID].status == "completed"
+    stored = await run.status()
+    assert stored.status == "completed"
+    assert "outcome decision failed" in (stored.detail or "")
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (PauseRequested("need a human decision"), "paused"),
+        (RunCancelled("run cancelled"), "aborted"),
+        (DeadlineExceeded("deadline reached"), "aborted"),
+    ],
+)
+async def test_planner_control_signals_map_to_pause_or_abort(error: BaseException, expected: str) -> None:
+    store = FakeStore()
+    workspace = FakeWorkspace()
+    executor = FakeExecutor()
+    planner = RaisingPlanner(error)
+    run = make_run(store, workspace, executor, planner=planner)
+
+    result = await run.start()
+
+    assert result.status == expected
+    assert result.detail == str(error)
+    assert store.runs[RUN_ID].status == expected
+    if expected == "aborted":
+        assert workspace.disposed
+        assert executor.disposed == 1
+    else:
+        assert workspace.disposed == []
+        assert executor.disposed == 1
+    assert (await run.status()).status == expected
+
+
+async def test_executor_reserved_payload_keys_are_not_persisted() -> None:
+    store = FakeStore()
+    executor = FakeExecutor(
+        {
+            TASK_1: TaskOutcome.committed(
+                payload={
+                    "run": {"bad": True},
+                    "task": "bad",
+                    "attempts": "bad",
+                    "request": {"goal": "evil"},
+                    "keep": 1,
+                }
+            )
+        }
+    )
+    run = make_run(store, FakeWorkspace(), executor)
+
+    await run.start(tasks=[spec("one")])
+
+    raw = store.tasks[TASK_1].payload
+    assert raw["keep"] == 1
+    assert raw["task"] == {"constraints": [], "depends_on": []}
+    assert isinstance(raw["attempts"], list)
+    assert raw["request"]["goal"] == "Add pagination"
+    assert "bad" not in raw["run"]
+    read = await run.status()
+    assert read.tasks[0].payload == {"keep": 1}
+
+
+async def test_status_exposes_planning_distinctly() -> None:
+    store = FakeStore()
+    seed_run(store, status="planning")
+    seed_planned_task(store)
+
+    status = await make_run(store, FakeWorkspace(), FakeExecutor()).status()
+
+    assert status.status == "planning"
+    assert [task.status for task in status.tasks] == ["planned"]
 
 
 def test_a_finished_attempt_cannot_precede_its_start() -> None:

@@ -64,7 +64,7 @@ __all__ = [
 ]
 
 RunOutcome = Literal["completed", "partial", "failed", "aborted", "paused"]
-RunStatus = Literal["running", "completed", "partial", "failed", "aborted", "paused"]
+RunStatus = Literal["planning", "running", "completed", "partial", "failed", "aborted", "paused"]
 _RUN_OUTCOMES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "paused"})
 _STORED_RUN_STATUSES: frozenset[str] = frozenset({*_RUN_OUTCOMES, "pending", "planning", "running", "cancelled"})
 _CANCEL_NOOP_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
@@ -272,9 +272,9 @@ class TaskPlanner(Protocol):
 class CodingRunResult:
     """The run's public result.
 
-    ``status`` is a terminal outcome after ``start``/``resume``; ``running`` is
-    only reported by a concurrent ``status()`` read. The public terminal
-    vocabulary is ``completed | partial | failed | aborted | paused``.
+    ``status`` is a terminal outcome after ``start``/``resume``; ``planning``
+    and ``running`` are reported by a concurrent ``status()`` read. The public
+    terminal vocabulary is ``completed | partial | failed | aborted | paused``.
     """
 
     run_id: str
@@ -421,11 +421,65 @@ class OrchidCodingRun:
             run = await self._store.update_run(self._run_id, at=_iso(self._now()), status="running")
             persisted = run
         except asyncio.CancelledError:
+            cleanup = asyncio.create_task(
+                self._abandon_start(persisted, workspace, RunStateError("planning cancelled"))
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                pass
             raise
+        except PauseRequested as exc:
+            return await self._planning_outcome(
+                "paused",
+                exc.reason,
+                persisted,
+                workspace,
+                approval_id=exc.approval_id,
+            )
+        except (RunCancelled, DeadlineExceeded) as exc:
+            return await self._planning_outcome("aborted", str(exc), persisted, workspace, cleanup=True)
         except Exception as exc:
             await self._abandon_start(persisted, workspace, exc)
             raise
         return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
+
+    async def _planning_outcome(
+        self,
+        status: RunOutcome,
+        detail: str,
+        run: CodingRun | None,
+        workspace: OrchidWorkspace,
+        *,
+        approval_id: str | None = None,
+        cleanup: bool = False,
+    ) -> CodingRunResult:
+        if run is None:
+            await self._dispose_executor()
+            await self._dispose_workspace(workspace)
+            raise RunStateError("the run row was not created before planning stopped")
+        dispose_error = await self._dispose_executor()
+        if dispose_error is not None:
+            detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
+        if cleanup:
+            workspace_error = await self._dispose_workspace(workspace)
+            if workspace_error is not None:
+                detail = _join_detail(detail, f"workspace disposal failed: {workspace_error}")
+        stored = await self._store.list_tasks(self._run_id)
+        tasks: tuple[RunTask, ...] = ()
+        try:
+            tasks = tuple(RunTask.from_stored(task) for task in stored)
+        except Exception:  # noqa: BLE001 - the planning outcome is more important than a malformed partial plan
+            tasks = ()
+        if tasks and status != "failed":
+            # A partial plan must never become resumable through a pause or abort.
+            status = "failed"
+            detail = _join_detail("planning interrupted; plan incomplete", detail)
+        state = _StoredRunState(detail=detail, approval_id=approval_id if status == "paused" else None)
+        state = await self._persist_outcome(status, state, tasks, self._now())
+        budget, budget_error = await self._budget_snapshot()
+        state = replace(state, detail=_join_detail(state.detail, budget_error))
+        return self._result(status, tasks, state, budget, run)
 
     async def resume(
         self,
@@ -438,7 +492,9 @@ class OrchidCodingRun:
         The deadline restarts for this attempt. A plan whose creation did not
         finish is rejected rather than treated as complete, and a stored plan is
         validated before the run is marked running. The creation ``max_tasks``
-        is not re-enforced on an existing plan.
+        is not re-enforced on an existing plan. A failed task or a failed run is
+        not retried: failed work is unresumable so the operator can inspect it
+        instead of silently replaying it.
         """
 
         run = await self._store.get_run(self._run_id)
@@ -500,15 +556,12 @@ class OrchidCodingRun:
             raise RunNotFoundError(f"coding run {self._run_id} was not found")
         if run.status in _CANCEL_NOOP_STATUSES:
             return
-        handle = self._workspace_handle
-        detail = "run cancelled"
-        if handle is None:
-            try:
-                handle = await asyncio.to_thread(self._workspace.load, run)
-            except Exception as exc:  # noqa: BLE001 - cancellation must be recorded even when reattach fails
-                detail = _join_detail(detail, f"workspace unavailable: {exc}")
+        stored = await self._store.list_tasks(self._run_id)
+        request = _request_from_stored(stored)
+        if request is not None:
+            self._spec = request
         now = self._now()
-        tasks = tuple(RunTask.from_stored(task) for task in await self._store.list_tasks(self._run_id))
+        tasks = tuple(RunTask.from_stored(task) for task in stored)
         updated: list[RunTask] = []
         for task in tasks:
             if (
@@ -519,6 +572,23 @@ class OrchidCodingRun:
                 task = task.cancel_attempt(at=now, detail="run cancelled")
                 await self._save_task(task)
             updated.append(task)
+        if run.status in {"pending", "planning"}:
+            # An interrupted plan is not resumable: the task count is unknown and resume
+            # cannot distinguish a complete plan from a partial one.
+            await self._persist_outcome(
+                "failed",
+                _StoredRunState(detail="planning interrupted; plan incomplete"),
+                updated,
+                now,
+            )
+            return
+        handle = self._workspace_handle
+        detail = "run cancelled"
+        if handle is None:
+            try:
+                handle = await asyncio.to_thread(self._workspace.load, run)
+            except Exception as exc:  # noqa: BLE001 - cancellation must be recorded even when reattach fails
+                detail = _join_detail(detail, f"workspace unavailable: {exc}")
         snapshot, snapshot_error = await self._snapshot(handle)
         detail = _join_detail(detail, snapshot_error)
         state = self._state_from_snapshot(snapshot, updated, detail=detail)
@@ -545,7 +615,7 @@ class OrchidCodingRun:
             tasks = ()
             detail = f"stored task invalid: {exc}"
         status = _as_run_status(run.status)
-        if status == "running":
+        if status in {"planning", "running"}:
             state = _StoredRunState(last_committed_task_id=_last_committed(tasks))
         else:
             state = _read_run_state(stored)
@@ -660,10 +730,14 @@ class OrchidCodingRun:
                         if not isinstance(outcome, TaskOutcome):
                             raise TypeError(f"executor returned {type(outcome).__name__}, expected TaskOutcome")
                     except PauseRequested as exc:
-                        task = task.pause(at=self._now(), detail=exc.reason)
+                        if self._cancellation.cancelled:
+                            task = task.cancel_attempt(at=self._now(), detail="run cancelled")
+                            stop, detail, approval_id = "cancelled", "run cancelled", None
+                        else:
+                            task = task.pause(at=self._now(), detail=exc.reason)
+                            stop, detail, approval_id = "paused", exc.reason, exc.approval_id
                         state[task.id] = task
                         await self._save_task(task)
-                        stop, detail, approval_id = "paused", exc.reason, exc.approval_id
                         current = None
                         break
                     except RunCancelled:
@@ -707,18 +781,25 @@ class OrchidCodingRun:
                             verifier_verdict=outcome.verifier_verdict,
                             payload=outcome.payload,
                         )
-                        stop = "failed"
-                        detail = outcome.detail or f"task {task.id} failed"
+                        if self._cancellation.cancelled:
+                            stop, detail, approval_id = "cancelled", "run cancelled", None
+                        else:
+                            stop = "failed"
+                            detail = outcome.detail or f"task {task.id} failed"
                     else:
-                        task = task.pause(
-                            at=now,
-                            detail=outcome.detail,
-                            verifier_verdict=outcome.verifier_verdict,
-                            payload=outcome.payload,
-                        )
-                        stop = "paused"
-                        detail = outcome.detail
-                        approval_id = outcome.approval_id
+                        if self._cancellation.cancelled:
+                            task = task.cancel_attempt(at=now, detail="run cancelled")
+                            stop, detail, approval_id = "cancelled", "run cancelled", None
+                        else:
+                            task = task.pause(
+                                at=now,
+                                detail=outcome.detail,
+                                verifier_verdict=outcome.verifier_verdict,
+                                payload=outcome.payload,
+                            )
+                            stop = "paused"
+                            detail = outcome.detail
+                            approval_id = outcome.approval_id
                     current = None
                     state[task.id] = task
                     await self._save_task(task)
@@ -763,7 +844,7 @@ class OrchidCodingRun:
             if stop in {"cancelled", "deadline"}:
                 approval_id = None
             stored_state = self._state_from_snapshot(snapshot, final_tasks, detail=detail, approval_id=approval_id)
-            await self._persist_outcome(status, stored_state, final_tasks, self._now())
+            stored_state = await self._persist_outcome(status, stored_state, final_tasks, self._now())
             budget, budget_error = await self._budget_snapshot()
             if budget_error is not None:
                 stored_state = replace(stored_state, detail=_join_detail(stored_state.detail, budget_error))
@@ -851,23 +932,39 @@ class OrchidCodingRun:
         state: _StoredRunState,
         tasks: Sequence[RunTask],
         at: datetime,
-    ) -> None:
+    ) -> _StoredRunState:
         stamp = _iso(at)
-        if status == "aborted":
+        if status in {"aborted", "failed", "partial"}:
             approval_error = await self._invalidate_pending_approval(at)
             state = replace(state, detail=_join_detail(state.detail, approval_error))
         # Carrier (or outcome decision) first: the run row must never claim a
         # terminal state before its durable payload exists.
+        carrier: RunTask | None = None
         if tasks:
             carrier = max(tasks, key=lambda task: task.sequence)
             payload = self._payload_for_store(carrier)
             payload[_RESERVED_RUN_STATE] = state.as_dict()
             await self._store.update_task(carrier.id, at=stamp, payload=payload)
-        await self._record_outcome_decision(status, state, at)
+        decision_error: str | None = None
+        try:
+            await self._record_outcome_decision(status, state, at)
+        except Exception as exc:  # the decision is secondary when a carrier exists
+            if carrier is None:
+                raise
+            decision_error = f"outcome decision failed: {exc}"
+        if decision_error is not None and carrier is not None:
+            state = replace(state, detail=_join_detail(state.detail, decision_error))
+            payload = self._payload_for_store(carrier)
+            payload[_RESERVED_RUN_STATE] = state.as_dict()
+            try:
+                await self._store.update_task(carrier.id, at=stamp, payload=payload)
+            except Exception:  # noqa: BLE001, S110 - the run row still has to move
+                pass
         changes: dict[str, Any] = {"status": status, "finished_at": stamp}
         if state.head_sha is not None:
             changes["head_sha"] = state.head_sha
         await self._store.update_run(self._run_id, at=stamp, **changes)
+        return state
 
     async def _record_outcome_decision(self, status: RunOutcome, state: _StoredRunState, at: datetime) -> None:
         payload = {"status": status, **state.as_dict()}
@@ -899,7 +996,15 @@ class OrchidCodingRun:
         try:
             pending = await self._store.get_pending_approval(self._run_id)
             if pending is not None:
-                await self._store.decide_approval(pending.id, "aborted", at=_iso(at), feedback="run aborted")
+                outcome = await self._store.decide_approval(
+                    pending.id,
+                    "aborted",
+                    at=_iso(at),
+                    feedback="run aborted",
+                )
+                if outcome != "not_found":
+                    # A concurrent decision must not be replayed by P-016 either.
+                    await self._store.mark_resume_requested(pending.id, at=_iso(at))
         except Exception as exc:  # noqa: BLE001 - an approval failure cannot block the abort
             return f"approval invalidation failed: {exc}"
         return None
@@ -907,9 +1012,11 @@ class OrchidCodingRun:
     async def _abandon_start(self, run: CodingRun | None, workspace: OrchidWorkspace, error: BaseException) -> None:
         detail = f"{type(error).__name__}: {error}"
         dispose_error = await self._dispose_executor()
-        detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
+        if dispose_error is not None:
+            detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
         workspace_error = await self._dispose_workspace(workspace)
-        detail = _join_detail(detail, f"workspace disposal failed: {workspace_error}")
+        if workspace_error is not None:
+            detail = _join_detail(detail, f"workspace disposal failed: {workspace_error}")
         if run is None:
             return
         tasks: tuple[RunTask, ...] = ()
@@ -1097,7 +1204,7 @@ def _as_run_status(value: str) -> RunStatus:
     if value == "cancelled":
         return "aborted"
     if value in {"pending", "planning"}:
-        return "running"
+        return "planning"
     if value == "running":
         return "running"
     if value in _RUN_OUTCOMES:

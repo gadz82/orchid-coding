@@ -418,7 +418,7 @@ class RunTask:
         )
 
     def payload_for_store(self) -> dict[str, Any]:
-        payload = dict(self.payload)
+        payload = {key: value for key, value in self.payload.items() if key not in _RESERVED_PAYLOAD_KEYS}
         payload["task"] = {"constraints": list(self.constraints), "depends_on": list(self.depends_on)}
         payload["attempts"] = [attempt.as_dict() for attempt in self.attempts]
         return payload
