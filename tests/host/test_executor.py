@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -25,6 +28,7 @@ from orchid_coding.host import (
     HostToolTimeoutError,
     HostToolUnavailableError,
 )
+from orchid_coding.host.executor import _terminate
 from orchid_coding.store import CodingRun, OrchidSQLiteCodingStore
 
 NOW = "2026-01-01T00:00:00+00:00"
@@ -61,6 +65,47 @@ def make_tool(executable: Path, **overrides: object) -> HostTool:
     }
     data.update(overrides)
     return HostTool(**data)  # type: ignore[arg-type]
+
+
+async def wait_for_file(path: Path, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"file {path} was not created within {timeout:g}s")
+        await asyncio.sleep(0.01)
+
+
+def pid_exists(pid: int) -> bool:
+    completed = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "pid="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return bool(completed.stdout.strip())
+
+
+async def wait_for_pid_gone(pid: int, *, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while pid_exists(pid):
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+def kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def captured_pid(stdout: str, label: str) -> int:
+    for line in stdout.splitlines():
+        if line.startswith(f"{label}="):
+            return int(line.removeprefix(f"{label}="))
+    raise AssertionError(f"no {label}= pid in stdout: {stdout!r}")
 
 
 @pytest_asyncio.fixture
@@ -155,6 +200,61 @@ async def test_executes_without_a_shell_and_captures_both_streams(
     recorded = json.dumps({"argv": list(row.argv), "cwd": row.cwd, "tool": row.tool})
     assert "s3cr3t" not in recorded
     assert "sk-provider" not in recorded
+
+
+async def test_shell_syntax_stays_a_literal_argument_and_creates_no_file(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(
+        bin_dir,
+        body=("import sys\nprint(f'count={len(sys.argv) - 1}')\nfor argument in sys.argv[1:]:\n    print(argument)\n"),
+    )
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(executable)], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+    marker = tmp_path / "shell-marker"
+    semicolon = f"; touch {marker}"
+    substitution = f"$(touch {marker})"
+
+    result = await executor.execute(["probe", semicolon, substitution])
+
+    assert result.stdout.splitlines() == ["count=2", semicolon, substitution]
+    assert not marker.exists()
+    assert len(await store.list_host_tool_invocations("run-1")) == 1
+
+
+async def test_output_is_capped_per_stream_with_a_middle_marker(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(
+        bin_dir,
+        body=("import sys\nsys.stdout.write('x' * 300_000)\nsys.stderr.write('y' * 300_000)\n"),
+    )
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(executable)], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+
+    result = await executor.execute(["probe"])
+
+    assert result.truncated is True
+    assert len(result.stdout) <= 200_000
+    assert len(result.stderr) <= 200_000
+    assert "elided" in result.stdout
+    assert "elided" in result.stderr
 
 
 async def test_cwd_repository_runs_at_the_repository_root(
@@ -376,6 +476,69 @@ async def test_a_tool_without_approval_does_not_call_the_hook(
     assert calls == 0
 
 
+async def test_a_changed_binary_is_refused_before_the_approval_hook(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(bin_dir)
+    environment = {"PATH": str(bin_dir)}
+    calls: list[HostToolApprovalRequest] = []
+
+    def hook(request: HostToolApprovalRequest) -> bool:
+        calls.append(request)
+        return True
+
+    policy = HostToolPolicy([make_tool(executable, requires_approval=True)], environ=environment)
+    executor = executor_for(
+        policy=policy,
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+        approval_hook=hook,
+    )
+
+    with executable.open("ab") as handle:
+        handle.write(b"\n# changed before approval\n")
+
+    with pytest.raises(HostToolHashMismatchError):
+        await executor.execute(["probe"])
+
+    assert calls == []
+    assert await store.list_host_tool_invocations("run-1") == []
+
+
+async def test_an_unsupported_approval_decision_denies(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+    forbidden_spawn: list[tuple[object, ...]],
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    environment = {"PATH": str(bin_dir)}
+    tool = make_tool(make_executable(bin_dir), requires_approval=True)
+
+    def hook(request: HostToolApprovalRequest) -> str:
+        return "yes"
+
+    executor = executor_for(
+        policy=HostToolPolicy([tool], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+        approval_hook=hook,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(HostToolApprovalDeniedError) as excinfo:
+        await executor.execute(["probe"])
+
+    assert "str" in str(excinfo.value)
+    assert "not bool or HostToolApproval" in str(excinfo.value)
+    assert forbidden_spawn == []
+    assert await store.list_host_tool_invocations("run-1") == []
+
+
 async def test_a_changed_binary_is_disabled_at_first_use(
     tmp_path: Path,
     store: OrchidSQLiteCodingStore,
@@ -401,13 +564,54 @@ async def test_a_changed_binary_is_disabled_at_first_use(
     assert await store.list_host_tool_invocations("run-1") == []
 
 
-async def test_cancelling_the_call_kills_the_host_process(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups are required")
+async def test_terminate_kills_the_group_after_the_leader_was_reaped(tmp_path: Path) -> None:
+    leader = tmp_path / "leader.py"
+    leader.write_text(
+        "import subprocess\n"
+        "import sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "print(child.pid, flush=True)\n",
+        encoding="utf-8",
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(leader),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    child_pid: int | None = None
+    try:
+        assert process.stdout is not None
+        child_pid = int((await process.stdout.readline()).strip())
+        await process.wait()
+        assert process.returncode == 0
+        assert pid_exists(child_pid)
+
+        # _terminate must not rely on returncode: the PID is still the live PGID.
+        _terminate(process)
+
+        assert await wait_for_pid_gone(child_pid)
+    finally:
+        if child_pid is not None:
+            kill_pid(child_pid)
+            await wait_for_pid_gone(child_pid)
+
+
+async def test_cancelling_the_call_kills_the_host_process_and_audits_once(
     tmp_path: Path,
     store: OrchidSQLiteCodingStore,
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    executable = make_executable(bin_dir, body="import time\ntime.sleep(30)\n")
+    ready = tmp_path / "ready"
+    executable = make_executable(
+        bin_dir,
+        body=(
+            "import pathlib\nimport sys\nimport time\npathlib.Path(sys.argv[1]).write_text('ready')\ntime.sleep(30)\n"
+        ),
+    )
     environment = {"PATH": str(bin_dir)}
     executor = executor_for(
         policy=HostToolPolicy([make_tool(executable, timeout_seconds=60)], environ=environment),
@@ -416,14 +620,18 @@ async def test_cancelling_the_call_kills_the_host_process(
         environment=environment,
     )
 
-    task = asyncio.create_task(executor.execute(["probe"]))
-    await asyncio.sleep(0.25)
+    task = asyncio.create_task(executor.execute(["probe", str(ready)]))
+    await wait_for_file(ready)
     started = time.monotonic()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
     assert time.monotonic() - started < 5
+    rows = await store.list_host_tool_invocations("run-1")
+    assert len(rows) == 1
+    assert rows[0].exit_code == -9
+    assert rows[0].duration_ms is not None and rows[0].duration_ms >= 0
 
 
 async def test_a_timeout_terminates_the_process_and_still_writes_the_audit_row(
@@ -450,13 +658,162 @@ async def test_a_timeout_terminates_the_process_and_still_writes_the_audit_row(
     error = excinfo.value
     assert error.timeout_seconds == 1.0
     assert error.result.timed_out is True
+    assert error.result.exit_code == -9
     assert error.result.duration_ms >= 900
     assert elapsed < 10
 
     rows = await store.list_host_tool_invocations("run-1")
     assert len(rows) == 1
-    assert rows[0].exit_code == error.result.exit_code
+    assert rows[0].exit_code == -9
     assert rows[0].duration_ms == error.result.duration_ms
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups are required")
+async def test_a_same_group_background_child_dies_with_the_timed_out_tool(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(
+        bin_dir,
+        body=(
+            "import subprocess\nimport sys\nimport time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(f'child={child.pid}', flush=True)\n"
+            "time.sleep(30)\n"
+        ),
+    )
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(executable, timeout_seconds=1)], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+
+    with pytest.raises(HostToolTimeoutError) as excinfo:
+        await executor.execute(["probe"])
+
+    child_pid = captured_pid(excinfo.value.result.stdout, "child")
+    assert await wait_for_pid_gone(child_pid)
+    rows = await store.list_host_tool_invocations("run-1")
+    assert len(rows) == 1
+    assert rows[0].exit_code == -9
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sessions are required")
+async def test_a_setsid_child_survives_but_the_drain_is_bounded(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(
+        bin_dir,
+        body=(
+            "import subprocess\nimport sys\nimport time\n"
+            "child = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True\n"
+            ")\n"
+            "print(f'daemon={child.pid}', flush=True)\n"
+            "time.sleep(30)\n"
+        ),
+    )
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(executable, timeout_seconds=1)], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+    daemon_pid: int | None = None
+    started = time.monotonic()
+    try:
+        with pytest.raises(HostToolTimeoutError) as excinfo:
+            await executor.execute(["probe"])
+
+        assert time.monotonic() - started < 6
+        daemon_pid = captured_pid(excinfo.value.result.stdout, "daemon")
+        # setsid escapes the run's process group; the drain must not wait on its pipes.
+        assert pid_exists(daemon_pid)
+        rows = await store.list_host_tool_invocations("run-1")
+        assert len(rows) == 1
+        assert rows[0].exit_code == -9
+    finally:
+        if daemon_pid is not None:
+            kill_pid(daemon_pid)
+            await wait_for_pid_gone(daemon_pid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sessions are required")
+async def test_a_normal_exit_with_a_setsid_child_does_not_wait_for_its_pipes(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(
+        bin_dir,
+        body=(
+            "import subprocess\nimport sys\n"
+            "child = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True\n"
+            ")\n"
+            "print(f'daemon={child.pid}', flush=True)\n"
+        ),
+    )
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(executable)], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+    daemon_pid: int | None = None
+    started = time.monotonic()
+    try:
+        result = await executor.execute(["probe"])
+
+        assert time.monotonic() - started < 3
+        assert result.exit_code == 0
+        daemon_pid = captured_pid(result.stdout, "daemon")
+        assert pid_exists(daemon_pid)
+        rows = await store.list_host_tool_invocations("run-1")
+        assert len(rows) == 1
+        assert rows[0].exit_code == 0
+    finally:
+        if daemon_pid is not None:
+            kill_pid(daemon_pid)
+            await wait_for_pid_gone(daemon_pid)
+
+
+async def test_cwd_is_absolute_even_when_configured_relatively(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(bin_dir, body="import os\nprint(os.getcwd())\n")
+    (tmp_path / "repository").mkdir()
+    (tmp_path / "worktree").mkdir()
+    monkeypatch.chdir(tmp_path)
+    environment = {"PATH": str(bin_dir)}
+    executor = HostToolExecutor(
+        policy=HostToolPolicy([make_tool(executable)], environ=environment),
+        store=store,
+        run_id="run-1",
+        repository="repository",
+        worktree="worktree",
+        environ=environment,
+    )
+
+    result = await executor.execute(["probe"])
+
+    assert Path(result.stdout.strip()).is_absolute()
+    rows = await store.list_host_tool_invocations("run-1")
+    assert rows[0].cwd == str((tmp_path / "repository").resolve())
 
 
 async def test_a_missing_worktree_is_refused_before_spawn(
@@ -509,6 +866,33 @@ async def test_a_spawn_failure_is_a_typed_unavailable_error(
         await executor.execute(["probe"])
 
     assert "could not start" in str(excinfo.value)
+    assert await store.list_host_tool_invocations("run-1") == []
+
+
+async def test_a_spawn_value_error_is_a_typed_unavailable_error(
+    tmp_path: Path,
+    store: OrchidSQLiteCodingStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    environment = {"PATH": str(bin_dir)}
+    executor = executor_for(
+        policy=HostToolPolicy([make_tool(make_executable(bin_dir))], environ=environment),
+        store=store,
+        tmp_path=tmp_path,
+        environment=environment,
+    )
+
+    async def invalid(*args: object, **kwargs: object) -> None:
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", invalid)
+
+    with pytest.raises(HostToolUnavailableError) as excinfo:
+        await executor.execute(["probe"])
+
+    assert "embedded null byte" in str(excinfo.value)
     assert await store.list_host_tool_invocations("run-1") == []
 
 

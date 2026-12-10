@@ -200,10 +200,10 @@ def test_an_undeclared_executable_is_refused(tmp_path: Path) -> None:
     policy = make_policy([make_tool(make_executable(bin_dir))], path=bin_dir)
 
     with pytest.raises(HostToolNotDeclaredError) as excinfo:
-        policy.resolve(["rm", "-rf", str(tmp_path)])
+        policy.resolve(["definitely-not-a-host-tool", "--version"])
 
     assert excinfo.value.code == "host_tool_not_declared"
-    assert excinfo.value.tool == "rm"
+    assert excinfo.value.tool == "definitely-not-a-host-tool"
     assert "coding.host_tools" in str(excinfo.value)
 
 
@@ -236,6 +236,31 @@ def test_empty_blank_or_non_string_argv_is_refused(tmp_path: Path, argv: object)
 
     with pytest.raises(HostToolNotDeclaredError):
         policy.resolve(argv)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("argument", ["nul\x00byte", "line\nbreak", "tab\there", "delete\x7f"])
+def test_nul_and_control_characters_are_refused(tmp_path: Path, argument: str) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    policy = make_policy([make_tool(make_executable(bin_dir))], path=bin_dir)
+
+    with pytest.raises(HostToolNotDeclaredError) as excinfo:
+        policy.resolve(["probe", argument])
+
+    assert "control character" in str(excinfo.value)
+
+
+def test_a_bare_name_requires_path_in_the_supplied_environment(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    policy = HostToolPolicy([make_tool(make_executable(bin_dir))], environ={})
+
+    assert not policy.is_enabled("probe")
+    assert policy.disabled[0].code == "host_tool_unavailable"
+    with pytest.raises(HostToolUnavailableError) as excinfo:
+        policy.resolve(["probe"])
+
+    assert "PATH is not present" in str(excinfo.value)
 
 
 def test_the_leading_arguments_must_match_the_exact_prefix(tmp_path: Path) -> None:
@@ -279,12 +304,40 @@ def test_the_longest_matching_prefix_wins(tmp_path: Path) -> None:
     assert policy.resolve(["probe", "log"]).tool.name == "git"
 
 
+def test_a_disabled_longer_prefix_does_not_fall_back_to_a_shorter_declaration(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = make_executable(bin_dir)
+    generic = make_tool(executable, name="git", prefix=("probe",))
+    specific = make_tool(
+        executable,
+        name="git-status",
+        prefix=("probe", "status"),
+        sha256="2" * 64,
+    )
+    policy = make_policy([generic, specific], path=bin_dir)
+
+    with pytest.raises(HostToolHashMismatchError):
+        policy.resolve(["probe", "status"])
+    # The shorter declaration remains usable for a request it actually admits.
+    assert policy.resolve(["probe", "log"]).tool.name == "git"
+
+
 def test_duplicate_names_between_declarations_are_rejected(tmp_path: Path) -> None:
     executable = make_executable(tmp_path)
     tool = make_tool(executable)
 
     with pytest.raises(ValueError, match="unique"):
         HostToolPolicy([tool, tool], environ={"PATH": str(tmp_path)})
+
+
+def test_duplicate_argv_prefixes_are_rejected(tmp_path: Path) -> None:
+    executable = make_executable(tmp_path)
+    first = make_tool(executable, name="first")
+    second = make_tool(executable, name="second")
+
+    with pytest.raises(ValueError, match="prefixes must be unique"):
+        HostToolPolicy([first, second], environ={"PATH": str(tmp_path)})
 
 
 def test_a_validated_config_entry_becomes_the_value_object(tmp_path: Path) -> None:
@@ -343,6 +396,10 @@ def test_value_object_normalises_lists_and_rejects_invalid_values(tmp_path: Path
     with pytest.raises(ValueError):
         HostTool(name="probe", argv_prefix=(), executable_sha256="0" * 64)
     with pytest.raises(ValueError):
+        HostTool(name="probe", argv_prefix=("probe",), executable_sha256="0" * 63)
+    with pytest.raises(ValueError):
+        HostTool(name="probe", argv_prefix=("probe",), executable_sha256="0" * 64 + "\n")
+    with pytest.raises(ValueError):
         HostTool(name="probe", argv_prefix=("probe",), executable_sha256="not-a-hash")
     with pytest.raises(ValueError):
         HostTool(name="probe", argv_prefix=("probe",), executable_sha256="0" * 64, cwd="elsewhere")
@@ -352,9 +409,22 @@ def test_value_object_normalises_lists_and_rejects_invalid_values(tmp_path: Path
         HostTool(name="probe", argv_prefix=("probe",), executable_sha256="0" * 64, env_allowlist=["1BAD"])
 
 
+def test_a_symlink_loop_is_disabled_rather_than_raising(tmp_path: Path) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    tool = HostTool(name="probe", argv_prefix=("$P017_PROBE",), executable_sha256="0" * 64)
+    policy = HostToolPolicy([tool], environ={"P017_PROBE": str(loop)})
+
+    assert policy.disabled[0].code == "host_tool_unavailable"
+    with pytest.raises(HostToolUnavailableError):
+        policy.resolve(["$P017_PROBE"])
+
+
 def test_an_unreadable_executable_is_disabled(tmp_path: Path) -> None:
     if os.name != "posix":
         pytest.skip("POSIX permission bits are required")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read a 0o000 executable")
     executable = make_executable(tmp_path)
     tool = make_tool(executable)
     executable.chmod(0o000)

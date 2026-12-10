@@ -7,8 +7,10 @@ named in the declaration's ``env_allowlist`` reach the child, so the whole
 environment, and therefore provider keys, never does.
 
 An approval is requested after the policy has verified the binary and before
-the process exists. Every process that starts writes one audit row, including a
-process stopped at its timeout.
+the process exists. Every process that starts writes exactly one audit row,
+including a process stopped at its timeout or by cancellation. Output is read
+incrementally and capped per stream, and a killed process is drained with a
+bounded grace period because a background child can keep the pipes open.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
+from ..sandbox.result import StreamCapture
 from ..store.base import HostToolInvocation, OrchidCodingStore
 from .policy import HostToolCommand, HostToolError, HostToolPolicy, HostToolUnavailableError
 
@@ -38,6 +41,10 @@ __all__ = [
     "HostToolResult",
     "HostToolTimeoutError",
 ]
+
+_MAX_OUTPUT_BYTES = 200_000
+_READ_CHUNK_BYTES = 64 * 1024
+_DRAIN_GRACE_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +116,7 @@ class HostToolResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    truncated: bool = False
 
 
 class HostToolExecutor:
@@ -132,8 +140,9 @@ class HostToolExecutor:
         self._policy = policy
         self._store = store
         self._run_id = run_id
-        self._repository = Path(repository).expanduser()
-        self._worktree = Path(worktree).expanduser()
+        # The audit row and the child's cwd must never depend on the caller's cwd.
+        self._repository = Path(repository).expanduser().resolve()
+        self._worktree = Path(worktree).expanduser().resolve()
         self._environ = dict(policy.environ if environ is None else environ)
         self._approval_hook = approval_hook
 
@@ -142,7 +151,7 @@ class HostToolExecutor:
         return self._policy
 
     async def execute(self, argv: Sequence[str]) -> HostToolResult:
-        """Run one allowlisted argv and append its audit row before returning."""
+        """Run one allowlisted argv and append its audit row exactly once."""
 
         command = self._policy.resolve(argv)
         cwd = self._cwd_for(command)
@@ -159,44 +168,107 @@ class HostToolExecutor:
                 stderr=asyncio.subprocess.PIPE,
                 **_process_options(),
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise HostToolUnavailableError(
                 f"host tool {command.tool.name!r} could not start {command.executable}: {exc}",
                 tool=command.tool.name,
             ) from exc
-        communicate = asyncio.ensure_future(process.communicate())
+
+        stdout_capture = StreamCapture(_MAX_OUTPUT_BYTES)
+        stderr_capture = StreamCapture(_MAX_OUTPUT_BYTES)
+        readers = _start_readers(process, stdout_capture, stderr_capture)
         timed_out = False
+        cancelled = False
+        failure: BaseException | None = None
+        ended = started
         try:
-            stdout, stderr = await asyncio.wait_for(
-                asyncio.shield(communicate),
-                timeout=command.timeout_seconds,
+            try:
+                await asyncio.wait_for(process.wait(), timeout=command.timeout_seconds)
+            except TimeoutError:
+                timed_out = True
+                ended = time.monotonic()
+                _terminate(process)
+            else:
+                ended = time.monotonic()
+        except asyncio.CancelledError as exc:
+            cancelled = True
+            ended = time.monotonic()
+            _terminate(process)
+            failure = exc
+        except Exception as exc:  # noqa: BLE001 - any post-spawn failure must still audit before it propagates
+            ended = time.monotonic()
+            _terminate(process)
+            failure = exc
+        finally:
+            # One completion path for every post-spawn outcome; the shield keeps a
+            # cancellation delivered during a normal wait from skipping the audit.
+            completion = asyncio.ensure_future(
+                self._finish(
+                    process,
+                    readers,
+                    stdout_capture,
+                    stderr_capture,
+                    command,
+                    cwd,
+                    approver,
+                    started,
+                    ended,
+                    timed_out=timed_out,
+                    cancelled=cancelled,
+                    best_effort_record=timed_out or cancelled or failure is not None,
+                )
             )
-        except TimeoutError:
-            timed_out = True
-            _terminate(process)
-            # The shielded task is still draining the pipes; killing the process
-            # group lets it finish without waiting for grandchildren.
-            stdout, stderr = await communicate
-        except asyncio.CancelledError:
-            # A cancelled run must not leave a trusted process running on the host.
-            _terminate(process)
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await communicate
-            raise
-        duration_ms = max(0, round((time.monotonic() - started) * 1000))
+            try:
+                result = await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await completion
+                raise
+        if failure is not None:
+            raise failure
+        if timed_out:
+            raise HostToolTimeoutError(command.tool.name, command.timeout_seconds, result)
+        return result
+
+    async def _finish(
+        self,
+        process: asyncio.subprocess.Process,
+        readers: Sequence[asyncio.Task[None]],
+        stdout_capture: StreamCapture,
+        stderr_capture: StreamCapture,
+        command: HostToolCommand,
+        cwd: Path,
+        approver: str | None,
+        started: float,
+        ended: float,
+        *,
+        timed_out: bool,
+        cancelled: bool,
+        best_effort_record: bool,
+    ) -> HostToolResult:
+        try:
+            await _drain(process, readers)
+        except Exception:
+            if not best_effort_record:
+                raise
+        stdout, stdout_truncated = stdout_capture.render()
+        stderr, stderr_truncated = stderr_capture.render()
         result = HostToolResult(
             tool=command.tool.name,
             argv=command.argv,
             cwd=str(cwd),
-            exit_code=_exit_code(process.returncode),
-            duration_ms=duration_ms,
-            stdout=_decode(stdout),
-            stderr=_decode(stderr),
+            exit_code=_reported_exit_code(process, timed_out=timed_out, cancelled=cancelled),
+            duration_ms=max(0, round((ended - started) * 1000)),
+            stdout=stdout,
+            stderr=stderr,
             timed_out=timed_out,
+            truncated=stdout_truncated or stderr_truncated,
         )
-        await self._record(command, cwd, result, approver)
-        if timed_out:
-            raise HostToolTimeoutError(command.tool.name, command.timeout_seconds, result)
+        if best_effort_record:
+            with contextlib.suppress(Exception):
+                await self._record(command, cwd, result, approver)
+        else:
+            await self._record(command, cwd, result, approver)
         return result
 
     def _cwd_for(self, command: HostToolCommand) -> Path:
@@ -232,10 +304,16 @@ class HostToolExecutor:
             approved = decision.approved
             approver = decision.approver
             feedback = decision.feedback
-        else:
-            approved = bool(decision)
+        elif isinstance(decision, bool):
+            approved = decision
             approver = None
             feedback = None
+        else:
+            raise HostToolApprovalDeniedError(
+                command.tool.name,
+                reason=f"the approval hook returned {type(decision).__name__}, not bool or HostToolApproval",
+                request=request,
+            )
         if not approved:
             raise HostToolApprovalDeniedError(
                 command.tool.name,
@@ -266,37 +344,97 @@ class HostToolExecutor:
         await self._store.record_host_tool_invocation(invocation)
 
 
+def _start_readers(
+    process: asyncio.subprocess.Process,
+    stdout_capture: StreamCapture,
+    stderr_capture: StreamCapture,
+) -> list[asyncio.Task[None]]:
+    readers: list[asyncio.Task[None]] = []
+    if process.stdout is not None:
+        readers.append(asyncio.create_task(_read_stream(process.stdout, stdout_capture)))
+    if process.stderr is not None:
+        readers.append(asyncio.create_task(_read_stream(process.stderr, stderr_capture)))
+    return readers
+
+
+async def _read_stream(stream: asyncio.StreamReader, capture: StreamCapture) -> None:
+    with contextlib.suppress(Exception):
+        while True:
+            chunk = await stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                return
+            capture.feed(chunk)
+
+
+async def _drain(
+    process: asyncio.subprocess.Process,
+    readers: Sequence[asyncio.Task[None]],
+) -> None:
+    """Stop reading after a bounded grace; a background child may hold the pipes."""
+
+    if readers:
+        _, pending = await asyncio.wait(readers, timeout=_DRAIN_GRACE_SECONDS)
+        if pending:
+            _close_transport(process)
+            for task in pending:
+                task.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+    if process.returncode is None:
+        try:
+            await asyncio.wait_for(process.wait(), timeout=_DRAIN_GRACE_SECONDS)
+        except TimeoutError:
+            _close_transport(process)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=_DRAIN_GRACE_SECONDS)
+
+
+def _close_transport(process: asyncio.subprocess.Process) -> None:
+    # Closing the subprocess transport closes both pipe transports, so a reader
+    # blocked on a descendant's inherited pipe gets EOF instead of hanging.
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.close()
+        return
+    for stream in (process.stdout, process.stderr):
+        pipe = getattr(stream, "_transport", None) if stream is not None else None
+        if pipe is not None:
+            with contextlib.suppress(Exception):
+                pipe.close()
+
+
 def _process_options() -> dict[str, object]:
     # A new session makes the process group killable when a tool spawns children.
     return {"start_new_session": True} if os.name == "posix" else {}
 
 
 def _terminate(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
     if os.name == "posix":
         try:
-            # start_new_session made the child its own group leader, so pid is pgid.
+            # The pid remains the pgid after the leader is reaped; members may
+            # still be alive, so killpg must run even when returncode is set.
             os.killpg(process.pid, signal.SIGKILL)
             return
         except ProcessLookupError:
             return
         except OSError:
             pass
-    try:
-        process.kill()
-    except ProcessLookupError:
-        pass
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
 
 
-def _exit_code(returncode: int | None) -> int:
-    # A process that exists but has no return code has not ended; the caller only
-    # builds a result after communicate() returned, so this is a defensive shape.
-    return -1 if returncode is None else returncode
-
-
-def _decode(data: bytes | None) -> str:
-    return (data or b"").decode("utf-8", errors="replace")
+def _reported_exit_code(
+    process: asyncio.subprocess.Process,
+    *,
+    timed_out: bool,
+    cancelled: bool,
+) -> int:
+    if timed_out or cancelled:
+        return -9
+    return process.returncode if process.returncode is not None else -1
 
 
 def _now() -> str:

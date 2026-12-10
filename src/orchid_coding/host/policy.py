@@ -42,7 +42,7 @@ __all__ = [
     "HostToolUnavailableError",
 ]
 
-_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_REFERENCE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$")
 _HASH_CHUNK = 1024 * 1024
@@ -200,10 +200,14 @@ class HostToolPolicy:
         self._disabled: dict[str, HostToolError] = {}
         self._verified: set[str] = set()
         self._lock = threading.Lock()
+        prefixes: set[tuple[str, ...]] = set()
         for entry in tools:
             tool = entry if isinstance(entry, HostTool) else HostTool.from_config(entry)
             if tool.name in self._tools:
                 raise ValueError(f"host tool names must be unique; repeated {tool.name!r}")
+            if tool.argv_prefix in prefixes:
+                raise ValueError(f"host tool argv prefixes must be unique; repeated {' '.join(tool.argv_prefix)!r}")
+            prefixes.add(tool.argv_prefix)
             self._tools[tool.name] = tool
             try:
                 executable = self._resolve_executable(tool)
@@ -254,20 +258,22 @@ class HostToolPolicy:
     def enabled(self) -> tuple[HostTool, ...]:
         """The declarations that resolved and still match their pinned hash."""
 
-        return tuple(tool for name, tool in self._tools.items() if name not in self._disabled)
+        with self._lock:
+            return tuple(tool for name, tool in self._tools.items() if name not in self._disabled)
 
     @property
     def disabled(self) -> tuple[DisabledHostTool, ...]:
         """Declarations that will not run, with the reason the operator must fix."""
 
-        return tuple(
-            DisabledHostTool(name=name, code=error.code, detail=str(error)) for name, error in self._disabled.items()
-        )
+        with self._lock:
+            snapshot = tuple(self._disabled.items())
+        return tuple(DisabledHostTool(name=name, code=error.code, detail=str(error)) for name, error in snapshot)
 
     def is_enabled(self, name: str) -> bool:
         """Return whether ``name`` is declared and currently usable."""
 
-        return name in self._tools and name not in self._disabled
+        with self._lock:
+            return name in self._tools and name not in self._disabled
 
     def resolve(self, argv: Sequence[str]) -> HostToolCommand:
         """Match and verify one invocation, or raise a typed refusal."""
@@ -337,6 +343,18 @@ class HostToolPolicy:
         return executable
 
     def _resolve_executable(self, tool: HostTool) -> Path:
+        try:
+            return self._locate_executable(tool)
+        except HostToolError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Symlink loops and invalid path values surface as these three types.
+            raise HostToolUnavailableError(
+                f"host tool {tool.name!r}: executable cannot be resolved: {exc}",
+                tool=tool.name,
+            ) from exc
+
+    def _locate_executable(self, tool: HostTool) -> Path:
         reference = tool.argv_prefix[0]
         reference_match = _ENV_REFERENCE.fullmatch(reference)
         if reference_match is not None:
@@ -361,7 +379,14 @@ class HostToolPolicy:
                 "or an absolute path in an environment variable, never a worktree-relative path",
                 tool=tool.name,
             )
-        found = shutil.which(reference, path=self._environ.get("PATH", os.defpath))
+        search_path = self._environ.get("PATH")
+        if search_path is None:
+            raise HostToolUnavailableError(
+                f"host tool {tool.name!r}: PATH is not present in the supplied environment; "
+                "a bare program name cannot be resolved",
+                tool=tool.name,
+            )
+        found = shutil.which(reference, path=search_path)
         if found is None:
             raise HostToolUnavailableError(
                 f"host tool {tool.name!r}: executable {reference!r} is not on PATH",
@@ -380,7 +405,7 @@ class HostToolPolicy:
     def _hash_executable(tool: HostTool, executable: Path) -> str:
         try:
             return _sha256_file(executable)
-        except OSError as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             raise HostToolUnavailableError(
                 f"host tool {tool.name!r}: cannot hash executable {executable}: {exc}",
                 tool=tool.name,
@@ -390,7 +415,7 @@ class HostToolPolicy:
 def _require_executable(candidate: Path, tool: str) -> Path:
     try:
         resolved = candidate.expanduser().resolve(strict=True)
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise HostToolUnavailableError(
             f"host tool {tool!r}: executable {candidate} cannot be resolved: {exc}",
             tool=tool,
@@ -434,4 +459,10 @@ def _coerce_argv(argv: Sequence[str]) -> tuple[str, ...]:
             raise HostToolNotDeclaredError(f"host tool argv[{index}] must be a string, not {type(argument).__name__}")
         if not argument.strip():
             raise HostToolNotDeclaredError(f"host tool argv[{index}] is blank")
+        if _has_control_characters(argument):
+            raise HostToolNotDeclaredError(f"host tool argv[{index}] contains a NUL or control character")
     return arguments
+
+
+def _has_control_characters(value: str) -> bool:
+    return any(character < " " or "\x7f" <= character <= "\x9f" for character in value)
