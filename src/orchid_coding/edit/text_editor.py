@@ -33,7 +33,6 @@ _BINARY_PROBE_BYTES: Final = 8192
 _JSON_EXTENSIONS = frozenset({".json"})
 _YAML_EXTENSIONS = frozenset({".yaml", ".yml"})
 _JAVASCRIPT_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
-_JSX_EXTENSIONS = frozenset({".jsx", ".tsx"})
 _C_LIKE_EXTENSIONS = frozenset(
     {
         ".c",
@@ -75,8 +74,10 @@ _C_LIKE_EXTENSIONS = frozenset(
     }
 )
 _PYTHON_LIKE_EXTENSIONS = frozenset({".py", ".pyi", ".pyw", ".pyx", ".pxd"})
-_NESTED_COMMENT_EXTENSIONS = frozenset({".rs", ".swift", ".kt", ".kts", ".scala", ".sc"})
-_CXX_RAW_STRING_EXTENSIONS = frozenset({".cc", ".cp", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++"})
+_NESTED_COMMENT_EXTENSIONS = frozenset({".rs", ".swift", ".kt", ".kts", ".scala", ".sc", ".dart"})
+_CXX_RAW_STRING_EXTENSIONS = frozenset(
+    {".h", ".cc", ".cp", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".mm"}
+)
 _SINGLE_QUOTE_STRING_EXTENSIONS = frozenset({".php", ".css", ".scss", ".less", ".dart", ".sol"})
 _BACKTICK_STRING_EXTENSIONS = frozenset({".php", ".go"})
 
@@ -98,7 +99,8 @@ _JS_REGEX_KEYWORDS = frozenset(
         "do",
     }
 )
-_JS_REGEX_PRECEDING = frozenset("([{,;:=!?&|+-*%^~<>")
+_JS_REGEX_PRECEDING = frozenset("([{,;:=!?&|+-*/%^~<>")
+_OPERAND_END_CHARS = frozenset({")", "]", "}", '"', "'", "`"})
 
 
 def read_source(path: str | os.PathLike[str], *, probe_bytes: int = _BINARY_PROBE_BYTES) -> str:
@@ -169,7 +171,7 @@ class TextEditor:
             _validate_yaml(source, file)
         elif suffix in _C_LIKE_EXTENSIONS:
             if suffix in _JAVASCRIPT_EXTENSIONS:
-                _scan_javascript(source, file, jsx=suffix in _JSX_EXTENSIONS)
+                _scan_javascript(source, file)
             else:
                 _scan_brace_language(source, file)
         elif suffix in _PYTHON_LIKE_EXTENSIONS:
@@ -392,125 +394,383 @@ def _scan_brace_language(source: str, file: str) -> None:
         )
 
 
-def _scan_javascript(source: str, file: str, *, jsx: bool) -> None:
-    depth = 0
-    index = 0
-    line = 1
-    length = len(source)
-    previous = ""
-    previous_word = ""
-    jsx_angle = False
-    while index < length:
-        char = source[index]
-        if char == "\n":
-            line += 1
-            index += 1
-            continue
-        if char in " \t\r\f\v":
-            index += 1
-            continue
-        if char == "<":
-            jsx_angle = _can_start_jsx(previous, previous_word)
-            previous = "<"
-            previous_word = ""
-            index += 1
-            continue
-        if char == "/" and index + 1 < length:
-            following = source[index + 1]
-            if following == "/":
-                newline = source.find("\n", index + 2)
-                index = length if newline < 0 else newline
+class _JSXFallback(Exception):
+    """A speculative JSX parse that should be retried as a comparison."""
+
+
+class _JSScanner:
+    """A small state machine for JavaScript, TypeScript and JSX source.
+
+    CODE is the only state that counts ``()[]{}``. Template expressions and JSX
+    expressions re-enter CODE through sentinels on the bracket stack; comments,
+    strings, templates, regexes, JSX tags and JSX text are skipped. JSX is tried
+    speculatively from an expression position and falls back to a comparison
+    operator when the source is not JSX, such as a TypeScript generic arrow.
+    """
+
+    def __init__(self, source: str, file: str) -> None:
+        self.source = source
+        self.file = file
+        self.index = 0
+        self.line = 1
+        self.brackets: list[tuple[str, int]] = []
+        self.previous = ""
+        self.previous_word = ""
+
+    def scan(self) -> None:
+        self._scan_code()
+        if self.brackets:
+            opener, opener_line = self.brackets[-1]
+            if opener == "template":
+                raise self._error("a template expression is not closed", opener_line)
+            if opener == "jsx":
+                raise self._error("a JSX expression is not closed", opener_line)
+            raise self._error(f"unclosed {opener!r}", opener_line)
+
+    def _error(self, detail: str, line: int | None = None) -> EditError:
+        return EditError(INVALID_EDIT, f"cannot validate {self.file}: {detail}", line=line)
+
+    def _scan_code(self) -> None:
+        source = self.source
+        length = len(source)
+        while self.index < length:
+            char = source[self.index]
+            if char == "\n":
+                self.line += 1
+                self.index += 1
                 continue
-            if following == "*":
-                index, line = _skip_block_comment(source, index, line, file, nested=False)
+            if char in " \t\r\f\v":
+                self.index += 1
                 continue
-            if following == "=":
-                index += 2
-                previous = "="
-                previous_word = ""
-                continue
-            if following == ">":
-                # A JSX self-closing tag slash is punctuation, never a regex.
-                index += 1
-                previous = "/"
-                previous_word = ""
-                continue
-        if char == "/" and previous == "<" and jsx_angle:
-            # A JSX closing tag slash follows its tag opener.
-            index += 1
-            previous = "/"
-            previous_word = ""
-            continue
-        if char == "/":
-            if _can_start_js_regex(previous, previous_word):
-                end = _regex_end(source, index)
-                if end is not None:
-                    index = end
-                    previous = "0"
-                    previous_word = ""
+            if char == "/" and self.index + 1 < length:
+                following = source[self.index + 1]
+                if following == "/":
+                    newline = source.find("\n", self.index + 2)
+                    self.index = length if newline < 0 else newline
                     continue
-            index += 1
-            previous = "/"
-            previous_word = ""
-            continue
-        if char == '"' or (char == "'" and not (jsx and _is_jsx_text_quote(source, index, previous_word))):
-            index, line = _skip_quoted(source, index, char, line, file, "string")
-            previous = char
-            previous_word = ""
-            continue
-        if char == "`":
-            index, line = _skip_quoted(source, index, "`", line, file, "template string")
-            previous = "`"
-            previous_word = ""
-            continue
-        if char == "{":
-            depth += 1
-            previous = "{"
-            previous_word = ""
-            index += 1
-            continue
-        if char == "}":
-            depth -= 1
-            if depth < 0:
-                raise EditError(
-                    INVALID_EDIT,
-                    f"cannot validate {file}: unbalanced closing brace at line {line}",
-                    line=line,
-                )
-            previous = "}"
-            previous_word = ""
-            index += 1
-            continue
-        if char in "([)]":
-            previous = char
-            previous_word = ""
-            index += 1
-            continue
-        if char.isdigit() or (char == "." and index + 1 < length and source[index + 1].isdigit()):
-            while index < length and (source[index].isalnum() or source[index] in "._"):
+                if following == "*":
+                    self.index, self.line = _skip_block_comment(source, self.index, self.line, self.file, nested=False)
+                    continue
+            if char == "/":
+                if _can_start_expression(self.previous, self.previous_word):
+                    end = _regex_end(source, self.index)
+                    if end is not None:
+                        self.index = end
+                        self.previous = "0"
+                        self.previous_word = ""
+                        continue
+                if self.index + 1 < length and source[self.index + 1] == "=":
+                    self.index += 2
+                    self.previous = "="
+                    self.previous_word = ""
+                    continue
+                self.index += 1
+                self.previous = "/"
+                self.previous_word = ""
+                continue
+            if char == "<" and _can_start_expression(self.previous, self.previous_word):
+                self._try_jsx()
+                continue
+            if char in "'\"":
+                self._skip_string(char)
+                self.previous = char
+                self.previous_word = ""
+                continue
+            if char == "`":
+                self._skip_template()
+                self.previous = "`"
+                self.previous_word = ""
+                continue
+            if char in "([{":
+                self.brackets.append((char, self.line))
+                self.previous = char
+                self.previous_word = ""
+                self.index += 1
+                continue
+            if char in ")]":
+                self._close_bracket(char)
+                self.previous = char
+                self.previous_word = ""
+                self.index += 1
+                continue
+            if char == "}":
+                if self.brackets and self.brackets[-1][0] in {"template", "jsx"}:
+                    self.brackets.pop()
+                    self.index += 1
+                    return
+                self._close_bracket(char)
+                self.previous = char
+                self.previous_word = ""
+                self.index += 1
+                continue
+            if char.isdigit() or (char == "." and self.index + 1 < length and source[self.index + 1].isdigit()):
+                self._skip_number()
+                self.previous = "0"
+                self.previous_word = ""
+                continue
+            if char.isalpha() or char in "_$":
+                self._skip_identifier()
+                continue
+            if char in "+-" and self.index + 1 < length and source[self.index + 1] == char:
+                postfix = _is_operand_end(self.previous)
+                self.index += 2
+                self.previous = "0" if postfix else char
+                self.previous_word = ""
+                continue
+            if char == "!":
+                if self.index + 1 < length and source[self.index + 1] == "=":
+                    self.index += 2
+                    self.previous = "="
+                    self.previous_word = ""
+                    continue
+                if _is_operand_end(self.previous):
+                    # A TypeScript non-null assertion keeps the operand before a slash.
+                    self.index += 1
+                    self.previous = "0"
+                    self.previous_word = ""
+                    continue
+                self.index += 1
+                self.previous = "!"
+                self.previous_word = ""
+                continue
+            self.previous = char
+            self.previous_word = ""
+            self.index += 1
+
+    def _try_jsx(self) -> None:
+        checkpoint = (self.index, self.line, list(self.brackets), self.previous, self.previous_word)
+        depth = len(self.brackets)
+        try:
+            self._scan_jsx_element()
+            if len(self.brackets) != depth:
+                raise _JSXFallback
+        except (_JSXFallback, EditError):
+            self.index = checkpoint[0]
+            self.line = checkpoint[1]
+            self.brackets = list(checkpoint[2])
+            self.previous = checkpoint[3]
+            self.previous_word = checkpoint[4]
+            self.index += 1
+            self.previous = "<"
+            self.previous_word = ""
+            return
+        self.previous = "0"
+        self.previous_word = ""
+
+    def _close_bracket(self, char: str) -> None:
+        expected = {")": "(", "]": "[", "}": "{"}[char]
+        if not self.brackets:
+            raise self._error(f"unbalanced closing {char!r}", self.line)
+        opener, opener_line = self.brackets.pop()
+        if opener != expected:
+            raise self._error(
+                f"{char!r} at line {self.line} closes {opener!r} opened at line {opener_line}",
+                self.line,
+            )
+
+    def _skip_string(self, quote: str) -> None:
+        start_line = self.line
+        self.index += 1
+        while self.index < len(self.source):
+            char = self.source[self.index]
+            if char == "\\":
+                self.index += 2
+                continue
+            if char == quote:
+                self.index += 1
+                return
+            if char == "\n":
+                self.line += 1
+            self.index += 1
+        raise self._error(f"a string starting at line {start_line} is not closed", start_line)
+
+    def _skip_template(self) -> None:
+        start_line = self.line
+        self.index += 1
+        while self.index < len(self.source):
+            char = self.source[self.index]
+            if char == "\\":
+                self.index += 2
+                continue
+            if char == "`":
+                self.index += 1
+                return
+            if char == "$" and self.index + 1 < len(self.source) and self.source[self.index + 1] == "{":
+                self.index += 2
+                self.brackets.append(("template", self.line))
+                previous, previous_word = self.previous, self.previous_word
+                self.previous = ""
+                self.previous_word = ""
+                self._scan_code()
+                self.previous, self.previous_word = previous, previous_word
+                continue
+            if char == "\n":
+                self.line += 1
+            self.index += 1
+        raise self._error(f"a template string starting at line {start_line} is not closed", start_line)
+
+    def _skip_number(self) -> None:
+        source = self.source
+        length = len(source)
+        index = self.index
+        if source[index] == "0" and index + 1 < length and source[index + 1] in "xXbBoO":
+            index += 2
+            while index < length and (source[index].isalnum() or source[index] == "_"):
                 index += 1
-            previous = "0"
-            previous_word = ""
-            continue
-        if char.isalpha() or char in "_$":
-            start = index
-            while index < length and (source[index].isalnum() or source[index] in "_$"):
+        else:
+            while index < length and (source[index].isdigit() or source[index] == "_"):
                 index += 1
-            previous_word = source[start:index]
-            previous = source[index - 1]
-            continue
-        previous = char
-        previous_word = ""
-        index += 1
-    if depth > 0:
-        raise EditError(
-            INVALID_EDIT,
-            f"cannot validate {file}: {depth} unclosed brace(s) at end of file",
-            line=line,
-        )
+            if index < length and source[index] == ".":
+                index += 1
+                while index < length and (source[index].isdigit() or source[index] == "_"):
+                    index += 1
+            if index < length and source[index] in "eE":
+                exponent = index + 1
+                if exponent < length and source[exponent] in "+-":
+                    exponent += 1
+                digits = exponent
+                while exponent < length and source[exponent].isdigit():
+                    exponent += 1
+                if exponent > digits:
+                    index = exponent
+        if index < length and source[index] == "n":
+            index += 1
+        self.index = index
+
+    def _skip_identifier(self) -> None:
+        source = self.source
+        length = len(source)
+        start = self.index
+        while self.index < length and (source[self.index].isalnum() or source[self.index] in "_$"):
+            self.index += 1
+        word = source[start : self.index]
+        after_dot = self.previous == "."
+        self.previous = source[self.index - 1]
+        self.previous_word = "" if after_dot else word
+
+    # --- JSX ---
+    def _scan_jsx_element(self) -> None:
+        source = self.source
+        length = len(source)
+        self.index += 1
+        if self.index >= length:
+            raise _JSXFallback
+        if source[self.index] == ">":
+            self.index += 1
+            self._scan_jsx_children()
+            return
+        if source[self.index] == "/":
+            raise _JSXFallback
+        self._read_tag_name(required=True)
+        self._scan_jsx_tag_tail()
+
+    def _read_tag_name(self, *, required: bool) -> str:
+        source = self.source
+        length = len(source)
+        start = self.index
+        if start >= length or not (source[start].isalpha() or source[start] in "_$"):
+            if required:
+                raise _JSXFallback
+            return ""
+        while self.index < length and (source[self.index].isalnum() or source[self.index] in "_$.:-"):
+            self.index += 1
+        return source[start : self.index]
+
+    def _scan_jsx_tag_tail(self) -> None:
+        source = self.source
+        length = len(source)
+        while self.index < length:
+            char = source[self.index]
+            if char == "\n":
+                self.line += 1
+                self.index += 1
+                continue
+            if char in " \t\r\f\v":
+                self.index += 1
+                continue
+            if char == ">":
+                self.index += 1
+                self._scan_jsx_children()
+                return
+            if char == "/" and self.index + 1 < length and source[self.index + 1] == ">":
+                self.index += 2
+                return
+            if char == "{":
+                self.index += 1
+                self.brackets.append(("jsx", self.line))
+                previous, previous_word = self.previous, self.previous_word
+                self.previous = ""
+                self.previous_word = ""
+                self._scan_code()
+                self.previous, self.previous_word = previous, previous_word
+                continue
+            if char in "\"'":
+                self._skip_jsx_attribute_string(char)
+                continue
+            self.index += 1
+        raise _JSXFallback
+
+    def _skip_jsx_attribute_string(self, quote: str) -> None:
+        # JSX attribute strings have no backslash escapes, so the first matching
+        # quote closes them even after a literal backslash.
+        self.index += 1
+        while self.index < len(self.source):
+            char = self.source[self.index]
+            if char == quote:
+                self.index += 1
+                return
+            if char == "\n":
+                self.line += 1
+            self.index += 1
+        raise _JSXFallback
+
+    def _scan_jsx_children(self) -> None:
+        source = self.source
+        length = len(source)
+        while self.index < length:
+            char = source[self.index]
+            if char == "\n":
+                self.line += 1
+                self.index += 1
+                continue
+            if char == "{":
+                self.index += 1
+                self.brackets.append(("jsx", self.line))
+                previous, previous_word = self.previous, self.previous_word
+                self.previous = ""
+                self.previous_word = ""
+                self._scan_code()
+                self.previous, self.previous_word = previous, previous_word
+                continue
+            if char == "<":
+                if self.index + 1 < length and source[self.index + 1] == "/":
+                    self.index += 2
+                    self._read_tag_name(required=False)
+                    self._skip_jsx_space()
+                    if self.index >= length or source[self.index] != ">":
+                        raise _JSXFallback
+                    self.index += 1
+                    return
+                self._scan_jsx_element()
+                continue
+            # JSX text: quotes, comments, URLs and apostrophes are data.
+            self.index += 1
+        raise _JSXFallback
+
+    def _skip_jsx_space(self) -> None:
+        source = self.source
+        length = len(source)
+        while self.index < length and source[self.index] in " \t\r\n":
+            if source[self.index] == "\n":
+                self.line += 1
+            self.index += 1
 
 
-def _can_start_js_regex(previous: str, previous_word: str) -> bool:
+def _scan_javascript(source: str, file: str) -> None:
+    _JSScanner(source, file).scan()
+
+
+def _can_start_expression(previous: str, previous_word: str) -> bool:
     if previous_word in _JS_REGEX_KEYWORDS:
         return True
     if not previous:
@@ -518,21 +778,12 @@ def _can_start_js_regex(previous: str, previous_word: str) -> bool:
     return previous in _JS_REGEX_PRECEDING
 
 
-def _can_start_jsx(previous: str, previous_word: str) -> bool:
-    if previous_word in _JS_REGEX_KEYWORDS:
+def _is_operand_end(previous: str) -> bool:
+    if previous in _OPERAND_END_CHARS:
         return True
-    if not previous:
+    if previous == "0":
         return True
-    return previous in _JS_REGEX_PRECEDING or previous == "}"
-
-
-def _is_jsx_text_quote(source: str, index: int, previous_word: str) -> bool:
-    if index == 0:
-        return False
-    before = source[index - 1]
-    if not (before.isalnum() or before in "_$"):
-        return False
-    return previous_word not in _JS_REGEX_KEYWORDS
+    return bool(previous) and (previous.isalnum() or previous in "_$")
 
 
 def _skip_block_comment(

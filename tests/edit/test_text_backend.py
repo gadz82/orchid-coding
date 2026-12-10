@@ -368,6 +368,24 @@ def test_cxx_raw_strings_are_skipped() -> None:
     EDITOR.validate(source, "main.cpp")
 
 
+def test_cxx_header_raw_strings_are_skipped() -> None:
+    source = 'inline const char* s = R"tag({"a": "}"})tag";\n'
+
+    EDITOR.validate(source, "header.h")
+
+
+def test_objective_cpp_raw_strings_are_skipped() -> None:
+    source = 'const char* s = R"({ nested })";\n'
+
+    EDITOR.validate(source, "main.mm")
+
+
+def test_dart_nested_block_comments_are_skipped() -> None:
+    source = "void main() {\n    /* outer /* inner */ still } */\n}\n"
+
+    EDITOR.validate(source, "main.dart")
+
+
 def test_an_unclosed_cxx_raw_string_is_refused() -> None:
     with pytest.raises(EditError) as caught:
         EDITOR.validate('const char* s = R"tag(abc";\n', "main.cpp")
@@ -384,7 +402,16 @@ def test_escaped_braces_in_a_regex_literal_do_not_count() -> None:
 
 @pytest.mark.parametrize(
     "expression",
-    ["total / count", "(total) / count", "values[0] / count", "{value: 1}.value / count"],
+    [
+        "total / count",
+        "(total) / count",
+        "values[0] / count",
+        "{value: 1}.value / count",
+        "i++ / 2",
+        "i-- / 2",
+        "a! / 2",
+        "obj.return / 2",
+    ],
 )
 def test_division_after_an_operand_is_not_mistaken_for_a_regex(expression: str) -> None:
     source = f"const ratio = {expression}, pattern = /{{/;\n"
@@ -432,6 +459,131 @@ def test_a_regex_after_return_starts_an_expression() -> None:
     source = 'function f() {\n  return /{/.test("{");\n}\n'
 
     EDITOR.validate(source, "app.ts")
+
+
+@pytest.mark.parametrize("file", ["app.js", "app.jsx", "app.ts", "app.tsx"])
+def test_nested_jsx_in_an_expression_scans(file: str) -> None:
+    source = "const el = <div>{flag && <p>text</p>}</div>;\n"
+
+    EDITOR.validate(source, file)
+
+
+def test_jsx_expression_with_a_block_body_scans() -> None:
+    source = "const el = <div>{items.map((item) => { return <A key={item} />; })}</div>;\n"
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_jsx_inside_a_template_expression_scans() -> None:
+    source = "const el = <div>{`${cond ? <A /> : <B />}`}</div>;\n"
+
+    EDITOR.validate(source, "app.tsx")
+
+
+@pytest.mark.parametrize("file", ["app.js", "app.jsx", "app.ts", "app.tsx"])
+def test_jsx_in_an_attribute_expression_scans(file: str) -> None:
+    source = "const el = <Foo bar={<A>text</A>} />;\n"
+
+    EDITOR.validate(source, file)
+
+
+def test_regex_literals_may_contain_slash_operators_and_braces() -> None:
+    source = "const close = />}/;\nconst assign = /=\\s*{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_a_regex_after_a_division_operator_starts_an_expression() -> None:
+    source = "const value = total / /{/.source;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_jsx_text_quotes_comments_urls_and_apostrophes_are_data() -> None:
+    source = (
+        "const el = (\n"
+        "  <div>\n"
+        "    'Tis the '90s, said \"hi\" at https://example.com/a//b // not a comment\n"
+        "    {value} After an expression it's fine > really\n"
+        "  </div>\n"
+        ");\n"
+    )
+
+    EDITOR.validate(source, "app.jsx")
+
+
+def test_jsx_fragments_and_self_closing_children_scan() -> None:
+    source = "const el = <><A /><B />{condition && <C>text</C>}</>;\n"
+
+    EDITOR.validate(source, "app.jsx")
+
+
+def test_jsx_text_after_a_closing_tag_is_data() -> None:
+    source = "const el = <p>'Tis the '90s</p>;\n"
+
+    EDITOR.validate(source, "app.js")
+
+
+def test_jsx_text_after_a_nested_tag_is_data() -> None:
+    source = "const el = <div><span>tag</span>It's fine</div>;\n"
+
+    EDITOR.validate(source, "app.jsx")
+
+
+def test_typescript_generics_and_type_assertions_are_not_jsx() -> None:
+    source = (
+        "const identity = <T,>(value: T): T => value;\n"
+        "const constrained = <T extends object>(value: T): T => value;\n"
+        "const asserted = <number>value / 2;\n"
+    )
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_typescript_generic_arrow_in_tsx_falls_back_to_code() -> None:
+    source = "const identity = <T,>(value: T): T => value;\n"
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_typescript_generics_followed_by_regexes_are_not_jsx() -> None:
+    source = "const identity = <T,>(value: T): T => value, pattern = /{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_template_literals_with_nested_expressions_and_braces_scan() -> None:
+    source = "const text = `outer ${`inner ${value + 1}`} and { braces }`;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_regex_inside_a_jsx_expression_is_not_a_jsx_tag() -> None:
+    source = "const el = <div>{/<p>/.test(value) ? `a` : `b`}</div>;\n"
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_brackets_in_code_expressions_are_counted() -> None:
+    source = (
+        "const value = (items[0] + {a: 1}.a);\nconst element = <div>{items.map((item) => <A key={item} />)}</div>;\n"
+    )
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_an_unbalanced_code_bracket_is_refused() -> None:
+    with pytest.raises(EditError) as caught:
+        EDITOR.validate("const value = (1 + 2;\n", "app.ts")
+
+    assert caught.value.code == INVALID_EDIT
+    assert "unclosed '('" in caught.value.detail
+
+
+def test_brackets_in_strings_comments_regexes_and_jsx_text_are_skipped() -> None:
+    source = 'const a = "([{";\nconst b = /[(){}[\\]]/;\n// )]}\n/* ]} */\nconst el = <p>( [ text ] ) {value}</p>;\n'
+
+    EDITOR.validate(source, "app.tsx")
 
 
 def test_a_dedent_to_a_level_that_was_never_opened_is_refused() -> None:
