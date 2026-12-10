@@ -75,9 +75,12 @@ def character_column(line: str, byte_offset: int) -> int:
 def reindent(text: str, indent: str) -> str:
     """Move emitted text to ``indent``, stripping the first line's own prefix.
 
-    Text copied from the file already carries the anchor indent on every line;
-    adding it again would double the nesting. Detect that common prefix and
-    remove it before re-applying, so self-replacement is byte-identical.
+    Emitted ``\r\n`` and lone ``\r`` endings are normalized to ``\n`` here; the
+    splicer re-applies the target span's terminator, so this normalization is
+    deliberate rather than a silent corruption of the file. Text copied from the
+    file already carries the anchor indent on every line; adding it again would
+    double the nesting. Detect that common prefix and remove it before
+    re-applying, so self-replacement is byte-identical.
     """
 
     normalized = _normalize_newlines(text)
@@ -134,6 +137,7 @@ def _replace(_source: str, lines: list[str], edit: SymbolEdit, span: Span) -> st
         return (body + newline) if block_trailing else body
 
     _require_span(span, len(lines))
+    _require_uniform_endings(lines, span)
     terminal = block_trailing or span.end_line < len(lines) or _has_terminator(lines[span.end_line - 1])
     if terminal:
         body += newline
@@ -148,6 +152,7 @@ def _delete(lines: list[str], _edit: SymbolEdit, span: Span) -> str:
 
     _require_span(span, len(lines))
     end = span.end_line
+    # Deletion re-emits nothing, so mixed terminators inside the span cannot be normalized.
     # A definition is followed by its separating blank line in the common layout;
     # taking at most one keeps the surrounding structure intact.
     if end < len(lines) and not lines[end].strip():
@@ -212,6 +217,27 @@ def _require_span(span: Span, total: int) -> None:
         raise _outside(span, total)
 
 
+def _require_uniform_endings(lines: list[str], span: Span) -> None:
+    endings = {_line_ending(line) for line in lines[span.start_line - 1 : span.end_line]}
+    endings.discard("")
+    if len(endings) > 1:
+        rendered = ", ".join(sorted(repr(ending) for ending in endings))
+        raise EditError(
+            INVALID_EDIT,
+            f"the span {span.start_line}..{span.end_line} mixes line endings ({rendered}); refusing to normalize them",
+        )
+
+
+def _line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    if line.endswith("\r"):
+        return "\r"
+    return ""
+
+
 def _outside(span: Span, total: int) -> EditError:
     return EditError(INVALID_EDIT, f"span {span.start_line}..{span.end_line} is outside a {total}-line file")
 
@@ -219,11 +245,9 @@ def _outside(span: Span, total: int) -> EditError:
 def _newline_for(lines: list[str], index: int) -> str:
     # The anchor's own line decides the style so a mixed-ending file keeps its local convention.
     if lines:
-        candidate = lines[max(0, min(index, len(lines) - 1))]
-        if candidate.endswith("\r\n"):
-            return "\r\n"
-        if candidate.endswith("\r"):
-            return "\r"
+        ending = _line_ending(lines[max(0, min(index, len(lines) - 1))])
+        if ending:
+            return ending
     return "\n"
 
 

@@ -37,7 +37,7 @@ def root(tmp_path: Path) -> Path:
 def _write(root: Path, relative: str, text: str) -> Path:
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode("utf-8"))
     return path
 
 
@@ -51,7 +51,7 @@ def _applier(root: Path, **kwargs: object) -> EditApplier:
 
 
 def _anchor(root: Path, relative: str, symbol: str, kind: str, **kwargs: object) -> SymbolAnchor:
-    source = (root / relative).read_text(encoding="utf-8")
+    source = (root / relative).read_bytes().decode("utf-8")
     probe = SymbolAnchor(relative, symbol, kind, **kwargs)  # type: ignore[arg-type]
     anchor_text = PythonEditor().anchor_text(source, SymbolEdit(probe, "replace", "x"), relative)
     return SymbolAnchor(relative, symbol, kind, content_hash=sha256_text(anchor_text), **kwargs)  # type: ignore[arg-type]
@@ -59,6 +59,34 @@ def _anchor(root: Path, relative: str, symbol: str, kind: str, **kwargs: object)
 
 def _temps(root: Path) -> list[Path]:
     return [path for path in root.rglob("*") if path.name.endswith(".tmp")]
+
+
+def _imported_modules(source: str, package: tuple[str, ...]) -> set[str]:
+    """Resolve absolute and relative imports against the module's package."""
+
+    tree = ast.parse(source)
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package[: max(0, len(package) - (node.level - 1))]
+                modules.add(".".join((*base, node.module)) if node.module else ".".join(base))
+            elif node.module:
+                modules.add(node.module)
+    return modules
+
+
+def test_import_scanner_resolves_relative_imports() -> None:
+    source = "from ..store.base import CodingEdit\nfrom .ir import EditResult\nfrom .. import something\nimport os\n"
+
+    assert _imported_modules(source, ("orchid_coding", "edit")) == {
+        "orchid_coding.store.base",
+        "orchid_coding.edit.ir",
+        "orchid_coding",
+        "os",
+    }
 
 
 def test_apply_replaces_the_symbol_and_reports_both_hashes(root: Path) -> None:
@@ -117,7 +145,7 @@ def test_include_scope_is_enforced_before_the_file_is_read(root: Path) -> None:
     assert result.ok is False
     assert result.error_code == OUT_OF_SCOPE_PATH
     assert "target.include" in result.error_detail
-    assert result.resolved_by == "python"
+    assert result.resolved_by == ""
     assert path.read_text(encoding="utf-8") == source
 
 
@@ -133,6 +161,7 @@ def test_exclude_scope_wins_over_include(root: Path) -> None:
     assert result.ok is False
     assert result.error_code == OUT_OF_SCOPE_PATH
     assert "target.exclude" in result.error_detail
+    assert result.resolved_by == ""
     assert path.read_text(encoding="utf-8") == source
 
 
@@ -143,6 +172,15 @@ def test_scope_is_checked_before_existence(root: Path) -> None:
 
     assert result.error_code == OUT_OF_SCOPE_PATH
     assert not (root / "generated").exists()
+
+
+def test_failure_results_use_the_normalized_relative_path(root: Path) -> None:
+    anchor = SymbolAnchor("generated//mod.py", "f", "function")
+
+    result = _applier(root, include=("src/**/*.py",)).apply(SymbolEdit(anchor, "replace", "x = 1"))
+
+    assert result.error_code == OUT_OF_SCOPE_PATH
+    assert result.file == "generated/mod.py"
 
 
 @pytest.mark.parametrize("file", ["/etc/passwd", "../outside.py", "pkg\\mod.py", "pkg/\x00mod.py", "."])
@@ -169,6 +207,47 @@ def test_a_symlink_that_escapes_the_worktree_is_refused(root: Path, tmp_path: Pa
 
     assert result.error_code == OUT_OF_SCOPE_PATH
     assert outside.read_text(encoding="utf-8") == "def f():\n    return 1\n"
+
+
+def test_a_file_symlink_to_an_excluded_target_is_refused(root: Path) -> None:
+    source = "def f():\n    return 1\n"
+    target = _write(root, "vendor/lib.py", source)
+    try:
+        (root / "app.py").symlink_to(target)
+    except OSError as exc:  # pragma: no cover - platform policy
+        pytest.skip(f"symlinks unavailable: {exc}")
+    anchor = _anchor(root, "app.py", "f", "function")
+
+    result = _applier(root, include=("**/*.py",), exclude=("vendor/**",)).apply(
+        SymbolEdit(anchor, "replace", "def f():\n    return 2")
+    )
+
+    assert result.ok is False
+    assert result.error_code == OUT_OF_SCOPE_PATH
+    assert "symlink" in result.error_detail
+    assert result.resolved_by == ""
+    assert target.read_bytes() == source.encode("utf-8")
+    assert (root / "app.py").read_bytes() == source.encode("utf-8")
+
+
+def test_a_directory_symlink_to_an_excluded_tree_is_refused(root: Path) -> None:
+    source = "def f():\n    return 1\n"
+    target = _write(root, "shared/lib.py", source)
+    try:
+        (root / "linked").symlink_to(root / "shared", target_is_directory=True)
+    except OSError as exc:  # pragma: no cover - platform policy
+        pytest.skip(f"symlinks unavailable: {exc}")
+    anchor = _anchor(root, "linked/lib.py", "f", "function")
+
+    result = _applier(root, include=("**/*.py",), exclude=("shared/**",)).apply(
+        SymbolEdit(anchor, "replace", "def f():\n    return 2")
+    )
+
+    assert result.ok is False
+    assert result.error_code == OUT_OF_SCOPE_PATH
+    assert "symlink" in result.error_detail
+    assert result.resolved_by == ""
+    assert target.read_bytes() == source.encode("utf-8")
 
 
 def test_a_missing_file_is_an_anchor_failure(root: Path) -> None:
@@ -259,6 +338,21 @@ def test_a_non_utf8_file_is_refused_without_a_write(root: Path) -> None:
     assert _temps(root) == []
 
 
+def test_a_span_with_mixed_line_endings_is_refused_without_a_write(root: Path) -> None:
+    source = "def f():\r\n    return 1\n\nx = 2\n"
+    path = root / "mod.py"
+    path.write_bytes(source.encode("utf-8"))
+    anchor = _anchor(root, "mod.py", "f", "function")
+
+    result = _applier(root).apply(SymbolEdit(anchor, "replace", "def f():\n    return 2"))
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "mixes line endings" in result.error_detail
+    assert path.read_bytes() == source.encode("utf-8")
+    assert _temps(root) == []
+
+
 def test_validation_failure_after_staging_removes_the_temp_file(root: Path) -> None:
     source = "def f():\n    return 1\n"
     path = _write(root, "mod.py", source)
@@ -346,6 +440,89 @@ def test_backend_selector_receives_the_repository_relative_path(root: Path) -> N
     assert seen == ["pkg/mod.py"]
 
 
+def test_a_selector_exception_becomes_an_invalid_edit(root: Path) -> None:
+    _write(root, "mod.py", "def f():\n    return 1\n")
+    anchor = _anchor(root, "mod.py", "f", "function")
+
+    def selector(relative: str) -> PythonEditor:
+        raise KeyError(f"no backend for {relative}")
+
+    result = _applier(root, backend_selector=selector).apply(SymbolEdit(anchor, "replace", "def f():\n    return 2"))
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "KeyError" in result.error_detail
+    assert "no backend for mod.py" in result.error_detail
+    assert result.file == "mod.py"
+    assert result.resolved_by == ""
+
+
+def test_a_selector_returning_none_is_an_invalid_edit(root: Path) -> None:
+    _write(root, "mod.py", "def f():\n    return 1\n")
+    anchor = _anchor(root, "mod.py", "f", "function")
+
+    def selector(relative: str) -> PythonEditor:
+        return None  # type: ignore[return-value]
+
+    result = _applier(root, backend_selector=selector).apply(SymbolEdit(anchor, "replace", "def f():\n    return 2"))
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "no backend" in result.error_detail
+    assert result.resolved_by == ""
+
+
+def test_a_backend_returning_none_is_an_invalid_edit(root: Path) -> None:
+    source = "def f():\n    return 1\n"
+    path = _write(root, "mod.py", source)
+    anchor = _anchor(root, "mod.py", "f", "function")
+
+    class _NoneBackend:
+        name = "python"
+
+        def anchor_text(self, source: str, edit: SymbolEdit, file: str) -> str:
+            return None  # type: ignore[return-value]
+
+        def apply(self, source: str, edit: SymbolEdit, file: str) -> str:
+            return ""
+
+        def validate(self, source: str, file: str) -> None:
+            pass
+
+    result = _applier(root, backend=_NoneBackend()).apply(SymbolEdit(anchor, "replace", "def f():\n    return 2"))
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "NoneType" in result.error_detail
+    assert path.read_bytes() == source.encode("utf-8")
+
+
+def test_a_backend_exception_becomes_an_invalid_edit(root: Path) -> None:
+    source = "def f():\n    return 1\n"
+    path = _write(root, "mod.py", source)
+    anchor = _anchor(root, "mod.py", "f", "function")
+
+    class _Exploding:
+        name = "python"
+
+        def anchor_text(self, source: str, edit: SymbolEdit, file: str) -> str:
+            raise RuntimeError("kaboom")
+
+        def apply(self, source: str, edit: SymbolEdit, file: str) -> str:
+            raise AssertionError("apply must not run")
+
+        def validate(self, source: str, file: str) -> None:
+            raise AssertionError("validate must not run")
+
+    result = _applier(root, backend=_Exploding()).apply(SymbolEdit(anchor, "replace", "def f():\n    return 2"))
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "RuntimeError" in result.error_detail
+    assert "kaboom" in result.error_detail
+    assert path.read_bytes() == source.encode("utf-8")
+
+
 def test_self_replacement_property_is_byte_identical_through_the_applier(root: Path) -> None:
     source = """\
 import functools
@@ -382,14 +559,14 @@ handler = lambda value: value + 1
     for symbol, kind in anchors:
         anchor = _anchor(root, "pkg/mod.py", symbol, kind)
         anchor_text = PythonEditor().anchor_text(
-            path.read_text(encoding="utf-8"),
+            path.read_bytes().decode("utf-8"),
             SymbolEdit(SymbolAnchor("pkg/mod.py", symbol, kind), "replace", "x"),  # type: ignore[arg-type]
             "pkg/mod.py",
         )
         result = applier.apply(SymbolEdit(anchor, "replace", anchor_text))
         assert result.ok is True, result.error_detail
         assert result.before_sha == result.applied_sha
-        assert path.read_text(encoding="utf-8") == source
+        assert path.read_bytes().decode("utf-8") == source
 
 
 def test_append_module_through_the_applier(root: Path) -> None:
@@ -404,14 +581,10 @@ def test_append_module_through_the_applier(root: Path) -> None:
 
 def test_the_applier_has_no_store_or_direct_pydantic_dependency() -> None:
     path = PACKAGE_ROOT / "edit" / "applier.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    imports: list[str] = []
+    modules = _imported_modules(path.read_text(encoding="utf-8"), ("orchid_coding", "edit"))
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imports.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level:
-            imports.append(node.module or "")
-
-    assert not any(module.startswith("orchid_coding.store") for module in imports)
-    assert not any(module.split(".")[0] in {"pydantic", "docker", "libcst"} for module in imports)
+    assert not any(module == "orchid_coding.store" or module.startswith("orchid_coding.store.") for module in modules)
+    assert not any(module.split(".")[0] in {"pydantic", "docker", "libcst"} for module in modules)
+    # The shared glob matcher is the accepted transitive import: it is stdlib-only, while
+    # importing it also executes config/__init__, which pulls the Pydantic schema.
+    assert "orchid_coding.config.globs" in modules

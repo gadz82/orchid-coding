@@ -52,10 +52,11 @@ class SymbolAnchor:
 
     ``occurrence`` is 1-based and is required only when a qualified name is
     redefined; ``0`` means "unspecified", so an ambiguous anchor is refused.
-    ``line_start`` and ``line_end`` are 1-based and disambiguate by location
-    for backends that cannot resolve the symbol themselves. ``content_hash``
-    covers the anchor's source exactly as sliced, including the last line's
-    terminator when the file has one.
+    ``line_start`` and ``line_end`` are 1-based and inclusive, and disambiguate
+    by location for backends that cannot resolve the symbol themselves. A
+    module anchor covers the whole file, so its occurrence and line hints are
+    ignored. ``content_hash`` covers the anchor's source exactly as sliced,
+    including the last line's terminator when the file has one.
     """
 
     file: str

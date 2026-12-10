@@ -26,6 +26,7 @@ __all__ = ["ResolvedSymbol", "Symbol", "collect_symbols", "resolve"]
 _KINDS = frozenset({"module", "type", "function", "method"})
 _MAX_SUGGESTIONS = 5
 _MAX_DISTANCE = 2
+_Rejected = dict[tuple[str, SymbolKind], tuple[int, int, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,15 +59,25 @@ class ResolvedSymbol:
         return sha256_text(self.anchor_text)
 
 
-def collect_symbols(source: str, *, tree: ast.Module | None = None, filename: str = "<unknown>") -> tuple[Symbol, ...]:
-    """List every module, type, function and method definition in source order."""
-
+def _scan(
+    source: str,
+    *,
+    tree: ast.Module | None = None,
+    filename: str = "<unknown>",
+) -> tuple[tuple[Symbol, ...], _Rejected]:
     lines = split_lines(source)
     parsed = tree if tree is not None else parse_python(source, filename=filename)
     collector = _Collector(lines)
     collector.visit(parsed)
     symbols = sorted(collector.symbols, key=lambda symbol: (symbol.start_line, symbol.definition_line, symbol.qualname))
-    return tuple(symbols)
+    return tuple(symbols), dict(collector.rejected)
+
+
+def collect_symbols(source: str, *, tree: ast.Module | None = None, filename: str = "<unknown>") -> tuple[Symbol, ...]:
+    """List every safely anchorable definition in source order."""
+
+    symbols, _ = _scan(source, tree=tree, filename=filename)
+    return symbols
 
 
 def resolve(
@@ -76,7 +87,12 @@ def resolve(
     tree: ast.Module | None = None,
     filename: str = "<unknown>",
 ) -> ResolvedSymbol:
-    """Resolve ``anchor`` against ``source`` or raise a stable ``EditError``."""
+    """Resolve ``anchor`` against ``source`` or raise a stable ``EditError``.
+
+    A module anchor is the whole file, so its occurrence and line hints are
+    ignored. A lambda assigned on a line that also holds other code is not
+    anchorable: line splicing it would edit more than the model named.
+    """
 
     _validate_anchor(anchor)
     parsed = tree if tree is not None else parse_python(source, filename=filename)
@@ -95,9 +111,19 @@ def resolve(
             anchor_text="".join(lines),
         )
 
-    symbols = collect_symbols(source, tree=parsed, filename=filename)
+    symbols, rejected = _scan(source, tree=parsed, filename=filename)
     all_matches = [symbol for symbol in symbols if symbol.qualname == anchor.symbol and symbol.kind == anchor.kind]
     if not all_matches:
+        rejection = rejected.get((anchor.symbol, anchor.kind))
+        if rejection is not None:
+            line, column, reason = rejection
+            raise EditError(
+                INVALID_EDIT,
+                f"cannot anchor {anchor.kind} {anchor.symbol!r} at line {line}, column {column + 1}: "
+                f"{reason}; give the definition its own line and a single name",
+                line=line,
+                column=column + 1,
+            )
         raise _not_found(anchor, symbols, filename)
 
     total = len(all_matches)
@@ -155,7 +181,7 @@ def resolve(
 
 
 def parse_python(source: str, *, filename: str = "<unknown>") -> ast.Module:
-    """Parse complete source, mapping ``SyntaxError`` onto ``invalid_edit``."""
+    """Parse complete source, mapping ``SyntaxError`` and ``ValueError`` onto ``invalid_edit``."""
 
     try:
         return ast.parse(source, filename=filename)
@@ -166,6 +192,9 @@ def parse_python(source: str, *, filename: str = "<unknown>") -> ast.Module:
             line=exc.lineno,
             column=_column(exc.offset),
         ) from exc
+    except ValueError as exc:
+        # NUL bytes reach compile() as ValueError on 3.11/3.12; there is no source position.
+        raise EditError(INVALID_EDIT, f"cannot parse {filename}: {exc}") from exc
 
 
 class _Collector(ast.NodeVisitor):
@@ -173,6 +202,7 @@ class _Collector(ast.NodeVisitor):
         self._lines = lines
         self._scopes: list[tuple[str, SymbolKind]] = []
         self.symbols: list[Symbol] = []
+        self.rejected: _Rejected = {}
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self._add(node, node.name, "type")
@@ -198,21 +228,54 @@ class _Collector(ast.NodeVisitor):
         self._scopes.pop()
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        if isinstance(node.value, ast.Lambda):
+        if not isinstance(node.value, ast.Lambda):
+            self.generic_visit(node)
+            return
+        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
             for target in node.targets:
                 if isinstance(target, ast.Name):
-                    self._add(node, target.id, self._lambda_kind())
-        else:
-            self.generic_visit(node)
+                    self._reject(
+                        self._qualname(target.id),
+                        self._lambda_kind(),
+                        node,
+                        "has multiple assignment targets",
+                    )
+            return
+        self._add_lambda(node, node.targets[0].id)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if isinstance(node.value, ast.Lambda) and isinstance(node.target, ast.Name):
-            self._add(node, node.target.id, self._lambda_kind())
+            self._add_lambda(node, node.target.id)
         else:
             self.generic_visit(node)
 
     def visit_Lambda(self, _node: ast.Lambda) -> None:
         """A lambda is anchorable only through the name it is assigned to."""
+
+    def _add_lambda(self, node: ast.Assign | ast.AnnAssign, name: str) -> None:
+        kind = self._lambda_kind()
+        qualname = self._qualname(name)
+        line = _line_text(self._lines, node.lineno)
+        column = character_column(line, node.col_offset)
+        if line[:column].strip():
+            self._reject(qualname, kind, node, "shares its line with code before it")
+            return
+
+        end_lineno = getattr(node, "end_lineno", None) or node.lineno
+        end_offset = getattr(node, "end_col_offset", None)
+        if end_offset is not None:
+            end_line = _line_text(self._lines, end_lineno)
+            remainder = end_line[character_column(end_line, end_offset) :].strip()
+            if remainder and not remainder.startswith("#"):
+                self._reject(qualname, kind, node, "shares its line with code after it")
+                return
+        self._add(node, name, kind)
+
+    def _reject(self, qualname: str, kind: SymbolKind, node: ast.AST, reason: str) -> None:
+        line = getattr(node, "lineno", 1)
+        text = _line_text(self._lines, line)
+        column = character_column(text, getattr(node, "col_offset", 0))
+        self.rejected[(qualname, kind)] = (line, column, reason)
 
     def _lambda_kind(self) -> SymbolKind:
         return "method" if self._scope_kind() == "type" else "function"
@@ -231,6 +294,11 @@ class _Collector(ast.NodeVisitor):
         line = _line_text(self._lines, lineno)
         column = character_column(line, getattr(node, "col_offset", 0))
         indent = line[:column]
+        if indent.strip():
+            # A definition that starts after other code cannot be replaced by a line splice
+            # without editing that code too, so it is refused instead of mis-anchored.
+            self._reject(self._qualname(name), kind, node, "shares its line with code before it")
+            return
         self.symbols.append(
             Symbol(
                 qualname=self._qualname(name),

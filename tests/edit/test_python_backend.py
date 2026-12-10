@@ -15,8 +15,10 @@ from orchid_coding.edit import (
     SymbolEdit,
     collect_symbols,
     resolve,
+    sha256_bytes,
+    split_lines,
 )
-from orchid_coding.edit.ir import sha256_text
+from orchid_coding.edit.resolver import parse_python
 
 EDITOR = PythonEditor()
 
@@ -268,6 +270,56 @@ def test_async_method_and_class_lambda_are_methods() -> None:
     assert _anchor_text(source, _anchor("C.handler", "method")) == "    handler = lambda self, value: value\n"
 
 
+@pytest.mark.parametrize(
+    ("source", "symbol", "kind", "reason"),
+    [
+        ("class C: h = lambda self: 1\n", "C.h", "method", "code before it"),
+        ("a = b = lambda value: value\n", "a", "function", "multiple assignment targets"),
+        ("if enabled: h = lambda: 1\n", "h", "function", "code before it"),
+        ("calls.append(1); h = lambda: 1\n", "h", "function", "code before it"),
+        ("h = lambda: 1; i = 2\n", "h", "function", "code after it"),
+    ],
+)
+def test_mid_line_lambda_assignments_are_refused(source: str, symbol: str, kind: str, reason: str) -> None:
+    with pytest.raises(EditError) as caught:
+        _anchor_text(source, _anchor(symbol, kind))
+
+    assert caught.value.code == INVALID_EDIT
+    assert "cannot anchor" in caught.value.detail
+    assert reason in caught.value.detail
+
+
+def test_one_line_def_and_class_remain_anchorable() -> None:
+    source = "def f(): return 1\n\nclass C: pass\n"
+
+    assert _anchor_text(source, _anchor("f", "function")) == "def f(): return 1\n"
+    assert _anchor_text(source, _anchor("C", "type")) == "class C: pass\n"
+
+
+def test_non_ascii_prefix_is_refused_with_a_character_aware_column() -> None:
+    source = 'x = "é"; h = lambda: 1\n'
+
+    with pytest.raises(EditError) as caught:
+        _anchor_text(source, _anchor("h", "function"))
+
+    assert caught.value.code == INVALID_EDIT
+    assert caught.value.line == 1
+    assert caught.value.column == 10  # nine characters, not the ten-byte offset plus one
+    assert "column 10" in caught.value.detail
+
+
+def test_non_ascii_lambda_method_replacement_end_to_end() -> None:
+    source = 'x = "é"\n\nclass Café:\n    handler = lambda self: "é"\n'
+    anchor = _anchor("Café.handler", "method")
+    resolved = resolve(source, anchor, filename="mod.py")
+
+    assert resolved.indent == "    "
+    result = EDITOR.apply(source, _edit(anchor, text='handler = lambda self: "déjà"'), "mod.py")
+
+    assert result == 'x = "é"\n\nclass Café:\n    handler = lambda self: "déjà"\n'
+    ast.parse(result)
+
+
 def test_syntax_error_elsewhere_is_refused_with_line_and_column() -> None:
     source = "def good():\n    return 1\n\ndef broken(:\n    pass\n"
 
@@ -277,6 +329,21 @@ def test_syntax_error_elsewhere_is_refused_with_line_and_column() -> None:
     assert caught.value.code == INVALID_EDIT
     assert caught.value.line == 4
     assert caught.value.column is not None
+
+
+def test_parser_value_error_is_invalid_edit_without_a_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_args: object, **_kwargs: object) -> object:
+        raise ValueError("source code string cannot contain null bytes")
+
+    monkeypatch.setattr("orchid_coding.edit.resolver.ast.parse", boom)
+
+    with pytest.raises(EditError) as caught:
+        parse_python("x = 1", filename="mod.py")
+
+    assert caught.value.code == INVALID_EDIT
+    assert caught.value.line is None
+    assert caught.value.column is None
+    assert "null bytes" in caught.value.detail
 
 
 def test_one_line_function_replacement_does_not_leave_a_dangling_newline() -> None:
@@ -440,10 +507,13 @@ value = compute(1)
         _anchor("fetch", "function"),
     ]
 
+    lines = split_lines(source)
     for anchor in anchors:
-        anchor_text = _anchor_text(source, anchor)
-        assert sha256_text(anchor_text) == resolve(source, anchor, filename="mod.py").content_hash
-        assert EDITOR.apply(source, _edit(anchor, text=anchor_text), "mod.py") == source
+        resolved = resolve(source, anchor, filename="mod.py")
+        expected = "".join(lines[resolved.start_line - 1 : resolved.end_line])
+        assert resolved.anchor_text == expected
+        assert resolved.content_hash == sha256_bytes(expected.encode("utf-8"))
+        assert EDITOR.apply(source, _edit(anchor, text=resolved.anchor_text), "mod.py") == source
 
 
 def test_module_replace_can_empty_a_file_but_delete_is_for_deletion() -> None:

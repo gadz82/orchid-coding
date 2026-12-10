@@ -121,6 +121,16 @@ def test_cr_only_eof_boundaries_keep_the_terminator() -> None:
     assert splice("x = 1\r", _edit("append_module", "y = 2"), _span(1, 0)) == "x = 1\ry = 2\r"
 
 
+def test_replace_refuses_a_span_with_mixed_line_endings() -> None:
+    source = "def f():\r\n    return 1\n\nx = 2\n"
+
+    with pytest.raises(EditError) as caught:
+        splice(source, _edit("replace", "def f():\n    return 2"), _span(1, 2))
+
+    assert caught.value.code == INVALID_EDIT
+    assert "mixes line endings" in caught.value.detail
+
+
 def test_replace_reindents_a_nested_definition() -> None:
     source = "class C:\n    def m(self):\n        return 1\n"
 
@@ -244,9 +254,21 @@ def test_out_of_range_spans_are_refused(span: Span) -> None:
 def test_splice_never_imports_the_ast_module() -> None:
     path = PACKAGE_ROOT / "edit" / "splice.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names} | {
-        node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and not node.level
-    }
+    package = ("orchid_coding", "edit")
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = package[: max(0, len(package) - (node.level - 1))]
+                imported.add(".".join((*base, node.module)) if node.module else ".".join(base))
+            elif node.module:
+                imported.add(node.module)
 
     assert "ast" not in imported
     assert not any(module.startswith("ast.") for module in imported)
+    assert not any(
+        module == "orchid_coding.edit.resolver" or module.startswith("orchid_coding.edit.resolver.")
+        for module in imported
+    )

@@ -16,6 +16,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
+# The shared matcher is stdlib-only. Importing it also runs config/__init__, which pulls the
+# Pydantic schema; the applier itself uses no Pydantic model and must not.
 from ..config.globs import compile_pattern, matches
 from .ir import (
     ANCHOR_NOT_FOUND,
@@ -80,18 +82,19 @@ class EditApplier:
         """Apply ``edit`` and return a model-facing result; never raise an edit error."""
 
         anchor = edit.anchor
+        relative = anchor.file
         resolved_by = ""
         try:
             relative = self._relative_path(anchor.file)
-            backend = self._backend_for(relative)
-            resolved_by = backend.name
             self._require_scope(relative)
+            backend = self._select_backend(relative)
+            path = self._target_path(relative)
+            resolved_by = backend.name
             if edit.op == "delete" and not self._allow_delete:
                 raise EditError(
                     DELETE_NOT_ALLOWED,
                     f"{relative} was not deleted: target.allow_delete is false",
                 )
-            path = self._target_path(relative)
             raw = self._read(path, relative)
             try:
                 source = raw.decode("utf-8")
@@ -101,7 +104,15 @@ class EditApplier:
                     f"{relative} is not valid UTF-8 (byte {exc.start}); refusing to edit it as text",
                 ) from exc
 
-            anchor_text = backend.anchor_text(source, edit, relative)
+            anchor_text = self._call_backend(
+                backend,
+                "resolve",
+                relative,
+                backend.anchor_text,
+                source,
+                edit,
+                relative,
+            )
             expected = anchor.content_hash.strip().lower()
             if expected and sha256_text(anchor_text) != expected:
                 raise EditError(
@@ -110,7 +121,15 @@ class EditApplier:
                     "re-read the file and emit a fresh hash",
                 )
 
-            new_source = backend.apply(source, edit, relative)
+            new_source = self._call_backend(
+                backend,
+                "apply",
+                relative,
+                backend.apply,
+                source,
+                edit,
+                relative,
+            )
             new_bytes = new_source.encode("utf-8")
             before_sha = sha256_bytes(raw)
             after_sha = sha256_bytes(new_bytes)
@@ -118,7 +137,7 @@ class EditApplier:
         except EditError as exc:
             return EditResult(
                 ok=False,
-                file=anchor.file,
+                file=relative,
                 symbol=anchor.symbol,
                 resolved_by=resolved_by,
                 error_code=exc.code,
@@ -152,13 +171,21 @@ class EditApplier:
         return relative
 
     def _target_path(self, relative: str) -> Path:
+        lexical = self._root / relative
         try:
-            candidate = (self._root / relative).resolve(strict=False)
+            resolved = lexical.resolve(strict=False)
         except (OSError, RuntimeError) as exc:
             raise EditError(OUT_OF_SCOPE_PATH, f"{relative} cannot be resolved inside the worktree: {exc}") from exc
-        if candidate == self._root or not candidate.is_relative_to(self._root):
+        if resolved != lexical:
+            # A symlink in any component would make the bytes written differ from the
+            # path the glob scope approved, so no path with a symlink is written through.
+            raise EditError(
+                OUT_OF_SCOPE_PATH,
+                f"{relative} traverses a symlink ({lexical} -> {resolved}); refusing to write through it",
+            )
+        if lexical == self._root or not lexical.is_relative_to(self._root):
             raise EditError(OUT_OF_SCOPE_PATH, f"{relative} resolves outside the worktree {self._root}")
-        return candidate
+        return lexical
 
     def _require_scope(self, relative: str) -> None:
         if not any(matches(relative, pattern) for pattern in self._include):
@@ -177,6 +204,44 @@ class EditApplier:
 
             self._backend = PythonEditor()
         return self._backend
+
+    def _select_backend(self, relative: str) -> EditBackend:
+        try:
+            backend = self._backend_for(relative)
+        except EditError:
+            raise
+        except Exception as exc:
+            raise EditError(
+                INVALID_EDIT,
+                f"backend selection failed for {relative}: {type(exc).__name__}: {exc}",
+            ) from exc
+        if backend is None:
+            raise EditError(INVALID_EDIT, f"backend selection returned no backend for {relative}")
+        return backend
+
+    def _call_backend(
+        self,
+        backend: EditBackend,
+        action: str,
+        relative: str,
+        call: Callable[..., str],
+        *args: object,
+    ) -> str:
+        try:
+            result = call(*args)
+        except EditError:
+            raise
+        except Exception as exc:
+            raise EditError(
+                INVALID_EDIT,
+                f"backend {backend.name!r} could not {action} {relative}: {type(exc).__name__}: {exc}",
+            ) from exc
+        if not isinstance(result, str):
+            raise EditError(
+                INVALID_EDIT,
+                f"backend {backend.name!r} returned {type(result).__name__} from {action} {relative}; expected text",
+            )
+        return result
 
     def _read(self, path: Path, relative: str) -> bytes:
         if not path.is_file():
@@ -218,7 +283,15 @@ class EditApplier:
                     staged = temporary.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
                     raise EditError(INVALID_EDIT, f"staged text for {relative} is unreadable: {exc}") from exc
-                backend.validate(staged, relative)
+                try:
+                    backend.validate(staged, relative)
+                except EditError:
+                    raise
+                except Exception as exc:
+                    raise EditError(
+                        INVALID_EDIT,
+                        f"backend {backend.name!r} validation failed for {relative}: {type(exc).__name__}: {exc}",
+                    ) from exc
                 if mode is not None:
                     os.chmod(temporary, mode)
                 os.replace(temporary, path)
