@@ -31,10 +31,21 @@ __all__ = [
     "DecisionOutcome",
     "HostToolInvocation",
     "OrchidCodingStore",
+    "StoreConflictError",
     "UsageWindow",
 ]
 
 DecisionOutcome = Literal["decided", "already_decided", "conflict", "not_found"]
+
+
+class StoreConflictError(RuntimeError):
+    """The configured database already belongs to another store.
+
+    The coding store refuses to create its tables in a chat/event database;
+    the operator must point ``coding.store.path`` at a separate file.
+    """
+
+    code = "store_conflict"
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +147,8 @@ class UsageWindow:
     prompt_tokens: int
     completion_tokens: int
     calls: int
+    estimated_tokens: int
+    estimated_calls: int
 
 
 @dataclass(frozen=True, slots=True)

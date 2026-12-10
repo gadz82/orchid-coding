@@ -31,6 +31,7 @@ from .base import (
     DecisionOutcome,
     HostToolInvocation,
     OrchidCodingStore,
+    StoreConflictError,
     UsageWindow,
 )
 from .migrations import MIGRATIONS
@@ -63,6 +64,28 @@ _TASK_COLUMNS = {
     "payload",
 }
 _EDIT_AUTHORS = {"agent", "human"}
+
+# Tables that prove a database belongs to the chat/event store rather than the
+# coding store. The guard runs before any PRAGMA or migration writes.
+_RESERVED_CHAT_TABLES = {
+    "_migrations",
+    "agent_configs",
+    "chat_messages",
+    "chat_sessions",
+    "conversation_summaries",
+    "job_runs",
+    "mcp_client_registrations",
+    "mcp_gateway_auth_codes",
+    "mcp_gateway_clients",
+    "mcp_gateway_tokens",
+    "mcp_oauth_tokens",
+    "schedules",
+    "signal_queue",
+    "signal_queue_dead_letter",
+    "signal_sources",
+    "signals",
+    "triggers",
+}
 
 
 def _now() -> str:
@@ -251,22 +274,35 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         async with self._open_lock:
             if self._connection is not None:
                 return
+            created_database = not self._is_memory and not self._path.exists()
             if not self._is_memory:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
+                parent = self._path.parent
+                if not parent.exists():
+                    parent.mkdir(parents=True, mode=0o700)
+                    try:
+                        parent.chmod(0o700)
+                    except OSError:
+                        pass
             connection = await aiosqlite.connect(str(self._path))
             connection.row_factory = aiosqlite.Row
-            await connection.execute("PRAGMA foreign_keys = ON")
-            await connection.execute("PRAGMA busy_timeout = 5000")
-            if not self._is_memory:
-                cursor = await connection.execute("PRAGMA journal_mode = WAL")
-                await cursor.fetchone()
             try:
+                await self._guard_database(connection)
+                await connection.execute("PRAGMA foreign_keys = ON")
+                await connection.execute("PRAGMA busy_timeout = 5000")
+                if not self._is_memory:
+                    cursor = await connection.execute("PRAGMA journal_mode = WAL")
+                    await cursor.fetchone()
                 await self._migrate(connection)
+                await connection.commit()
             except Exception:
                 await connection.close()
                 raise
-            await connection.commit()
             self._connection = connection
+            if created_database and not self._is_memory:
+                try:
+                    self._path.chmod(0o600)
+                except OSError:
+                    pass
 
     async def close(self) -> None:
         async with self._open_lock:
@@ -300,6 +336,19 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 (migration.VERSION, migration.DESCRIPTION, _now()),
             )
             await connection.commit()
+
+    async def _guard_database(self, connection: aiosqlite.Connection) -> None:
+        cursor = await connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        tables = {row["name"] for row in await cursor.fetchall()}
+        if "_coding_migrations" in tables:
+            return
+        conflicts = sorted(tables & _RESERVED_CHAT_TABLES)
+        if conflicts:
+            raise StoreConflictError(
+                f"refusing to use {self._path} as a coding store: it contains "
+                f"{', '.join(conflicts)} and no _coding_migrations; "
+                "configure a separate coding.store.path"
+            )
 
     async def _fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> Any:
         cursor = await self._conn().execute(sql, tuple(parameters))
@@ -623,7 +672,13 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             SELECT window_key, model, role,
                    SUM(prompt_tokens) AS prompt_tokens,
                    SUM(completion_tokens) AS completion_tokens,
-                   COUNT(*) AS calls
+                   COUNT(*) AS calls,
+                   SUM(
+                       CASE WHEN estimated = 1
+                            THEN prompt_tokens + completion_tokens
+                            ELSE 0 END
+                   ) AS estimated_tokens,
+                   SUM(CASE WHEN estimated = 1 THEN 1 ELSE 0 END) AS estimated_calls
             FROM coding_llm_usage
         """
         parameters: list[Any] = []
@@ -640,6 +695,8 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 prompt_tokens=row["prompt_tokens"],
                 completion_tokens=row["completion_tokens"],
                 calls=row["calls"],
+                estimated_tokens=row["estimated_tokens"],
+                estimated_calls=row["estimated_calls"],
             )
             for row in rows
         ]
@@ -728,19 +785,12 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         return _heartbeat_from_row(row) if row is not None else None
 
     async def bind_job(self, binding: CodingJobBinding) -> CodingJobBinding:
-        existing = await self.get_job_binding(binding.job_run_id, binding.attempt_number)
-        if existing is not None:
-            if existing.run_id != binding.run_id:
-                raise ValueError(
-                    f"job run {binding.job_run_id!r} attempt {binding.attempt_number} "
-                    f"is already bound to coding run {existing.run_id!r}"
-                )
-            return existing
         connection = self._conn()
         await connection.execute(
             """
             INSERT INTO coding_job_bindings (job_run_id, attempt_number, run_id, trigger_id, bound_at)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (job_run_id, attempt_number) DO NOTHING
             """,
             (
                 binding.job_run_id,
@@ -751,7 +801,19 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             ),
         )
         await connection.commit()
-        return binding
+        row = await self._fetchone(
+            "SELECT * FROM coding_job_bindings WHERE job_run_id = ? AND attempt_number = ?",
+            (binding.job_run_id, binding.attempt_number),
+        )
+        if row is None:
+            raise RuntimeError(f"coding job binding disappeared after insert: {binding.job_run_id}")
+        stored = _binding_from_row(row)
+        if stored.run_id != binding.run_id:
+            raise ValueError(
+                f"job run {binding.job_run_id!r} attempt {binding.attempt_number} "
+                f"is already bound to coding run {stored.run_id!r}"
+            )
+        return stored
 
     async def get_job_binding(self, job_run_id: str, attempt_number: int = 1) -> CodingJobBinding | None:
         row = await self._fetchone(

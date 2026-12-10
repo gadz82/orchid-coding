@@ -16,6 +16,7 @@ from .base import (
     DecisionOutcome,
     HostToolInvocation,
     OrchidCodingStore,
+    StoreConflictError,
     UsageWindow,
 )
 from .sqlite import DEFAULT_CODING_DB_PATH, OrchidSQLiteCodingStore
@@ -36,5 +37,6 @@ __all__ = [
     "HostToolInvocation",
     "OrchidCodingStore",
     "OrchidSQLiteCodingStore",
+    "StoreConflictError",
     "UsageWindow",
 ]

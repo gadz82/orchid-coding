@@ -13,6 +13,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src" / "orchid_coding"
+FORBIDDEN_PACKAGES = {
+    "docker",
+    "orchid_api",
+    "orchid_cli",
+    "orchid_storage_postgres",
+    "orchid_storage_sqlite",
+}
 
 
 def _source_files() -> Iterator[Path]:
@@ -34,10 +41,6 @@ def _imports(path: Path) -> Iterator[tuple[str, bool]]:
                 yield node.module, False
 
 
-def _roots(path: Path) -> set[str]:
-    return {module.split(".")[0] for module, relative in _imports(path) if not relative}
-
-
 def test_package_never_imports_the_api_or_the_cli() -> None:
     offenders: list[str] = []
     for path in _source_files():
@@ -48,12 +51,27 @@ def test_package_never_imports_the_api_or_the_cli() -> None:
     assert offenders == []
 
 
-def test_package_never_imports_the_storage_plugin_or_docker() -> None:
+def test_package_never_imports_a_storage_plugin_or_docker() -> None:
     offenders: list[str] = []
     for path in _source_files():
         for module, relative in _imports(path):
-            if not relative and module.split(".")[0] in {"orchid_storage_sqlite", "docker"}:
+            if not relative and module.split(".")[0] in FORBIDDEN_PACKAGES:
                 offenders.append(f"{path.relative_to(PACKAGE_ROOT)} imports {module}")
+
+    assert offenders == []
+
+
+def test_orchid_ai_is_imported_through_public_modules_only() -> None:
+    offenders: list[str] = []
+    for path in _source_files():
+        for module, relative in _imports(path):
+            if relative or not (module == "orchid_ai" or module.startswith("orchid_ai.")):
+                continue
+            parts = module.split(".")
+            if len(parts) > 1 and parts[1] == "core":
+                offenders.append(f"{path.relative_to(PACKAGE_ROOT)} imports internal {module}")
+            if any(part.startswith("_") for part in parts[1:]):
+                offenders.append(f"{path.relative_to(PACKAGE_ROOT)} imports private {module}")
 
     assert offenders == []
 

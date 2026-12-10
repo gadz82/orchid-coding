@@ -1,18 +1,23 @@
 """Load, merge, validate and resolve the optional ``coding:`` configuration.
 
-Precedence is nearest-first: the repository file overrides the user file. Every
-relative path resolves against the highest-precedence configuration file, so a
-run started from a repository does not depend on the caller's working directory.
+Precedence is nearest-first: the repository file overrides the user file.
+Relative path fields are resolved against the file that declared them *before*
+the layers merge, so a user-layer path never inherits the repository directory.
+
+Quota is validated against the resolved agents: every role agent's primary
+model and optional fallback model must be a key in the model-id-keyed
+``quota.models`` matrix.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
+from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
 from .schema import CodingConfig, CompatConfig
@@ -33,6 +38,7 @@ USER_CONFIG_NAMES: tuple[Path, ...] = (
 )
 
 _ROLE_NAMES = ("planner", "implementer", "verifier")
+_FRAMEWORK_DEFAULT_MODEL = OrchidLLMConfig().model
 
 
 class CodingConfigError(ValueError):
@@ -54,10 +60,8 @@ class ConfigLayer:
     path: Path | None
     present: bool
     has_coding: bool = False
-
-    @property
-    def applied(self) -> bool:
-        return self.present and self.has_coding
+    applied: bool = False
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -73,7 +77,7 @@ class LoadedCodingConfig:
         lines.append(f"  effective: {self.source_path}" if self.source_path else "  effective: (none)")
         for layer in self.layers:
             if layer.name == "defaults":
-                state = "applied" if layer.applied else "not used"
+                state = "applied for omitted keys" if layer.applied else "not used"
                 lines.append(f"  defaults: built-in defaults ({state})")
                 continue
             if layer.applied:
@@ -83,8 +87,15 @@ class LoadedCodingConfig:
             else:
                 state = "absent"
             lines.append(f"  {layer.name}: {layer.path} ({state})")
-        compat_keys = ", ".join(CompatConfig.model_fields)
-        lines.append(f"  compat: {compat_keys} ({self.config.compat.v1_marker}, inert)")
+        lines.append("  effective values:")
+        lines.append(f"    workspace.repository: {self.config.workspace.repository}")
+        lines.append(f"    workspace.worktree_root: {self.config.workspace.worktree_root}")
+        lines.append(f"    store.path: {self.config.store.path}")
+        lines.append(f"    sandbox.network: {self.config.sandbox.network}")
+        compat = self.config.compat
+        for name in CompatConfig.model_fields:
+            value = getattr(compat, name)
+            lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, inert)")
         return tuple(lines)
 
     def render_resolution(self) -> str:
@@ -96,19 +107,22 @@ def load_coding_config(
     *,
     repository: str | Path | None = None,
     home: str | Path | None = None,
-    agent_names: Collection[str] | None = None,
+    agent_names: Iterable[str] | None = None,
+    validate_targets: bool = True,
 ) -> LoadedCodingConfig:
     """Load the coding configuration from an explicit file or the nearest layer.
 
-    ``repository`` is both the discovery start when ``path`` is absent and the
-    workspace override when the caller needs a different target than the file.
-    ``agent_names`` overrides the ``agents:`` keys used to validate role agents.
+    ``repository`` is both the discovery start when ``path`` is absent and an
+    override of ``workspace.repository`` in every case. ``agent_names``
+    overrides the ``agents:`` keys for role validation; when it is ``None`` the
+    effective ``agents:`` section is authoritative and must contain every role
+    agent. ``validate_targets`` may be disabled only for synthetic configs that
+    do not point at a real repository.
     """
 
     home_path = _absolute(Path(home) if home is not None else Path.home(), base=Path.cwd())
     search_root = _absolute(Path(repository) if repository is not None else Path.cwd(), base=Path.cwd())
 
-    documents: list[tuple[Path, dict[str, Any]]]
     if path is not None:
         config_path = _absolute(Path(path), base=Path.cwd())
         if not config_path.is_file():
@@ -128,47 +142,80 @@ def load_coding_config(
                 f"{home_path / USER_CONFIG_NAMES[0]}"
             )
 
-    documents_by_path = {document_path: document for document_path, document in documents}
-    layers = [
-        ConfigLayer(
-            layer.name,
-            layer.path,
-            layer.present,
-            has_coding=_has_coding(documents_by_path[layer.path]) if layer.path in documents_by_path else False,
-        )
-        for layer in layers
-    ]
-
-    merged: dict[str, Any] = {}
+    merged_document: dict[str, Any] = {}
     for _, document in reversed(documents):
-        merged = _deep_merge(merged, document)
+        merged_document = _deep_merge(merged_document, document)
 
-    coding_block = merged.get("coding")
-    if coding_block is None:
+    if "decisions" in merged_document:
+        raise CodingConfigError(
+            "a top-level 'decisions:' block is a v1 contract and is not supported in v0; "
+            "remove it from the coding configuration"
+        )
+
+    coding_blocks: list[dict[str, Any]] = []
+    source_path: Path | None = None
+    for document_path, document in documents:
+        if "coding" not in document:
+            continue
+        coding = document["coding"]
+        if not isinstance(coding, Mapping):
+            raise CodingConfigError(f"the 'coding:' block in {document_path} must be a mapping of configuration keys")
+        if source_path is None:
+            source_path = document_path
+        coding_blocks.append(_resolve_layer_paths(coding, base_dir=document_path.parent, home=home_path))
+    if source_path is None:
         searched = ", ".join(str(document_path) for document_path, _ in documents)
         raise CodingConfigError(f"no 'coding:' block found in {searched}")
-    if not isinstance(coding_block, Mapping):
-        raise CodingConfigError("the 'coding:' block must be a mapping of configuration keys")
+
+    merged_coding: dict[str, Any] = {}
+    for block in reversed(coding_blocks):
+        merged_coding = _deep_merge(merged_coding, block)
 
     try:
-        config = CodingConfig.model_validate(dict(coding_block))
+        config = CodingConfig.model_validate(merged_coding)
     except ValidationError as exc:
         raise CodingConfigError(f"invalid coding configuration: {_format_validation_error(exc)}") from exc
 
-    resolved_agent_names = (
-        {str(name) for name in agent_names} if agent_names is not None else _agent_names(merged.get("agents"))
-    )
-    if resolved_agent_names:
-        _require_role_agents(config, resolved_agent_names)
+    if agent_names is not None:
+        resolved_agent_names = {str(name) for name in agent_names}
+    else:
+        resolved_agent_names = _agent_names(merged_document.get("agents"))
+    _require_role_agents(config, resolved_agent_names)
 
-    source_path = documents[0][0]
-    config = _resolve_paths(
-        config,
-        base_dir=source_path.parent,
-        home=home_path,
-        repository_override=search_root if path is None and repository is not None else None,
-    )
-    return LoadedCodingConfig(config=config, source_path=source_path, layers=tuple(layers))
+    if "quota" in merged_coding:
+        _require_quota_models(config, merged_document)
+
+    config = _resolve_effective_paths(config, base_dir=source_path.parent, home=home_path)
+    if repository is not None:
+        config = config.model_copy(
+            update={"workspace": config.workspace.model_copy(update={"repository": search_root})}
+        )
+
+    if validate_targets:
+        _validate_target_includes(config.target.include, config.workspace.repository)
+
+    coding_paths = {
+        document_path for document_path, document in documents if isinstance(document.get("coding"), Mapping)
+    }
+    resolved_layers = [
+        ConfigLayer(
+            "defaults",
+            None,
+            False,
+            applied=True,
+            detail="applied for omitted keys",
+        )
+        if layer.name == "defaults"
+        else ConfigLayer(
+            layer.name,
+            layer.path,
+            layer.present,
+            has_coding=layer.path in coding_paths,
+            applied=layer.present and layer.path in coding_paths,
+        )
+        for layer in layers
+    ]
+    return LoadedCodingConfig(config=config, source_path=source_path, layers=tuple(resolved_layers))
 
 
 def _discover_layers(search_root: Path, home: Path) -> list[ConfigLayer]:
@@ -197,34 +244,106 @@ def _agent_names(section: Any) -> set[str]:
     return set()
 
 
-def _require_role_agents(config: CodingConfig, agent_names: Collection[str]) -> None:
+def _require_role_agents(config: CodingConfig, agent_names: Iterable[str]) -> None:
     if config.roles is None:
         return
-    known = ", ".join(sorted(agent_names)) or "none"
+    names = {str(name) for name in agent_names}
+    known = ", ".join(sorted(names)) or "none"
     for role in _ROLE_NAMES:
         agent = getattr(config.roles, role).agent
-        if agent not in agent_names:
+        if agent not in names:
             raise CodingConfigError(
                 f"coding.roles.{role}.agent {agent!r} is not defined in the agents: section; known agents: {known}"
             )
 
 
-def _resolve_paths(
-    config: CodingConfig,
-    *,
-    base_dir: Path,
-    home: Path,
-    repository_override: Path | None,
-) -> CodingConfig:
-    repository = repository_override if repository_override is not None else config.workspace.repository
+def _require_quota_models(config: CodingConfig, merged_document: Mapping[str, Any]) -> None:
+    if config.roles is None:
+        return
+    agents = merged_document.get("agents")
+    if not isinstance(agents, Mapping):
+        raise CodingConfigError(
+            "coding.quota.models requires an agents: section to resolve every role agent's llm.model and fallback_model"
+        )
+    defaults = merged_document.get("defaults")
+    for role in _ROLE_NAMES:
+        agent_name = getattr(config.roles, role).agent
+        entry = agents.get(agent_name)
+        model, fallback = _resolved_agent_models(entry if isinstance(entry, Mapping) else {}, defaults)
+        if model not in config.quota.models:
+            raise CodingConfigError(
+                f"coding.quota.models is missing model {model!r} used by coding.roles.{role}.agent {agent_name!r}"
+            )
+        if fallback is not None and fallback not in config.quota.models:
+            raise CodingConfigError(
+                f"coding.quota.models is missing fallback_model {fallback!r} used by "
+                f"coding.roles.{role}.agent {agent_name!r}"
+            )
+
+
+def _resolved_agent_models(agent: Mapping[str, Any], defaults: Any) -> tuple[str, str | None]:
+    llm = agent.get("llm")
+    if isinstance(llm, Mapping):
+        return _model_name(llm.get("model")) or _FRAMEWORK_DEFAULT_MODEL, _model_name(llm.get("fallback_model"))
+    default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
+    if isinstance(default_llm, Mapping):
+        return (
+            _model_name(default_llm.get("model")) or _FRAMEWORK_DEFAULT_MODEL,
+            _model_name(default_llm.get("fallback_model")),
+        )
+    return _FRAMEWORK_DEFAULT_MODEL, None
+
+
+def _model_name(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _resolve_layer_paths(coding: Mapping[str, Any], *, base_dir: Path, home: Path) -> dict[str, Any]:
+    resolved = dict(coding)
+    workspace = resolved.get("workspace")
+    if isinstance(workspace, Mapping):
+        workspace = dict(workspace)
+        for key in ("repository", "worktree_root"):
+            value = workspace.get(key)
+            if isinstance(value, (str, Path)):
+                workspace[key] = str(_resolve_path(Path(value), base_dir=base_dir, home=home))
+        resolved["workspace"] = workspace
+    store = resolved.get("store")
+    if isinstance(store, Mapping):
+        store = dict(store)
+        value = store.get("path")
+        if isinstance(value, (str, Path)):
+            store["path"] = str(_resolve_path(Path(value), base_dir=base_dir, home=home))
+        resolved["store"] = store
+    return resolved
+
+
+def _resolve_effective_paths(config: CodingConfig, *, base_dir: Path, home: Path) -> CodingConfig:
     workspace = config.workspace.model_copy(
         update={
-            "repository": _resolve_path(repository, base_dir=base_dir, home=home),
+            "repository": _resolve_path(config.workspace.repository, base_dir=base_dir, home=home),
             "worktree_root": _resolve_path(config.workspace.worktree_root, base_dir=base_dir, home=home),
         }
     )
     store = config.store.model_copy(update={"path": _resolve_path(config.store.path, base_dir=base_dir, home=home)})
     return config.model_copy(update={"workspace": workspace, "store": store})
+
+
+def _validate_target_includes(patterns: list[str], repository: Path) -> None:
+    if not repository.is_dir():
+        return
+    for pattern in patterns:
+        try:
+            match = next((candidate for candidate in repository.glob(pattern) if candidate.is_file()), None)
+        except (OSError, ValueError):
+            match = None
+        if match is None:
+            raise CodingConfigError(
+                f"target.include entry {pattern!r} matches no file under {repository}; "
+                "the run will not fall back to the whole repository"
+            )
 
 
 def _resolve_path(path: Path, *, base_dir: Path, home: Path) -> Path:

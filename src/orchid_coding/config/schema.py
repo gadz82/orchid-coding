@@ -4,6 +4,10 @@ Every model forbids unknown keys. The error message names the rejected key and
 the accepted shape, so a typo fails before a run starts. ``compat`` is accepted
 for forward compatibility and is inert in v0; ``memory`` and top-level
 ``decisions`` bindings are v1 contracts and are therefore rejected.
+
+``quota.models`` is keyed by model id, not by role: a model shared by several
+roles appears once, and the loader checks every role agent's resolved primary
+and fallback model against those keys.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ __all__ = [
     "LimitsConfig",
     "QuotaConfig",
     "QuotaModelConfig",
+    "QuotaRole",
     "RoleConfig",
     "RolesConfig",
     "RuntimeConfig",
@@ -34,6 +39,7 @@ __all__ = [
 ]
 
 QuotaWindow = Literal["5h", "week", "month"]
+QuotaRole = Literal["bulk", "complex", "review", "escalation"]
 DEFAULT_QUOTA_WINDOWS: tuple[QuotaWindow, ...] = ("5h", "week", "month")
 
 _MEMORY_LIMIT = re.compile(r"^\d+(?:\.\d+)?[bkmgBKMG]$")
@@ -51,10 +57,10 @@ class StrictModel(BaseModel):
     def _reject_unknown_keys(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        unknown = sorted(key for key in data if key not in cls.model_fields)
+        unknown = [key for key in data if key not in cls.model_fields]
         if unknown:
-            accepted = ", ".join(sorted(cls.model_fields))
-            rejected = ", ".join(repr(key) for key in unknown)
+            accepted = ", ".join(sorted(cls.model_fields, key=str))
+            rejected = ", ".join(repr(key) for key in sorted(unknown, key=str))
             raise ValueError(f"unknown key(s) {rejected}; accepted keys: {accepted}")
         return data
 
@@ -127,14 +133,14 @@ class RolesConfig(StrictModel):
 class LimitsConfig(StrictModel):
     """Per-run and per-task ceilings; every limit is positive."""
 
-    max_tasks: int = Field(default=10, gt=0)
+    max_tasks: int = Field(default=12, gt=0)
     max_attempts_per_task: int = Field(default=3, gt=0)
-    max_edit_rounds_per_task: int = Field(default=3, gt=0)
-    max_tool_rounds_per_task: int = Field(default=20, gt=0)
-    max_llm_calls_per_task: int = Field(default=12, gt=0)
+    max_edit_rounds_per_task: int = Field(default=8, gt=0)
+    max_tool_rounds_per_task: int = Field(default=40, gt=0)
+    max_llm_calls_per_task: int = Field(default=48, gt=0)
     deadline_minutes: int = Field(default=90, gt=0)
-    max_tokens_per_task: int = Field(default=60_000, gt=0)
-    max_diff_lines: int = Field(default=2_000, gt=0)
+    max_tokens_per_task: int = Field(default=120_000, gt=0)
+    max_diff_lines: int = Field(default=600, gt=0)
 
 
 def _default_allowlist() -> list[list[str]]:
@@ -192,18 +198,15 @@ class SandboxConfig(StrictModel):
 
 
 class QuotaModelConfig(StrictModel):
-    """One role's primary model, fallback and per-window token limits."""
+    """One model in the quota matrix, classified by the role it serves.
 
-    model: str = Field(min_length=1)
-    fallback: str | None = None
+    The matrix is keyed by model id, so a model shared by several roles
+    appears once. Role agents resolve their ``llm.model`` and
+    ``llm.fallback_model`` into these keys at load time.
+    """
+
+    role: QuotaRole
     limits: dict[str, int] = Field(default_factory=dict)
-
-    @field_validator("fallback")
-    @classmethod
-    def _fallback_is_not_blank(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("quota.models.*.fallback must be omitted or name a model")
-        return value
 
     @model_validator(mode="after")
     def _limits_are_positive(self) -> QuotaModelConfig:
@@ -214,15 +217,13 @@ class QuotaModelConfig(StrictModel):
                 raise ValueError(f"quota.models.*.limits.{window} must be positive")
         return self
 
-    @model_validator(mode="after")
-    def _fallback_differs_from_primary(self) -> QuotaModelConfig:
-        if self.fallback is not None and self.fallback == self.model:
-            raise ValueError("quota.models.*.fallback must differ from the primary model")
-        return self
-
 
 class QuotaConfig(StrictModel):
-    """Token windows shared by every role, with a declared fallback policy."""
+    """Token windows shared by every role, with a declared fallback policy.
+
+    ``models`` is keyed by model id, not by role: every role agent's
+    resolved primary and fallback model must be a key here.
+    """
 
     windows: list[QuotaWindow] = Field(default_factory=lambda: list(DEFAULT_QUOTA_WINDOWS))
     models: dict[str, QuotaModelConfig] = Field(default_factory=dict)
@@ -240,13 +241,13 @@ class QuotaConfig(StrictModel):
     @model_validator(mode="after")
     def _limits_match_windows(self) -> QuotaConfig:
         declared = set(self.windows)
-        for role, config in self.models.items():
-            if not role.strip():
-                raise ValueError("quota.models keys must name a role")
+        for model, config in self.models.items():
+            if not model.strip():
+                raise ValueError("quota.models keys must name a model")
             unknown = sorted(set(config.limits) - declared)
             if unknown:
                 raise ValueError(
-                    f"quota.models.{role}.limits has unknown window(s) {', '.join(unknown)}; "
+                    f"quota.models.{model}.limits has unknown window(s) {', '.join(unknown)}; "
                     f"declared windows: {', '.join(self.windows)}"
                 )
         return self
@@ -255,12 +256,12 @@ class QuotaConfig(StrictModel):
 class ContextSharesConfig(StrictModel):
     """Fraction of the context budget reserved for each prompt segment."""
 
-    instructions: float = 0.08
-    task: float = 0.07
+    instructions: float = 0.05
+    task: float = 0.10
     repo_map: float = 0.15
     symbols: float = 0.45
-    prior_attempts: float = 0.10
-    tool_output: float = 0.15
+    attempts: float = 0.15
+    tool_output: float = 0.10
 
     @field_validator("*")
     @classmethod

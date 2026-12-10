@@ -20,8 +20,6 @@ classifiers = [
 ]
 keywords = ["ai", "agents", "coding", "sandbox", "worktree", "sqlite"]
 dependencies = [
-    # Development floor: the local orchid library is 1.13.0 while the coding
-    # JobSpec fields ship. The publication release raises this to >=1.14.0.
     "orchid-ai>=1.13.0",
     "pydantic>=2,<3",
     "typer>=0.12,<1",
@@ -39,8 +37,6 @@ dev = [
 ]
 
 [project.entry-points."orchid_cli.commands"]
-# Declarative hook: orchid-cli discovers "coding" only when this package is
-# installed. The app module ships with the facade prompt.
 coding = "orchid_coding.cli.app:app"
 
 [project.urls]

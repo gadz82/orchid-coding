@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import sqlite3
+import stat
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,7 @@ from orchid_coding.store import (
     CodingUsage,
     HostToolInvocation,
     OrchidSQLiteCodingStore,
+    StoreConflictError,
 )
 
 NOW = "2026-01-01T00:00:00+00:00"
@@ -338,6 +341,8 @@ async def test_usage_round_trip_and_window_aggregation(store: OrchidSQLiteCoding
             created_at=LATER,
         )
     )
+    await store.close()
+    await store.open()
 
     windows = await store.usage_windows()
     assert len(windows) == 2
@@ -345,6 +350,11 @@ async def test_usage_round_trip_and_window_aggregation(store: OrchidSQLiteCoding
     assert five_hour.prompt_tokens == 150
     assert five_hour.completion_tokens == 30
     assert five_hour.calls == 2
+    assert five_hour.estimated_tokens == 60
+    assert five_hour.estimated_calls == 1
+    weekly = next(window for window in windows if window.window_key == "week:bucket-1")
+    assert weekly.estimated_tokens == 0
+    assert weekly.estimated_calls == 0
     assert [window.window_key for window in await store.usage_windows(run_id="other")] == []
 
 
@@ -546,6 +556,53 @@ async def test_the_store_creates_the_database_directory(tmp_path: Path) -> None:
     await coding_store.close()
 
     assert path.is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
+async def test_the_store_creates_a_private_directory_and_database(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "coding.db"
+    coding_store = OrchidSQLiteCodingStore(path)
+    await coding_store.open()
+    await coding_store.close()
+
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+async def test_refuses_to_use_a_chat_database(tmp_path: Path) -> None:
+    chat_database = tmp_path / "chats.db"
+    connection = sqlite3.connect(chat_database)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+            CREATE TABLE chat_messages (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL);
+            CREATE TABLE job_runs (run_id TEXT PRIMARY KEY, spec TEXT NOT NULL);
+            INSERT INTO chat_sessions (id, title) VALUES ('chat-1', 'Old chat');
+            """
+        )
+        connection.commit()
+        before_schema = list(connection.execute("SELECT name, sql FROM sqlite_master ORDER BY name"))
+    finally:
+        connection.close()
+    before_bytes = chat_database.read_bytes()
+
+    coding_store = OrchidSQLiteCodingStore(chat_database)
+    with pytest.raises(StoreConflictError) as caught:
+        await coding_store.open()
+
+    assert caught.value.code == "store_conflict"
+    assert "chat_sessions" in str(caught.value)
+    assert chat_database.read_bytes() == before_bytes
+
+    connection = sqlite3.connect(chat_database)
+    try:
+        after_schema = list(connection.execute("SELECT name, sql FROM sqlite_master ORDER BY name"))
+    finally:
+        connection.close()
+    assert after_schema == before_schema
+    assert "_coding_migrations" not in {name for name, _ in after_schema}
+    assert "coding_runs" not in {name for name, _ in after_schema}
 
 
 async def test_in_memory_store_works() -> None:
