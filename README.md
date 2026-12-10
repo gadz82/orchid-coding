@@ -54,7 +54,8 @@ coding:
 The loader resolves `~` and relative path fields against the file that declares them, requires every
 role agent in the effective `agents:` section (or an explicit agent-name set for embedding), and
 exposes the effective configuration plus the resolution layers for the interactive startup print.
-A `target.include` glob must match at least one file in the resolved repository.
+A literal `target.include` path must exist; a glob with no current match is reported as a warning so
+a future file stays in scope. When `coding.enabled` is false, only structural validation runs.
 
 `coding.quota.models` is keyed by model id. Every role agent's resolved `llm.model` and optional
 `llm.fallback_model` must be a key; a model shared by several roles appears once.
@@ -67,8 +68,8 @@ user-layer path never inherits the repository directory.
 
 `OrchidCodingStore` is the port; `OrchidSQLiteCodingStore` is the v0 adapter. The database is a
 separate SQLite file (default `~/.orchid/coding/coding.db`), created on first use with WAL mode,
-foreign keys on, and idempotent migrations. The coding store refuses to create its tables in a
-chat/event database and reports `store_conflict` instead.
+foreign keys on, and idempotent migrations. The coding store refuses any non-empty database that is
+not a coding store, and any mixed chat/coding database, reporting `store_conflict` instead.
 
 Approval decisions are a compare-and-set on `decided_at IS NULL` and return one of `decided`,
 `already_decided`, `conflict` or `not_found`, which the facade and the future HTTP router map to

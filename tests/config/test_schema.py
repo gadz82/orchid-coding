@@ -10,6 +10,7 @@ from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
 from orchid_coding.config import CodingConfig, CodingConfigError, load_coding_config
+from orchid_coding.config.globs import GlobPatternError, compile_pattern, has_glob_magic, matches
 from orchid_coding.config.schema import ContextSharesConfig
 
 ROLES = {
@@ -506,21 +507,21 @@ def test_repository_override_applies_with_an_explicit_path(tmp_path: Path) -> No
     assert loaded.config.workspace.repository == target.resolve()
 
 
-def test_target_include_must_match_a_file(tmp_path: Path) -> None:
+def test_target_include_must_match_a_literal_path(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
     config_path = write_yaml(
         repo / ".orchid-coding.yaml",
-        {"agents": AGENTS, "coding": coding(target={"include": ["docs/**/*.md"]})},
+        {"agents": AGENTS, "coding": coding(target={"include": ["docs/guide.md"]})},
     )
 
     with pytest.raises(CodingConfigError) as caught:
         load_coding_config(config_path)
 
     assert caught.value.code == "config_invalid"
-    assert "docs/**/*.md" in str(caught.value)
-    assert "matches no file" in str(caught.value)
+    assert "docs/guide.md" in str(caught.value)
+    assert "does not exist" in str(caught.value)
 
 
 def test_target_include_matching_a_file_is_accepted(tmp_path: Path) -> None:
@@ -535,9 +536,101 @@ def test_target_include_matching_a_file_is_accepted(tmp_path: Path) -> None:
     loaded = load_coding_config(config_path)
 
     assert loaded.config.target.include == ["src/**/*.py"]
+    assert loaded.warnings == ()
 
 
-def test_validate_targets_false_is_explicitly_available_for_synthetic_configs(tmp_path: Path) -> None:
+def test_target_include_root_file_literal_is_accepted(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["README.md"]})},
+    )
+
+    loaded = load_coding_config(config_path)
+
+    assert loaded.config.target.include == ["README.md"]
+    assert loaded.warnings == ()
+
+
+def test_target_include_future_glob_is_a_warning(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["src/**/*.py"]})},
+    )
+
+    loaded = load_coding_config(config_path)
+
+    assert len(loaded.warnings) == 1
+    assert "src/**/*.py" in loaded.warnings[0]
+    assert "currently matches no file" in loaded.warnings[0]
+    assert "warnings:" in loaded.render_resolution()
+    assert "src/**/*.py" in loaded.render_resolution()
+
+
+def test_empty_repository_accepts_the_recursive_default_with_a_warning(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config_path = write_yaml(
+        tmp_path / "config" / "coding.yaml",
+        {
+            "agents": AGENTS,
+            "coding": coding(workspace={"repository": "../repo"}, target={"include": ["**/*"]}),
+        },
+    )
+
+    loaded = load_coding_config(config_path)
+
+    assert loaded.config.workspace.repository == repo.resolve()
+    assert len(loaded.warnings) == 1
+    assert "**/*" in loaded.warnings[0]
+
+
+def test_target_include_malformed_glob_is_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["[abc"]})},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert caught.value.code == "config_invalid"
+    assert "[abc" in str(caught.value)
+    assert "not a valid glob" in str(caught.value)
+
+
+def test_glob_matcher_handles_one_level_and_recursive_wildcards() -> None:
+    assert matches("a.py", "*.py") is True
+    assert matches("src/a.py", "*.py") is False
+    assert matches("a.py", "**/*.py") is True
+    assert matches("src/a.py", "**/*.py") is True
+    assert matches("src/a/b.py", "src/**/*.py") is True
+    assert matches("src/a.py", "src/**/*.py") is True
+    assert matches("src/a.txt", "src/**/*.py") is False
+    assert matches("a1.py", "a[0-9].py") is True
+    assert matches("ab.py", "a[0-9].py") is False
+    assert matches("ab.py", "a?.py") is True
+    assert matches("a/b.py", "a?.py") is False
+    assert has_glob_magic("src/**/*.py") is True
+    assert has_glob_magic("src/app.py") is False
+
+
+def test_glob_matcher_rejects_malformed_syntax() -> None:
+    with pytest.raises(GlobPatternError, match="unterminated character class"):
+        compile_pattern("[abc")
+    with pytest.raises(GlobPatternError, match="must not be empty"):
+        compile_pattern("")
+
+
+def test_validate_targets_false_is_an_explicit_test_seam(tmp_path: Path) -> None:
     config_path = write_yaml(
         tmp_path / "coding.yaml",
         {"agents": AGENTS, "coding": coding(target={"include": ["docs/**/*.md"]})},
@@ -546,25 +639,91 @@ def test_validate_targets_false_is_explicitly_available_for_synthetic_configs(tm
     loaded = load_coding_config(config_path, validate_targets=False)
 
     assert loaded.config.target.include == ["docs/**/*.md"]
+    assert loaded.warnings == ()
+
+
+def test_disabled_config_skips_role_quota_and_target_semantics(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "coding": {
+                "enabled": False,
+                "roles": {
+                    "planner": {"agent": "stale-planner"},
+                    "implementer": {"agent": "stale-implementer"},
+                    "verifier": {"agent": "stale-verifier"},
+                },
+                "quota": {"models": {"not-used-model": {"role": "bulk", "limits": {"5h": 100}}}},
+                "target": {"include": ["missing/**/*.py"]},
+            }
+        },
+    )
+
+    loaded = load_coding_config(config_path)
+
+    assert loaded.config.enabled is False
+    assert loaded.config.roles is not None
+    assert loaded.config.roles.planner.agent == "stale-planner"
+    assert loaded.warnings == ()
+
+
+def test_disabled_config_still_validates_structure(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": {"enabled": False, "bogus": True}},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert "'bogus'" in str(caught.value)
+    assert "accepted keys:" in str(caught.value)
 
 
 def test_loader_prints_the_resolution_with_effective_values(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     home = tmp_path / "home"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    host_tool = {
+        "name": "make",
+        "argv_prefix": ["make"],
+        "executable_sha256": "b" * 64,
+        "cwd": "repository",
+        "timeout_seconds": 60,
+        "env_allowlist": [],
+        "requires_approval": True,
+    }
     config_path = write_yaml(
         repo / ".orchid-coding.yaml",
-        {"agents": AGENTS, "coding": coding()},
+        {
+            "agents": AGENTS,
+            "coding": coding(
+                target={"include": ["src/**/*.py"]},
+                quota=QUOTA,
+                host_tools=[host_tool],
+            ),
+        },
     )
 
     loaded = load_coding_config(repository=repo, home=home)
     rendered = loaded.render_resolution()
 
     assert loaded.source_path == config_path.resolve()
+    assert loaded.warnings == ()
     assert "repository:" in rendered
     assert "user:" in rendered
     assert "defaults: built-in defaults (applied for omitted keys)" in rendered
     assert f"workspace.repository: {repo.resolve()}" in rendered
     assert f"store.path: {(home / '.orchid/coding/coding.db').resolve()}" in rendered
+    assert "sandbox.network: none" in rendered
+    assert "target.include: ['src/**/*.py']" in rendered
+    assert "limits: max_tasks=12" in rendered
+    assert "max_diff_lines=600" in rendered
+    assert "quota.models: fallback-model (escalation), planner-model (complex)" in rendered
+    assert "host_tools: make (sha256 pinned: bbbbbbbbbbbb)" in rendered
     assert "compat.read_agents_md: False (v1, inert)" in rendered
     assert "compat.skill_paths: [] (v1, inert)" in rendered
 

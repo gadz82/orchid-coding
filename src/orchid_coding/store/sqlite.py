@@ -1,9 +1,10 @@
 """aiosqlite adapter for :class:`OrchidCodingStore`.
 
 The adapter owns one connection for its lifetime, enables WAL and foreign keys,
-and applies the package's own idempotent migrations on open. It never opens the
-chat/event database: the coding database is a separate file that is safe to
-delete.
+and applies the package's own idempotent migrations on open. It refuses any
+non-empty database that is not a coding store, and any database that mixes
+coding tables with chat/event tables, so it never creates coding tables in
+another component's database. The coding database is safe to delete.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from .base import (
     UsageWindow,
 )
 from .migrations import MIGRATIONS
+from .migrations.v001_initial import EXPECTED_TABLES as V001_EXPECTED_TABLES
 
 __all__ = ["DEFAULT_CODING_DB_PATH", "OrchidSQLiteCodingStore"]
 
@@ -72,7 +74,12 @@ _RESERVED_CHAT_TABLES = {
     "agent_configs",
     "chat_messages",
     "chat_sessions",
+    "checkpoint_blobs",
+    "checkpoint_migrations",
+    "checkpoint_writes",
+    "checkpoints",
     "conversation_summaries",
+    "ingestion_manifest",
     "job_runs",
     "mcp_client_registrations",
     "mcp_gateway_auth_codes",
@@ -85,6 +92,7 @@ _RESERVED_CHAT_TABLES = {
     "signal_sources",
     "signals",
     "triggers",
+    "writes",
 }
 
 
@@ -279,13 +287,10 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 parent = self._path.parent
                 if not parent.exists():
                     parent.mkdir(parents=True, mode=0o700)
-                    try:
-                        parent.chmod(0o700)
-                    except OSError:
-                        pass
+                    self._chmod(parent, 0o700)
             connection = await aiosqlite.connect(str(self._path))
-            connection.row_factory = aiosqlite.Row
             try:
+                connection.row_factory = aiosqlite.Row
                 await self._guard_database(connection)
                 await connection.execute("PRAGMA foreign_keys = ON")
                 await connection.execute("PRAGMA busy_timeout = 5000")
@@ -295,14 +300,21 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 await self._migrate(connection)
                 await connection.commit()
             except Exception:
+                if created_database and not self._is_memory:
+                    self._chmod(self._path, 0o600)
                 await connection.close()
                 raise
             self._connection = connection
-            if created_database and not self._is_memory:
-                try:
-                    self._path.chmod(0o600)
-                except OSError:
-                    pass
+            if not self._is_memory:
+                self._chmod(self._path.parent, 0o700)
+                self._chmod(self._path, 0o600)
+
+    @staticmethod
+    def _chmod(path: Path, mode: int) -> None:
+        try:
+            path.chmod(mode)
+        except OSError:
+            pass
 
     async def close(self) -> None:
         async with self._open_lock:
@@ -340,14 +352,30 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
     async def _guard_database(self, connection: aiosqlite.Connection) -> None:
         cursor = await connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         tables = {row["name"] for row in await cursor.fetchall()}
-        if "_coding_migrations" in tables:
-            return
         conflicts = sorted(tables & _RESERVED_CHAT_TABLES)
+        if "_coding_migrations" not in tables:
+            if not tables:
+                return
+            if conflicts:
+                detail = f"contains reserved chat/event table(s) {', '.join(conflicts)}"
+            else:
+                detail = f"contains non-coding table(s) {', '.join(sorted(tables))}"
+            raise StoreConflictError(
+                f"refusing to use {self._path} as a coding store: it {detail} and no "
+                "_coding_migrations; configure a separate coding.store.path"
+            )
         if conflicts:
             raise StoreConflictError(
-                f"refusing to use {self._path} as a coding store: it contains "
-                f"{', '.join(conflicts)} and no _coding_migrations; "
+                f"refusing to use {self._path} as a coding store: it mixes coding tables with "
+                f"reserved chat/event table(s) {', '.join(conflicts)}; "
                 "configure a separate coding.store.path"
+            )
+        missing = sorted(V001_EXPECTED_TABLES - tables)
+        if missing:
+            raise StoreConflictError(
+                f"refusing to use {self._path} as a coding store: _coding_migrations exists but "
+                f"expected coding table(s) are missing: {', '.join(missing)}; "
+                "delete the file or restore it from a valid coding database"
             )
 
     async def _fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> Any:

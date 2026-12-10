@@ -559,11 +559,34 @@ async def test_the_store_creates_the_database_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
-async def test_the_store_creates_a_private_directory_and_database(tmp_path: Path) -> None:
-    path = tmp_path / "private" / "coding.db"
+async def test_the_store_tightens_existing_directory_and_database_permissions(tmp_path: Path) -> None:
+    parent = tmp_path / "private"
+    parent.mkdir()
+    parent.chmod(0o755)
+    path = parent / "coding.db"
+    path.write_bytes(b"")
+    path.chmod(0o644)
+
     coding_store = OrchidSQLiteCodingStore(path)
     await coding_store.open()
     await coding_store.close()
+
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
+async def test_a_failed_open_still_tightens_a_created_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "private" / "coding.db"
+    coding_store = OrchidSQLiteCodingStore(path)
+
+    async def fail_migration(connection: object) -> None:
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr(coding_store, "_migrate", fail_migration)
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        await coding_store.open()
 
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -603,6 +626,117 @@ async def test_refuses_to_use_a_chat_database(tmp_path: Path) -> None:
     assert after_schema == before_schema
     assert "_coding_migrations" not in {name for name, _ in after_schema}
     assert "coding_runs" not in {name for name, _ in after_schema}
+
+
+async def test_refuses_an_arbitrary_non_coding_database(tmp_path: Path) -> None:
+    path = tmp_path / "other.db"
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    coding_store = OrchidSQLiteCodingStore(path)
+    with pytest.raises(StoreConflictError) as caught:
+        await coding_store.open()
+
+    assert caught.value.code == "store_conflict"
+    assert "non-coding table(s) users" in str(caught.value)
+
+
+async def test_reserved_ingestion_manifest_is_named(tmp_path: Path) -> None:
+    path = tmp_path / "events.db"
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE ingestion_manifest (path TEXT PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    coding_store = OrchidSQLiteCodingStore(path)
+    with pytest.raises(StoreConflictError) as caught:
+        await coding_store.open()
+
+    assert "ingestion_manifest" in str(caught.value)
+
+
+async def test_refuses_a_mixed_chat_and_coding_database(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.db"
+    coding_store = OrchidSQLiteCodingStore(path)
+    await coding_store.open()
+    await coding_store.close()
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE chat_sessions (id TEXT PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = OrchidSQLiteCodingStore(path)
+    with pytest.raises(StoreConflictError) as caught:
+        await reopened.open()
+
+    assert "mixes coding tables" in str(caught.value)
+    assert "chat_sessions" in str(caught.value)
+
+    connection = sqlite3.connect(path)
+    try:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    finally:
+        connection.close()
+    assert "coding_runs" in tables
+
+
+async def test_refuses_a_partial_coding_marker(tmp_path: Path) -> None:
+    path = tmp_path / "partial.db"
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            """
+            CREATE TABLE _coding_migrations (
+                version TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    coding_store = OrchidSQLiteCodingStore(path)
+    with pytest.raises(StoreConflictError) as caught:
+        await coding_store.open()
+
+    message = str(caught.value)
+    assert "expected coding table(s) are missing" in message
+    assert "coding_runs" in message
+
+
+async def test_a_fresh_empty_database_is_allowed(tmp_path: Path) -> None:
+    path = tmp_path / "empty.db"
+    sqlite3.connect(path).close()
+
+    coding_store = OrchidSQLiteCodingStore(path)
+    await coding_store.open()
+    await coding_store.create_run(make_run())
+    assert (await coding_store.get_run("run-1")) is not None
+    await coding_store.close()
+
+
+async def test_a_normal_coding_database_reopens(tmp_path: Path) -> None:
+    path = tmp_path / "coding.db"
+    first = OrchidSQLiteCodingStore(path)
+    await first.open()
+    await first.create_run(make_run())
+    await first.close()
+
+    reopened = OrchidSQLiteCodingStore(path)
+    await reopened.open()
+    assert (await reopened.get_run("run-1")) is not None
+    await reopened.close()
 
 
 async def test_in_memory_store_works() -> None:

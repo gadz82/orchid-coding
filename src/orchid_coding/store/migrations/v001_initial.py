@@ -10,6 +10,25 @@ from __future__ import annotations
 VERSION = "001"
 DESCRIPTION = "Initial coding run, task, edit, approval and audit schema"
 
+EXPECTED_TABLES = frozenset(
+    {
+        "coding_runs",
+        "coding_tasks",
+        "coding_edits",
+        "coding_approvals",
+        "coding_llm_usage",
+        "coding_context_manifests",
+        "coding_symbol_cache",
+        "coding_host_tool_invocations",
+        "coding_heartbeats",
+        "coding_job_bindings",
+        "coding_decisions",
+        "coding_sessions",
+        "coding_skill_activations",
+        "coding_memory",
+    }
+)
+
 _SQLITE_UP = [
     # ── Runs ──────────────────────────────────────────────────────────────
     """

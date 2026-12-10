@@ -20,6 +20,7 @@ import yaml
 from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
+from .globs import GlobPatternError, compile_pattern, has_glob_magic
 from .schema import CodingConfig, CompatConfig
 
 __all__ = [
@@ -71,6 +72,7 @@ class LoadedCodingConfig:
     config: CodingConfig
     source_path: Path | None
     layers: tuple[ConfigLayer, ...]
+    warnings: tuple[str, ...] = ()
 
     def resolution_lines(self) -> tuple[str, ...]:
         lines = ["coding configuration"]
@@ -92,10 +94,27 @@ class LoadedCodingConfig:
         lines.append(f"    workspace.worktree_root: {self.config.workspace.worktree_root}")
         lines.append(f"    store.path: {self.config.store.path}")
         lines.append(f"    sandbox.network: {self.config.sandbox.network}")
+        lines.append(f"    target.include: {list(self.config.target.include)!r}")
+        limits = ", ".join(f"{name}={value}" for name, value in self.config.limits.model_dump().items())
+        lines.append(f"    limits: {limits}")
+        lines.append(f"    quota.windows: {', '.join(self.config.quota.windows)}")
+        quota_models = (
+            ", ".join(f"{name} ({config.role})" for name, config in sorted(self.config.quota.models.items())) or "none"
+        )
+        lines.append(f"    quota.models: {quota_models}")
+        host_tools = (
+            ", ".join(f"{tool.name} (sha256 pinned: {tool.executable_sha256[:12]})" for tool in self.config.host_tools)
+            or "none"
+        )
+        lines.append(f"    host_tools: {host_tools}")
         compat = self.config.compat
         for name in CompatConfig.model_fields:
             value = getattr(compat, name)
             lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, inert)")
+        if self.warnings:
+            lines.append("  warnings:")
+            for warning in self.warnings:
+                lines.append(f"    {warning}")
         return tuple(lines)
 
     def render_resolution(self) -> str:
@@ -116,8 +135,10 @@ def load_coding_config(
     override of ``workspace.repository`` in every case. ``agent_names``
     overrides the ``agents:`` keys for role validation; when it is ``None`` the
     effective ``agents:`` section is authoritative and must contain every role
-    agent. ``validate_targets`` may be disabled only for synthetic configs that
-    do not point at a real repository.
+    agent. ``validate_targets`` is an explicit test seam: production callers
+    leave it ``True`` so literal include paths and glob syntax are checked.
+    Target semantics and role/quota checks are skipped when ``coding.enabled``
+    is false; structural Pydantic validation still runs.
     """
 
     home_path = _absolute(Path(home) if home is not None else Path.home(), base=Path.cwd())
@@ -176,14 +197,15 @@ def load_coding_config(
     except ValidationError as exc:
         raise CodingConfigError(f"invalid coding configuration: {_format_validation_error(exc)}") from exc
 
-    if agent_names is not None:
-        resolved_agent_names = {str(name) for name in agent_names}
-    else:
-        resolved_agent_names = _agent_names(merged_document.get("agents"))
-    _require_role_agents(config, resolved_agent_names)
+    if config.enabled:
+        if agent_names is not None:
+            resolved_agent_names = {str(name) for name in agent_names}
+        else:
+            resolved_agent_names = _agent_names(merged_document.get("agents"))
+        _require_role_agents(config, resolved_agent_names)
 
-    if "quota" in merged_coding:
-        _require_quota_models(config, merged_document)
+        if "quota" in merged_coding:
+            _require_quota_models(config, merged_document)
 
     config = _resolve_effective_paths(config, base_dir=source_path.parent, home=home_path)
     if repository is not None:
@@ -191,8 +213,10 @@ def load_coding_config(
             update={"workspace": config.workspace.model_copy(update={"repository": search_root})}
         )
 
-    if validate_targets:
-        _validate_target_includes(config.target.include, config.workspace.repository)
+    if config.enabled and validate_targets:
+        warnings = _validate_target_includes(config.target.include, config.workspace.repository)
+    else:
+        warnings = []
 
     coding_paths = {
         document_path for document_path, document in documents if isinstance(document.get("coding"), Mapping)
@@ -215,7 +239,9 @@ def load_coding_config(
         )
         for layer in layers
     ]
-    return LoadedCodingConfig(config=config, source_path=source_path, layers=tuple(resolved_layers))
+    return LoadedCodingConfig(
+        config=config, source_path=source_path, layers=tuple(resolved_layers), warnings=tuple(warnings)
+    )
 
 
 def _discover_layers(search_root: Path, home: Path) -> list[ConfigLayer]:
@@ -331,19 +357,32 @@ def _resolve_effective_paths(config: CodingConfig, *, base_dir: Path, home: Path
     return config.model_copy(update={"workspace": workspace, "store": store})
 
 
-def _validate_target_includes(patterns: list[str], repository: Path) -> None:
+def _validate_target_includes(patterns: list[str], repository: Path) -> list[str]:
+    warnings: list[str] = []
     if not repository.is_dir():
-        return
+        return warnings
     for pattern in patterns:
         try:
-            match = next((candidate for candidate in repository.glob(pattern) if candidate.is_file()), None)
-        except (OSError, ValueError):
-            match = None
-        if match is None:
-            raise CodingConfigError(
-                f"target.include entry {pattern!r} matches no file under {repository}; "
-                "the run will not fall back to the whole repository"
-            )
+            matcher = compile_pattern(pattern)
+        except GlobPatternError as exc:
+            raise CodingConfigError(f"target.include entry {pattern!r} is not a valid glob: {exc}") from exc
+        if not has_glob_magic(pattern):
+            if not (repository / pattern).exists():
+                raise CodingConfigError(f"target.include entry {pattern!r} does not exist under {repository}")
+            continue
+        if not _any_file_matches(repository, matcher):
+            warnings.append(f"target.include entry {pattern!r} currently matches no file under {repository}")
+    return warnings
+
+
+def _any_file_matches(repository: Path, matcher: Any) -> bool:
+    try:
+        for candidate in repository.rglob("*"):
+            if candidate.is_file() and matcher.match(candidate.relative_to(repository).as_posix()):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def _resolve_path(path: Path, *, base_dir: Path, home: Path) -> Path:

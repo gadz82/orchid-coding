@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .globs import GlobPatternError, compile_pattern, has_glob_magic, matches
 from .loader import (
     CodingConfigError,
     ConfigLayer,
@@ -35,6 +36,7 @@ __all__ = [
     "ConfigLayer",
     "ContextConfig",
     "ContextSharesConfig",
+    "GlobPatternError",
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
@@ -49,5 +51,8 @@ __all__ = [
     "StoreConfig",
     "TargetConfig",
     "WorkspaceConfig",
+    "compile_pattern",
+    "has_glob_magic",
     "load_coding_config",
+    "matches",
 ]
