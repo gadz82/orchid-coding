@@ -1,0 +1,16 @@
+"""Ordered coding store migrations.
+
+The runner lives in :mod:`orchid_coding.store.sqlite`; it applies each module's
+``up(conn)`` once and records the version in ``_coding_migrations``. The
+storage plugin's runner is deliberately not imported.
+"""
+
+from __future__ import annotations
+
+from types import ModuleType
+
+from . import v001_initial
+
+__all__ = ["MIGRATIONS", "v001_initial"]
+
+MIGRATIONS: tuple[ModuleType, ...] = (v001_initial,)
