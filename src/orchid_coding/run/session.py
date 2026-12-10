@@ -3,43 +3,57 @@
 The session is the in-memory owner of one run. It reads and writes only
 :class:`OrchidCodingStore`; it never enters the LangGraph chat graph and never
 touches a checkpoint. The workspace, executor, planner, clock and budget counter
-are injected so the lifecycle can be tested without git, Docker or a model.
+are injected so the lifecycle can be tested without git, Docker or a model, and
+blocking workspace calls run in a worker thread.
 
 Every task is persisted before and after its executor attempt. A committed task
-is never executed again; a resume starts at the first uncommitted task. On every
-terminal stop the session snapshots the worktree diff and stores the run outcome
-on the last task row, because the v0 run table has no payload column and the
-partial diff must survive a process exit.
+is never executed again; a resume starts at the first uncommitted task. A run is
+created in ``planning``, all tasks are persisted, and only then does it become
+``running``: a crash between task inserts is not resumable as if the plan were
+complete.
+
+Terminal outcome ordering is deliberate. The carrier task payload (or the
+run-outcome decision for a zero-task failure) is written first, then the run row.
+A crash between the two leaves the run in its previous status; the next resume
+validates the plan, clears stale run payload, and recomputes the worktree diff.
+There is no cross-process lock; one live process owns a run at a time, and the
+heartbeat/Bloom binding that enforces that is P-016's concern.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
-from ..store.base import CodingRun, OrchidCodingStore
+from ..store.base import CodingDecision, CodingRun, CodingTask, OrchidCodingStore
 from ..workspace.workspace import OrchidWorkspace
-from .scheduler import Scheduler
-from .task import CodingTaskSpec, RunTask, TaskOutcome
+from .scheduler import Scheduler, SchedulerError
+from .task import CodingTaskSpec, RunTask, TaskOutcome, TaskStateError
 
 __all__ = [
     "BudgetCounter",
     "BudgetSnapshot",
+    "CallCeilingReached",
     "CancellationToken",
     "Clock",
     "CodingRunResult",
     "DeadlineExceeded",
     "NullBudgetCounter",
     "OrchidCodingRun",
+    "PauseRequested",
     "RunCancelled",
     "RunContext",
     "RunError",
     "RunExecutionError",
     "RunNotFoundError",
     "RunNotResumableError",
+    "RunOutcome",
     "RunStateError",
     "RunStatus",
     "SystemClock",
@@ -49,10 +63,17 @@ __all__ = [
     "WorkspaceSnapshot",
 ]
 
-RunStatus = Literal["pending", "running", "completed", "partial", "failed", "aborted", "paused"]
-_CANCEL_NOOP_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted"})
-_RUN_STATUSES: frozenset[str] = frozenset({"pending", "running", "completed", "partial", "failed", "aborted", "paused"})
+RunOutcome = Literal["completed", "partial", "failed", "aborted", "paused"]
+RunStatus = Literal["running", "completed", "partial", "failed", "aborted", "paused"]
+_RUN_OUTCOMES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "paused"})
+_STORED_RUN_STATUSES: frozenset[str] = frozenset({*_RUN_OUTCOMES, "pending", "planning", "running", "cancelled"})
+_CANCEL_NOOP_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
 _RESERVED_RUN_STATE = "run"
+_RESERVED_REQUEST = "request"
+_RUN_OUTCOME_POINT = "run_outcome"
+_RUN_OUTCOME_PROVIDER = "(session)"
+_MAX_STORED_DIFF_CHARS = 200_000
+_TRUNCATED_DIFF_MARKER = "\n... [diff truncated] ...\n"
 
 
 class RunError(RuntimeError):
@@ -95,6 +116,28 @@ class RunCancelled(RunError):
     """Raised by an executor when the run's cancellation token was observed."""
 
     code = "run_cancelled"
+
+
+class PauseRequested(RunError):
+    """A role requests a human boundary without failing its task.
+
+    The quota component raises :class:`CallCeilingReached` (a subclass) so the
+    run session can turn the typed signal into a paused run and preserve the
+    partial diff. The executor must not swallow it and return a failure.
+    """
+
+    code = "pause_required"
+
+    def __init__(self, reason: str, *, approval_id: str | None = None) -> None:
+        self.reason = reason
+        self.approval_id = approval_id
+        super().__init__(reason)
+
+
+class CallCeilingReached(PauseRequested):
+    """The per-task model-call ceiling was reached; P-013 raises this signal."""
+
+    code = "call_ceiling_reached"
 
 
 class Clock(Protocol):
@@ -173,7 +216,8 @@ class WorkspacePort(Protocol):
     """The worktree operations the session needs; the facade adapts :class:`WorkspaceGit`.
 
     ``load`` re-attaches to an existing worktree on resume and must fail with a
-    ``workspace_lost``-coded error rather than silently recreating it.
+    ``workspace_lost``-coded error rather than silently recreating it. The
+    session calls these blocking methods through ``asyncio.to_thread``.
     """
 
     def create(self, run_id: str) -> OrchidWorkspace:
@@ -184,6 +228,9 @@ class WorkspacePort(Protocol):
 
     def snapshot(self, workspace: OrchidWorkspace) -> WorkspaceSnapshot:
         """Capture the tracked diff against the base sha and the current head."""
+
+    def dispose(self, workspace: OrchidWorkspace) -> None:
+        """Remove the worktree and keep its branch; a start failure owns this cleanup."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +270,12 @@ class TaskPlanner(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class CodingRunResult:
-    """The run's public result; ``status`` is a terminal outcome after ``start``/``resume``."""
+    """The run's public result.
+
+    ``status`` is a terminal outcome after ``start``/``resume``; ``running`` is
+    only reported by a concurrent ``status()`` read. The public terminal
+    vocabulary is ``completed | partial | failed | aborted | paused``.
+    """
 
     run_id: str
     status: RunStatus
@@ -255,6 +307,18 @@ class _StoredRunState:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def has_content(self) -> bool:
+        return any(
+            (
+                self.last_committed_task_id,
+                self.diff,
+                self.diff_stat,
+                self.head_sha,
+                self.detail,
+                self.approval_id,
+            )
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> _StoredRunState:
@@ -321,41 +385,47 @@ class OrchidCodingRun:
         return self._cancellation
 
     async def start(self, *, tasks: Sequence[CodingTaskSpec] | None = None) -> CodingRunResult:
-        """Create the workspace and run row, then execute the plan.
+        """Create the workspace, plan, persist every task, then execute.
 
-        ``tasks`` is the facade's explicit plan; when omitted, the injected
-        planner is called once. A run without a planner executes its own spec as
-        a single task, so the session is useful before the roles exist.
+        The run is created in ``planning`` and only becomes ``running`` after
+        the whole plan is durably inserted, so a crash between inserts cannot
+        be mistaken for a complete plan. A start failure disposes the executor
+        and removes the worktree it created, keeping the branch.
         """
 
         if await self._store.get_run(self._run_id) is not None:
             raise RunStateError(f"run {self._run_id} already exists")
         started = self._now()
-        workspace = self._workspace.create(self._run_id)
+        workspace = await asyncio.to_thread(self._workspace.create, self._run_id)
         self._workspace_handle = workspace
-        run = CodingRun(
-            id=self._run_id,
-            goal=self._spec.goal,
-            status="running",
-            workspace_path=str(workspace.root),
-            created_at=_iso(started),
-            updated_at=_iso(started),
-            base_ref=workspace.base_ref,
-            base_sha=workspace.base_sha,
-            branch=workspace.branch,
-            config_hash=self._config_hash,
-            started_at=_iso(started),
-        )
-        await self._store.create_run(run)
-        context = self._context(workspace, deadline_at=started + self._deadline)
+        persisted: CodingRun | None = None
         try:
+            run = CodingRun(
+                id=self._run_id,
+                goal=self._spec.goal,
+                status="planning",
+                workspace_path=str(workspace.root),
+                created_at=_iso(started),
+                updated_at=_iso(started),
+                base_ref=workspace.base_ref,
+                base_sha=workspace.base_sha,
+                branch=workspace.branch,
+                config_hash=self._config_hash,
+                started_at=_iso(started),
+            )
+            persisted = await self._store.create_run(run)
+            context = self._context(workspace, deadline_at=started + self._deadline)
             specs = list(tasks) if tasks is not None else list(await self._request_plan(context))
             planned = self._build_tasks(specs, at=started)
             await self._persist_plan(planned)
-        except Exception as exc:
-            await self._abandon_start(exc)
+            run = await self._store.update_run(self._run_id, at=_iso(self._now()), status="running")
+            persisted = run
+        except asyncio.CancelledError:
             raise
-        return await self._execute(planned, context, run)
+        except Exception as exc:
+            await self._abandon_start(persisted, workspace, exc)
+            raise
+        return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
 
     async def resume(
         self,
@@ -365,41 +435,61 @@ class OrchidCodingRun:
     ) -> CodingRunResult:
         """Continue at the first uncommitted task; committed tasks are never rerun.
 
-        The deadline restarts for this attempt: a run that paused for a human
-        must not abort immediately because the original attempt was a day ago.
+        The deadline restarts for this attempt. A plan whose creation did not
+        finish is rejected rather than treated as complete, and a stored plan is
+        validated before the run is marked running. The creation ``max_tasks``
+        is not re-enforced on an existing plan.
         """
 
         run = await self._store.get_run(self._run_id)
         if run is None:
             raise RunNotFoundError(f"coding run {self._run_id} was not found")
+        if run.status not in _STORED_RUN_STATUSES:
+            raise RunNotResumableError(f"coding run {self._run_id} has unknown status {run.status!r}")
         if run.status == "completed":
             return await self.status()
         if run.status == "failed":
             raise RunNotResumableError(f"coding run {self._run_id} failed and is not resumable")
+        if run.status in {"pending", "planning"}:
+            raise RunNotResumableError(f"coding run {self._run_id} did not finish planning and is not resumable")
         stored = await self._store.list_tasks(self._run_id)
         if not stored:
             raise RunNotResumableError(f"coding run {self._run_id} has no stored tasks to resume")
-        tasks = tuple(RunTask.from_stored(task) for task in stored)
+        try:
+            tasks = tuple(RunTask.from_stored(task) for task in stored)
+        except TaskStateError as exc:
+            raise RunNotResumableError(f"coding run {self._run_id} has an invalid stored task: {exc}") from exc
         failed = [task.id for task in tasks if task.status == "failed"]
         if failed:
             raise RunNotResumableError(f"coding run {self._run_id} has failed task(s): {', '.join(failed)}")
+        scheduler = Scheduler(max_tasks=max(self._scheduler.max_tasks, len(tasks)))
+        try:
+            tasks = scheduler.order(tasks)
+        except SchedulerError as exc:
+            raise RunNotResumableError(f"coding run {self._run_id} has an invalid plan: {exc}") from exc
+        request = _request_from_stored(stored)
+        if request is not None:
+            self._spec = request
 
         handle = workspace or self._workspace_handle
         if handle is None:
-            handle = self._workspace.load(run)
+            handle = await asyncio.to_thread(self._workspace.load, run)
         self._workspace_handle = handle
         self._feedback = feedback
         self._cancellation = CancellationToken()
         now = self._now()
+        tasks = await self._clear_run_state(tasks, stored, at=now)
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
         context = self._context(handle, deadline_at=now + self._deadline)
-        return await self._execute(tasks, context, run)
+        return await self._run_guarded(tasks, context, run, scheduler=scheduler)
 
     async def cancel(self) -> None:
-        """Request cancellation; an active run stops at its next check.
+        """Request cancellation; an active run stops at its next task boundary.
 
         When no execution loop is active in this process, the stored run is
-        marked aborted here so the CLI abort path is honest even after a restart.
+        marked aborted here. Every attempt left ``started`` in an editing or
+        verifying task is closed as cancelled before the run outcome is
+        written, and a pending approval is invalidated.
         """
 
         self._cancellation.cancel()
@@ -414,32 +504,59 @@ class OrchidCodingRun:
         detail = "run cancelled"
         if handle is None:
             try:
-                handle = self._workspace.load(run)
+                handle = await asyncio.to_thread(self._workspace.load, run)
             except Exception as exc:  # noqa: BLE001 - cancellation must be recorded even when reattach fails
                 detail = _join_detail(detail, f"workspace unavailable: {exc}")
+        now = self._now()
+        tasks = tuple(RunTask.from_stored(task) for task in await self._store.list_tasks(self._run_id))
+        updated: list[RunTask] = []
+        for task in tasks:
+            if (
+                task.status in {"editing", "verifying"}
+                and task.last_attempt is not None
+                and task.last_attempt.status == "started"
+            ):
+                task = task.cancel_attempt(at=now, detail="run cancelled")
+                await self._save_task(task)
+            updated.append(task)
         snapshot, snapshot_error = await self._snapshot(handle)
         detail = _join_detail(detail, snapshot_error)
-        tasks = tuple(RunTask.from_stored(task) for task in await self._store.list_tasks(self._run_id))
-        state = _StoredRunState(
-            last_committed_task_id=_last_committed(tasks),
-            diff=snapshot.diff,
-            diff_stat=_diff_stat(snapshot.diff),
-            head_sha=snapshot.head_sha,
-            detail=detail,
-        )
-        await self._persist_outcome("aborted", state, tasks, self._now())
+        state = self._state_from_snapshot(snapshot, updated, detail=detail)
+        await self._persist_outcome("aborted", state, updated, now)
 
     async def status(self) -> CodingRunResult:
-        """Read the durable state without creating a workspace or calling the executor."""
+        """Read the durable state without creating a workspace or calling the executor.
+
+        A non-terminal run ignores any stored run payload: it is stale from the
+        previous attempt. A terminal run prefers the carrier payload and falls
+        back to the latest run-outcome decision (the only home for a zero-task
+        failure detail). The last committed task always falls back to the
+        committed rows when the stored pointer is missing or stale.
+        """
 
         run = await self._store.get_run(self._run_id)
         if run is None:
             raise RunNotFoundError(f"coding run {self._run_id} was not found")
         stored = await self._store.list_tasks(self._run_id)
-        tasks = tuple(RunTask.from_stored(task) for task in stored)
-        state = _read_run_state(tasks)
-        budget = await self._budget.snapshot()
-        return self._result(_as_run_status(run.status), tasks, state, budget, run)
+        detail: str | None = None
+        try:
+            tasks = tuple(RunTask.from_stored(task) for task in stored)
+        except TaskStateError as exc:
+            tasks = ()
+            detail = f"stored task invalid: {exc}"
+        status = _as_run_status(run.status)
+        if status == "running":
+            state = _StoredRunState(last_committed_task_id=_last_committed(tasks))
+        else:
+            state = _read_run_state(stored)
+            if not state.has_content():
+                state = await self._read_outcome_decision()
+            actual = _last_committed(tasks)
+            if state.last_committed_task_id != actual:
+                state = replace(state, last_committed_task_id=actual)
+        budget, budget_error = await self._budget_snapshot()
+        state = replace(state, detail=_join_detail(detail, state.detail, budget_error))
+        return self._result(status, tasks, state, budget, run)
 
     async def _request_plan(self, context: RunContext) -> Sequence[CodingTaskSpec]:
         if self._planner is None:
@@ -466,47 +583,74 @@ class OrchidCodingRun:
                 constraints=spec.constraints,
                 depends_on=dependencies,
                 created_at=at,
-            )
-            tasks.append(task.plan(at=at))
+            ).plan(at=at)
+            tasks.append(task)
         return self._scheduler.order(tasks)
 
     async def _persist_plan(self, tasks: Sequence[RunTask]) -> None:
         for task in tasks:
-            await self._store.create_task(task.to_store())
+            stored = task.to_store()
+            if task.sequence == 1:
+                stored = replace(stored, payload={**stored.payload, _RESERVED_REQUEST: self._spec.as_dict()})
+            await self._store.create_task(stored)
+
+    async def _run_guarded(
+        self,
+        tasks: Sequence[RunTask],
+        context: RunContext,
+        run: CodingRun,
+        *,
+        scheduler: Scheduler,
+    ) -> CodingRunResult:
+        try:
+            return await self._execute(tasks, context, run, scheduler=scheduler)
+        except asyncio.CancelledError:
+            raise
+        except RunExecutionError:
+            raise
+        except Exception as exc:
+            await self._record_unexpected_failure(exc)
+            raise
 
     async def _execute(
         self,
         tasks: Sequence[RunTask],
         context: RunContext,
         run: CodingRun,
+        *,
+        scheduler: Scheduler,
     ) -> CodingRunResult:
         state = {task.id: task for task in tasks}
         stop = "completed"
         detail: str | None = None
         approval_id: str | None = None
         error: BaseException | None = None
+        current: RunTask | None = None
+        cancellation: asyncio.CancelledError | None = None
         self._active = True
         try:
             try:
                 while True:
+                    task = scheduler.next_task(tuple(state.values()))
+                    if task is None:
+                        break
                     if self._cancellation.cancelled:
                         stop, detail = "cancelled", "run cancelled"
                         break
                     if self._now() >= context.deadline_at:
                         stop, detail = "deadline", "deadline exceeded"
                         break
-                    budget = await self._budget.snapshot()
+                    budget, budget_error = await self._budget_snapshot()
+                    detail = _join_detail(detail, budget_error)
                     if budget.exhausted:
                         stop, detail = "paused", "budget exhausted"
-                        break
-                    task = self._scheduler.next_task(tuple(state.values()))
-                    if task is None:
                         break
                     if task.status in {"editing", "verifying"}:
                         task = task.reset_for_resume(at=self._now())
                     if task.status == "pending":
                         task = task.plan(at=self._now())
                     task = task.begin_attempt(started_at=self._now())
+                    current = task
                     state[task.id] = task
                     await self._save_task(task)
                     task_context = replace(context, feedback=self._feedback)
@@ -515,17 +659,29 @@ class OrchidCodingRun:
                         outcome = await self._executor.execute(task, task_context)
                         if not isinstance(outcome, TaskOutcome):
                             raise TypeError(f"executor returned {type(outcome).__name__}, expected TaskOutcome")
+                    except PauseRequested as exc:
+                        task = task.pause(at=self._now(), detail=exc.reason)
+                        state[task.id] = task
+                        await self._save_task(task)
+                        stop, detail, approval_id = "paused", exc.reason, exc.approval_id
+                        current = None
+                        break
                     except RunCancelled:
                         task = task.cancel_attempt(at=self._now(), detail="run cancelled")
                         state[task.id] = task
                         await self._save_task(task)
                         stop, detail = "cancelled", "run cancelled"
+                        current = None
                         break
                     except DeadlineExceeded:
                         task = task.cancel_attempt(at=self._now(), detail="deadline exceeded")
                         state[task.id] = task
                         await self._save_task(task)
                         stop, detail = "deadline", "deadline exceeded"
+                        current = None
+                        break
+                    except asyncio.CancelledError as exc:
+                        cancellation = exc
                         break
                     except Exception as exc:  # noqa: BLE001 - executor defects are persisted and re-raised typed
                         message = f"internal_error: {type(exc).__name__}: {exc}"
@@ -533,6 +689,7 @@ class OrchidCodingRun:
                         state[task.id] = task
                         await self._save_task(task)
                         stop, detail, error = "error", message, exc
+                        current = None
                         break
                     now = self._now()
                     if outcome.status == "committed":
@@ -562,49 +719,95 @@ class OrchidCodingRun:
                         stop = "paused"
                         detail = outcome.detail
                         approval_id = outcome.approval_id
+                    current = None
                     state[task.id] = task
                     await self._save_task(task)
-                    if self._cancellation.cancelled:
-                        stop, detail = "cancelled", "run cancelled"
-                        break
                     if stop != "completed":
                         break
+            except asyncio.CancelledError as exc:
+                cancellation = exc
             finally:
                 dispose_error = await self._dispose_executor()
                 if dispose_error is not None:
                     detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
-                    if error is None:
-                        error = dispose_error
 
-            if self._cancellation.cancelled and stop != "cancelled":
-                stop, detail = "cancelled", "run cancelled"
-            final_tasks = self._scheduler.order(tuple(state.values()))
+            if cancellation is not None:
+                if (
+                    current is not None
+                    and current.status in {"editing", "verifying"}
+                    and current.last_attempt is not None
+                    and current.last_attempt.status == "started"
+                ):
+                    try:
+                        current = current.cancel_attempt(at=self._now(), detail="run cancelled")
+                    except TaskStateError:
+                        pass
+                    else:
+                        state[current.id] = current
+                        try:
+                            await self._save_task(current)
+                        except Exception:  # noqa: BLE001, S110 - the cancellation write below is the durable one
+                            pass
+                try:
+                    await asyncio.shield(self._persist_asyncio_cancellation(state, scheduler, detail=detail))
+                except Exception:  # noqa: BLE001, S110 - never replace the CancelledError with a write failure
+                    pass
+                raise cancellation
+
+            final_tasks = scheduler.order(tuple(state.values()))
             status = _status_for(stop, final_tasks)
             if status == "failed" and detail is None and stop == "completed":
                 detail = "no runnable task remained"
             snapshot, snapshot_error = await self._snapshot(self._workspace_handle)
             detail = _join_detail(detail, snapshot_error)
-            if self._cancellation.cancelled and stop != "cancelled":
-                stop, detail = "cancelled", "run cancelled"
-                status = _status_for(stop, final_tasks)
             if stop in {"cancelled", "deadline"}:
                 approval_id = None
-            stored_state = _StoredRunState(
-                last_committed_task_id=_last_committed(final_tasks),
-                diff=snapshot.diff,
-                diff_stat=_diff_stat(snapshot.diff),
-                head_sha=snapshot.head_sha,
-                detail=detail,
-                approval_id=approval_id,
-            )
+            stored_state = self._state_from_snapshot(snapshot, final_tasks, detail=detail, approval_id=approval_id)
             await self._persist_outcome(status, stored_state, final_tasks, self._now())
-            budget = await self._budget.snapshot()
+            budget, budget_error = await self._budget_snapshot()
+            if budget_error is not None:
+                stored_state = replace(stored_state, detail=_join_detail(stored_state.detail, budget_error))
             result = self._result(status, final_tasks, stored_state, budget, run)
         finally:
             self._active = False
         if error is not None:
             raise RunExecutionError(detail or "run failed with an internal error") from error
         return result
+
+    async def _persist_asyncio_cancellation(
+        self,
+        state: Mapping[str, RunTask],
+        scheduler: Scheduler,
+        *,
+        detail: str | None = None,
+    ) -> None:
+        final_tasks = scheduler.order(tuple(state.values()))
+        snapshot, snapshot_error = await self._snapshot(self._workspace_handle)
+        combined = _join_detail(detail, "run cancelled", snapshot_error)
+        stored_state = self._state_from_snapshot(snapshot, final_tasks, detail=combined)
+        await self._persist_outcome("aborted", stored_state, final_tasks, self._now())
+
+    async def _record_unexpected_failure(self, error: BaseException) -> None:
+        try:
+            run = await self._store.get_run(self._run_id)
+            if run is not None and run.status in _RUN_OUTCOMES | {"cancelled"}:
+                return
+            stored = await self._store.list_tasks(self._run_id)
+            tasks: tuple[RunTask, ...] = ()
+            try:
+                tasks = tuple(RunTask.from_stored(task) for task in stored)
+            except TaskStateError:
+                tasks = ()
+            detail = f"internal_error: {type(error).__name__}: {error}"
+            snapshot, snapshot_error = await self._snapshot(self._workspace_handle)
+            state = self._state_from_snapshot(
+                snapshot,
+                tasks,
+                detail=_join_detail(detail, snapshot_error),
+            )
+            await self._persist_outcome("failed", state, tasks, self._now())
+        except Exception:  # noqa: BLE001 - a broken store cannot record its own failure
+            return
 
     async def _save_task(self, task: RunTask) -> None:
         await self._store.update_task(
@@ -616,52 +819,155 @@ class OrchidCodingRun:
             target_paths=task.target_paths,
             attempts=len(task.attempts),
             verifier_verdict=task.verifier_verdict,
-            payload=task.payload_for_store(),
+            payload=self._payload_for_store(task),
         )
+
+    def _payload_for_store(self, task: RunTask) -> dict[str, Any]:
+        payload = task.payload_for_store()
+        if task.sequence == 1:
+            payload[_RESERVED_REQUEST] = self._spec.as_dict()
+        return payload
+
+    async def _clear_run_state(
+        self,
+        tasks: Sequence[RunTask],
+        stored: Sequence[CodingTask],
+        *,
+        at: datetime,
+    ) -> tuple[RunTask, ...]:
+        raw_by_id = {task.id: task for task in stored}
+        cleared: list[RunTask] = []
+        stamp = _iso(at)
+        for task in tasks:
+            raw = raw_by_id.get(task.id)
+            if raw is not None and _RESERVED_RUN_STATE in raw.payload:
+                await self._store.update_task(task.id, at=stamp, payload=self._payload_for_store(task))
+            cleared.append(task)
+        return tuple(cleared)
 
     async def _persist_outcome(
         self,
-        status: RunStatus,
+        status: RunOutcome,
         state: _StoredRunState,
         tasks: Sequence[RunTask],
         at: datetime,
     ) -> None:
-        changes: dict[str, Any] = {"status": status, "finished_at": _iso(at)}
+        stamp = _iso(at)
+        if status == "aborted":
+            approval_error = await self._invalidate_pending_approval(at)
+            state = replace(state, detail=_join_detail(state.detail, approval_error))
+        # Carrier (or outcome decision) first: the run row must never claim a
+        # terminal state before its durable payload exists.
+        if tasks:
+            carrier = max(tasks, key=lambda task: task.sequence)
+            payload = self._payload_for_store(carrier)
+            payload[_RESERVED_RUN_STATE] = state.as_dict()
+            await self._store.update_task(carrier.id, at=stamp, payload=payload)
+        await self._record_outcome_decision(status, state, at)
+        changes: dict[str, Any] = {"status": status, "finished_at": stamp}
         if state.head_sha is not None:
             changes["head_sha"] = state.head_sha
-        await self._store.update_run(self._run_id, at=_iso(at), **changes)
-        if not tasks:
-            return
-        carrier = max(tasks, key=lambda task: task.sequence)
-        payload = dict(carrier.payload)
-        payload[_RESERVED_RUN_STATE] = state.as_dict()
-        await self._store.update_task(carrier.id, at=_iso(at), payload=payload)
+        await self._store.update_run(self._run_id, at=stamp, **changes)
 
-    async def _abandon_start(self, error: BaseException) -> None:
-        # A start failure after the run row exists must not leave the row "running".
-        at = self._now()
-        state = _StoredRunState(detail=f"{type(error).__name__}: {error}")
+    async def _record_outcome_decision(self, status: RunOutcome, state: _StoredRunState, at: datetime) -> None:
+        payload = {"status": status, **state.as_dict()}
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=self._run_id,
+                point=_RUN_OUTCOME_POINT,
+                provider=_RUN_OUTCOME_PROVIDER,
+                outcome=json.dumps(payload, sort_keys=True),
+                created_at=_iso(at),
+            )
+        )
+
+    async def _read_outcome_decision(self) -> _StoredRunState:
+        decisions = await self._store.list_decisions(self._run_id)
+        for decision in reversed(decisions):
+            if decision.point != _RUN_OUTCOME_POINT:
+                continue
+            try:
+                data = json.loads(decision.outcome)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, Mapping):
+                return _StoredRunState.from_dict(data)
+        return _StoredRunState()
+
+    async def _invalidate_pending_approval(self, at: datetime) -> str | None:
         try:
-            await self._persist_outcome("failed", state, (), at)
+            pending = await self._store.get_pending_approval(self._run_id)
+            if pending is not None:
+                await self._store.decide_approval(pending.id, "aborted", at=_iso(at), feedback="run aborted")
+        except Exception as exc:  # noqa: BLE001 - an approval failure cannot block the abort
+            return f"approval invalidation failed: {exc}"
+        return None
+
+    async def _abandon_start(self, run: CodingRun | None, workspace: OrchidWorkspace, error: BaseException) -> None:
+        detail = f"{type(error).__name__}: {error}"
+        dispose_error = await self._dispose_executor()
+        detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
+        workspace_error = await self._dispose_workspace(workspace)
+        detail = _join_detail(detail, f"workspace disposal failed: {workspace_error}")
+        if run is None:
+            return
+        tasks: tuple[RunTask, ...] = ()
+        try:
+            stored = await self._store.list_tasks(self._run_id)
+            tasks = tuple(RunTask.from_stored(task) for task in stored)
+        except Exception:  # noqa: BLE001 - failure detail matters more than the partial plan
+            tasks = ()
+        try:
+            await self._persist_outcome("failed", _StoredRunState(detail=detail), tasks, self._now())
         except Exception:  # noqa: BLE001 - the start failure is the actionable one
-            # The original failure is the actionable one; the store failure is secondary.
             return
 
     async def _snapshot(self, workspace: OrchidWorkspace | None) -> tuple[WorkspaceSnapshot, str | None]:
         if workspace is None:
             return WorkspaceSnapshot(), None
         try:
-            return self._workspace.snapshot(workspace), None
+            return await asyncio.to_thread(self._workspace.snapshot, workspace), None
         except Exception as exc:  # noqa: BLE001 - a lost diff is reported without hiding the outcome
-            # Losing the diff must not hide the run outcome; the report explains it.
             return WorkspaceSnapshot(), f"workspace snapshot failed: {exc}"
+
+    async def _budget_snapshot(self) -> tuple[BudgetSnapshot, str | None]:
+        try:
+            return await self._budget.snapshot(), None
+        except Exception as exc:  # noqa: BLE001 - a quota read failure degrades, it does not stop the run
+            return BudgetSnapshot(), f"budget snapshot failed: {exc}"
 
     async def _dispose_executor(self) -> BaseException | None:
         try:
             await self._executor.dispose()
-        except Exception as exc:  # noqa: BLE001 - disposal failure becomes a typed run error
+        except Exception as exc:  # noqa: BLE001 - a disposal failure is reported, not fatal
             return exc
         return None
+
+    async def _dispose_workspace(self, workspace: OrchidWorkspace) -> BaseException | None:
+        try:
+            await asyncio.to_thread(self._workspace.dispose, workspace)
+        except Exception as exc:  # noqa: BLE001 - a cleanup failure is reported with the start failure
+            return exc
+        return None
+
+    def _state_from_snapshot(
+        self,
+        snapshot: WorkspaceSnapshot,
+        tasks: Sequence[RunTask],
+        *,
+        detail: str | None = None,
+        approval_id: str | None = None,
+    ) -> _StoredRunState:
+        diff = _bound_diff(snapshot.diff)
+        return _StoredRunState(
+            last_committed_task_id=_last_committed(tasks),
+            diff=diff,
+            diff_stat=_diff_stat(diff),
+            head_sha=snapshot.head_sha,
+            detail=detail,
+            approval_id=approval_id,
+        )
 
     def _context(self, workspace: OrchidWorkspace, *, deadline_at: datetime) -> RunContext:
         return RunContext(
@@ -683,6 +989,10 @@ class OrchidCodingRun:
         budget: BudgetSnapshot,
         run: CodingRun,
     ) -> CodingRunResult:
+        committed_ids = {task.id for task in tasks if task.status == "committed"}
+        last_committed = (
+            state.last_committed_task_id if state.last_committed_task_id in committed_ids else _last_committed(tasks)
+        )
         return CodingRunResult(
             run_id=self._run_id,
             status=status,
@@ -696,7 +1006,7 @@ class OrchidCodingRun:
             report_path=Path(run.report_path) if run.report_path else None,
             detail=state.detail,
             approval_id=state.approval_id,
-            last_committed_task_id=state.last_committed_task_id,
+            last_committed_task_id=last_committed,
         )
 
     def _now(self) -> datetime:
@@ -710,6 +1020,18 @@ def _task_id(run_id: str, sequence: int) -> str:
     return f"{run_id}-task-{sequence:03d}"
 
 
+def _request_from_stored(tasks: Sequence[Any]) -> CodingTaskSpec | None:
+    for task in sorted(tasks, key=lambda item: item.sequence):
+        raw = task.payload.get(_RESERVED_REQUEST)
+        if not isinstance(raw, Mapping):
+            continue
+        try:
+            return CodingTaskSpec.from_dict(raw)
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
 def _iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
@@ -721,7 +1043,7 @@ def _last_committed(tasks: Sequence[RunTask]) -> str | None:
     return max(committed, key=lambda task: task.sequence).id
 
 
-def _read_run_state(tasks: Sequence[RunTask]) -> _StoredRunState:
+def _read_run_state(tasks: Sequence[CodingTask]) -> _StoredRunState:
     for task in sorted(tasks, key=lambda item: item.sequence, reverse=True):
         raw = task.payload.get(_RESERVED_RUN_STATE)
         if isinstance(raw, Mapping):
@@ -729,7 +1051,7 @@ def _read_run_state(tasks: Sequence[RunTask]) -> _StoredRunState:
     return _StoredRunState()
 
 
-def _status_for(stop: str, tasks: Sequence[RunTask]) -> RunStatus:
+def _status_for(stop: str, tasks: Sequence[RunTask]) -> RunOutcome:
     if stop in {"cancelled", "deadline"}:
         return "aborted"
     if stop == "paused":
@@ -740,6 +1062,12 @@ def _status_for(stop: str, tasks: Sequence[RunTask]) -> RunStatus:
     if tasks and all(task.status == "committed" for task in tasks):
         return "completed"
     return "partial" if committed else "failed"
+
+
+def _bound_diff(diff: str) -> str:
+    if len(diff) <= _MAX_STORED_DIFF_CHARS:
+        return diff
+    return diff[:_MAX_STORED_DIFF_CHARS] + _TRUNCATED_DIFF_MARKER
 
 
 def _diff_stat(diff: str) -> str:
@@ -766,6 +1094,12 @@ def _optional_str(value: Any) -> str | None:
 
 
 def _as_run_status(value: str) -> RunStatus:
-    if value not in _RUN_STATUSES:
-        raise RunStateError(f"unknown run status {value!r}; accepted: {', '.join(sorted(_RUN_STATUSES))}")
-    return value  # type: ignore[return-value]
+    if value == "cancelled":
+        return "aborted"
+    if value in {"pending", "planning"}:
+        return "running"
+    if value == "running":
+        return "running"
+    if value in _RUN_OUTCOMES:
+        return value  # type: ignore[return-value]
+    raise RunStateError(f"unknown run status {value!r}; accepted: {', '.join(sorted(_STORED_RUN_STATUSES))}")

@@ -6,9 +6,10 @@ visible. Attempts live on the task because a resumed run must be able to show
 what was tried, how it ended, and what the verifier said.
 
 The store does not have a column for every in-memory field. Constraints,
-dependencies and attempt records travel in the task payload under the reserved
-``task``, ``attempts`` and ``run`` keys, so the durable record round-trips
-without a schema change.
+dependencies and attempt records travel in the stored task payload under the
+reserved ``task``, ``attempts``, ``request`` and ``run`` keys. The in-memory
+payload carries only executor keys; the session adds the reserved keys at the
+store boundary so an executor cannot clobber them.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ TaskOutcomeStatus = Literal["committed", "failed", "paused"]
 _TASK_STATUSES: frozenset[str] = frozenset({"pending", "planned", "editing", "verifying", "committed", "failed"})
 _ATTEMPT_STATUSES: frozenset[str] = frozenset({"started", "committed", "failed", "paused", "cancelled"})
 _OUTCOME_STATUSES: frozenset[str] = frozenset({"committed", "failed", "paused"})
+_RESERVED_PAYLOAD_KEYS: frozenset[str] = frozenset({"task", "attempts", "request", "run"})
 _TRANSITIONS: dict[str, frozenset[str]] = {
     "pending": frozenset({"planned", "failed"}),
     "planned": frozenset({"editing", "failed"}),
@@ -79,6 +81,12 @@ def _as_attempt_status(value: str) -> AttemptStatus:
     return value  # type: ignore[return-value]
 
 
+def _str_tuple(value: Any, label: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
+        raise TaskStateError(f"{label} must be a list of strings")
+    return tuple(value)
+
+
 @dataclass(frozen=True, slots=True)
 class CodingTaskSpec:
     """The operator's goal, or one step emitted by the planner.
@@ -104,6 +112,27 @@ class CodingTaskSpec:
         if any(dependency < 1 for dependency in self.depends_on):
             raise ValueError("task dependencies are 1-based sequence numbers")
 
+    def as_dict(self) -> dict[str, Any]:
+        """Render the spec for the durable request record on the first task."""
+
+        return {
+            "goal": self.goal,
+            "acceptance": list(self.acceptance),
+            "target_paths": list(self.target_paths),
+            "constraints": list(self.constraints),
+            "depends_on": list(self.depends_on),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        return cls(
+            goal=str(data["goal"]),
+            acceptance=tuple(str(value) for value in data.get("acceptance", ())),
+            target_paths=tuple(str(value) for value in data.get("target_paths", ())),
+            constraints=tuple(str(value) for value in data.get("constraints", ())),
+            depends_on=tuple(int(value) for value in data.get("depends_on", ())),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class TaskAttempt:
@@ -124,6 +153,8 @@ class TaskAttempt:
             raise TaskStateError("a started attempt cannot have a finish time")
         if self.status != "started" and self.finished_at is None:
             raise TaskStateError("a finished attempt needs a finish time")
+        if self.finished_at is not None and self.finished_at < self.started_at:
+            raise TaskStateError("attempt finish time cannot precede its start time")
 
     def finish(
         self,
@@ -173,9 +204,8 @@ class TaskAttempt:
 class RunTask:
     """An ordered task and everything the run knows about its attempts.
 
-    The payload reserves ``task`` (constraints and dependencies), ``attempts``
-    (the durable attempt records) and ``run`` (the terminal outcome written by
-    the session); executors may use every other key.
+    The payload carries executor keys only; the session adds the reserved
+    ``task``, ``attempts``, ``request`` and ``run`` keys at the store boundary.
     """
 
     id: str
@@ -266,13 +296,13 @@ class RunTask:
             status=_as_task_status(task.status),
             created_at=task.created_at,
             updated_at=task.updated_at,
-            acceptance=task.acceptance,
-            target_paths=task.target_paths,
-            constraints=tuple(task_data.get("constraints", ())),
-            depends_on=tuple(task_data.get("depends_on", ())),
+            acceptance=_str_tuple(task.acceptance, "task acceptance"),
+            target_paths=_str_tuple(task.target_paths, "task target_paths"),
+            constraints=_str_tuple(task_data.get("constraints", []), "task constraints"),
+            depends_on=_str_tuple(task_data.get("depends_on", []), "task depends_on"),
             attempts=attempts,
             verifier_verdict=task.verifier_verdict,
-            payload=stored,
+            payload={key: value for key, value in stored.items() if key not in _RESERVED_PAYLOAD_KEYS},
         )
 
     def _transition(self, target: TaskStatus, *, at: datetime) -> Self:
