@@ -552,6 +552,18 @@ def test_typescript_generics_followed_by_regexes_are_not_jsx() -> None:
     EDITOR.validate(source, "app.ts")
 
 
+def test_a_tight_less_than_comparison_before_a_regex() -> None:
+    source = "const ok = a<b>/{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_a_tight_comparison_chain_before_a_regex() -> None:
+    source = "const ok = a<b && c>d, pattern = /{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
 def test_template_literals_with_nested_expressions_and_braces_scan() -> None:
     source = "const text = `outer ${`inner ${value + 1}`} and { braces }`;\n"
 
