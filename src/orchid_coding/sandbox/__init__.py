@@ -20,6 +20,7 @@ from .base import (
     SandboxUnavailableError,
 )
 from .policy import (
+    LAUNCHER_EXECUTABLES,
     SHELL_EXECUTABLES,
     SHELL_METACHARACTERS,
     SandboxCommand,
@@ -29,6 +30,7 @@ from .policy import (
 from .result import OrchidSandboxResult, StreamCapture
 
 __all__ = [
+    "LAUNCHER_EXECUTABLES",
     "SHELL_EXECUTABLES",
     "SHELL_METACHARACTERS",
     "OrchidSandbox",

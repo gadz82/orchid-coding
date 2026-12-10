@@ -46,15 +46,23 @@ class SandboxUnavailableError(SandboxError):
 
 
 class SandboxImageMissingError(SandboxError):
-    """Neither ``coding.sandbox.image`` nor ``Dockerfile.coding`` supplies an image."""
+    """No image is available: neither config, repository file nor a local pull."""
 
     code: ClassVar[str] = "sandbox_image_missing"
 
-    def __init__(self, repository: Path, run_id: str) -> None:
+    def __init__(self, repository: Path, run_id: str, *, image: str | None = None) -> None:
         self.repository = Path(repository)
         self.run_id = run_id
-        dockerfile = self.repository / "Dockerfile.coding"
-        super().__init__(f"no sandbox image for run {run_id!r}: set coding.sandbox.image, or add {dockerfile}")
+        self.image = image
+        if image is not None:
+            message = (
+                f"sandbox image {image!r} is not available locally for run {run_id!r}; "
+                f"pull it with `docker pull {image}`, or set coding.sandbox.image to another image"
+            )
+        else:
+            dockerfile = self.repository / "Dockerfile.coding"
+            message = f"no sandbox image for run {run_id!r}: set coding.sandbox.image, or add {dockerfile}"
+        super().__init__(message)
 
 
 class SandboxCommandNotAllowedError(SandboxError):

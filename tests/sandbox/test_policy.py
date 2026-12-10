@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from orchid_coding.config.schema import SandboxConfig
 from orchid_coding.sandbox import (
+    LAUNCHER_EXECUTABLES,
     SHELL_EXECUTABLES,
     OrchidSandboxResult,
     SandboxCommandNotAllowedError,
@@ -101,6 +102,50 @@ def test_a_shell_is_refused_even_when_the_operator_allowlists_it(shell: str) -> 
 def test_a_shell_path_is_refused(shell: str) -> None:
     with pytest.raises(SandboxCommandNotAllowedError):
         policy(allowlist=[[shell]]).validate([shell, "-c", "pytest"])
+
+
+@pytest.mark.parametrize("launcher", sorted(LAUNCHER_EXECUTABLES))
+def test_a_process_launcher_is_refused_even_when_the_operator_allowlists_it(launcher: str) -> None:
+    allowed = policy(allowlist=[[launcher]])
+
+    with pytest.raises(SandboxCommandNotAllowedError) as excinfo:
+        allowed.validate([launcher, "true"])
+
+    assert "launcher" in str(excinfo.value)
+
+
+def test_a_shell_later_in_the_argv_cannot_enable_c() -> None:
+    with pytest.raises(SandboxCommandNotAllowedError) as excinfo:
+        policy(allowlist=[["git", "status"]]).validate(["git", "status", "sh", "-c", "true"])
+
+    assert "shell" in str(excinfo.value)
+
+
+def test_a_combined_shell_flag_still_enables_c() -> None:
+    with pytest.raises(SandboxCommandNotAllowedError):
+        policy(allowlist=[["git", "status"]]).validate(["git", "status", "sh", "-lc", "true"])
+
+
+def test_a_shell_name_as_a_plain_argument_is_not_itself_a_shell_invocation() -> None:
+    command = policy(allowlist=[["git", "status"]]).validate(["git", "status", "sh"])
+
+    assert command.argv == ("git", "status", "sh")
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        [[]],
+        [[""]],
+        [["pytest", "   "]],
+        ["pytest"],
+        [[1]],
+        [None],
+    ],
+)
+def test_invalid_allowlist_entries_are_refused(allowlist: object) -> None:
+    with pytest.raises(SandboxInvalidError):
+        SandboxPolicy(allowlist=allowlist, default_timeout_seconds=10)  # type: ignore[arg-type]
 
 
 def test_explicit_timeout_is_used() -> None:

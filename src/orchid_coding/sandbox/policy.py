@@ -20,12 +20,35 @@ from pathlib import PurePosixPath
 from .base import SandboxCommandNotAllowedError, SandboxInvalidError
 
 __all__ = [
+    "LAUNCHER_EXECUTABLES",
     "SHELL_EXECUTABLES",
     "SHELL_METACHARACTERS",
     "SandboxCommand",
     "SandboxPolicy",
     "validate_relative_path",
 ]
+
+# Programs whose purpose is to start or wrap another program. Allowing one would
+# let a caller rebuild the shell the policy refuses.
+LAUNCHER_EXECUTABLES = frozenset(
+    {
+        "chroot",
+        "env",
+        "find",
+        "make",
+        "nice",
+        "nohup",
+        "nsenter",
+        "script",
+        "setsid",
+        "stdbuf",
+        "su",
+        "sudo",
+        "timeout",
+        "unshare",
+        "xargs",
+    }
+)
 
 # Shells and shell launchers. busybox is included because `busybox sh` is a shell.
 SHELL_EXECUTABLES = frozenset(
@@ -51,6 +74,18 @@ SHELL_EXECUTABLES = frozenset(
     }
 )
 
+# A shell is harmless until one of these turns the next argument into a script.
+_SHELL_COMMAND_FLAGS = frozenset({"-c", "/c", "-command", "--command"})
+
+
+def _enables_shell_command(flag: str) -> bool:
+    lowered = flag.lower()
+    if lowered in _SHELL_COMMAND_FLAGS:
+        return True
+    # POSIX shells combine flags (`-lc`, `-ec`, `-xc`), and any `c` in a short bundle enables -c.
+    return lowered.startswith("-") and not lowered.startswith("--") and "c" in lowered
+
+
 # Characters that only mean something to a shell. Globs are deliberately absent:
 # `pytest -k 'test_*'` is a legitimate argv element, and no shell expands it here.
 SHELL_METACHARACTERS = ("\0", "\n", "\r", ";", "&", "|", "<", ">", "`", "$", "\\")
@@ -72,7 +107,7 @@ class SandboxPolicy:
     def __init__(self, *, allowlist: Sequence[Sequence[str]], default_timeout_seconds: float) -> None:
         if not math.isfinite(default_timeout_seconds) or default_timeout_seconds <= 0:
             raise SandboxInvalidError("sandbox.command_timeout_seconds must be a positive finite number")
-        self._allowlist = tuple(tuple(entry) for entry in allowlist)
+        self._allowlist = _normalise_allowlist(allowlist)
         self._default_timeout_seconds = float(default_timeout_seconds)
 
     @property
@@ -87,9 +122,29 @@ class SandboxPolicy:
         arguments = _coerce_argv(argv)
         for argument in arguments:
             _reject_shell_syntax(argument)
-        _reject_shell_executable(arguments[0])
+        _reject_shell_invocation(arguments)
+        _reject_launcher(arguments[0])
         _reject_unlisted(arguments, self._allowlist)
         return SandboxCommand(arguments, _resolve_timeout(timeout, self._default_timeout_seconds))
+
+
+def _normalise_allowlist(allowlist: Sequence[Sequence[str]]) -> tuple[tuple[str, ...], ...]:
+    if isinstance(allowlist, (str, bytes, bytearray)):
+        raise SandboxInvalidError("coding.sandbox.allowlist must be a list of argv lists, not a string")
+    entries: list[tuple[str, ...]] = []
+    for index, entry in enumerate(allowlist):
+        if isinstance(entry, (str, bytes, bytearray)):
+            raise SandboxInvalidError(f"sandbox.allowlist[{index}] must be an argv list, not a string")
+        try:
+            values = tuple(entry)
+        except TypeError as exc:
+            raise SandboxInvalidError(f"sandbox.allowlist[{index}] must be an argv list") from exc
+        if not values:
+            raise SandboxInvalidError(f"sandbox.allowlist[{index}] must not be empty")
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise SandboxInvalidError(f"sandbox.allowlist[{index}] must contain non-empty strings")
+        entries.append(values)
+    return tuple(entries)
 
 
 def _coerce_argv(argv: Sequence[str]) -> tuple[str, ...]:
@@ -126,14 +181,37 @@ def _reject_shell_syntax(argument: str) -> None:
             )
 
 
-def _reject_shell_executable(executable: str) -> None:
-    # A Windows-style path is normalised too, so `C:\Windows\System32\cmd.exe` cannot slip through.
-    name = PurePosixPath(executable.replace("\\", "/")).name.lower()
-    if name in SHELL_EXECUTABLES:
+def _reject_shell_invocation(arguments: tuple[str, ...]) -> None:
+    for index, argument in enumerate(arguments):
+        name = _executable_name(argument)
+        if name not in SHELL_EXECUTABLES:
+            continue
+        if index == 0:
+            raise SandboxCommandNotAllowedError(
+                f"sandbox executable {argument!r} is a shell; the interface is exec-form argv and cannot use sh -c",
+                argument=argument,
+            )
+        if index + 1 < len(arguments) and _enables_shell_command(arguments[index + 1]):
+            raise SandboxCommandNotAllowedError(
+                f"sandbox argument {argument!r} is a shell invoked with {arguments[index + 1]!r}; "
+                "the interface is exec-form argv and cannot use sh -c",
+                argument=argument,
+            )
+
+
+def _reject_launcher(executable: str) -> None:
+    name = _executable_name(executable)
+    if name in LAUNCHER_EXECUTABLES:
         raise SandboxCommandNotAllowedError(
-            f"sandbox executable {executable!r} is a shell; the interface is exec-form argv and cannot use sh -c",
+            f"sandbox executable {executable!r} is a process launcher; the sandbox runs one argv directly, "
+            "not a wrapper that rebuilds command execution",
             argument=executable,
         )
+
+
+def _executable_name(value: str) -> str:
+    # A Windows-style path is normalised too, so `C:\Windows\System32\cmd.exe` cannot slip through.
+    return PurePosixPath(value.replace("\\", "/")).name.lower()
 
 
 def _reject_unlisted(arguments: tuple[str, ...], allowlist: tuple[tuple[str, ...], ...]) -> None:
