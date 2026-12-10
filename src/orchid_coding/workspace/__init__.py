@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from .git import (
     DEFAULT_BRANCH_PREFIX,
+    GIT_TIMEOUT_SECONDS,
+    WorkspaceDirtyError,
     WorkspaceDisposal,
     WorkspaceError,
     WorkspaceExistsError,
@@ -19,7 +21,9 @@ from .workspace import OrchidWorkspace
 
 __all__ = [
     "DEFAULT_BRANCH_PREFIX",
+    "GIT_TIMEOUT_SECONDS",
     "OrchidWorkspace",
+    "WorkspaceDirtyError",
     "WorkspaceDisposal",
     "WorkspaceError",
     "WorkspaceExistsError",
