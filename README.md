@@ -54,8 +54,9 @@ coding:
 The loader resolves `~` and relative path fields against the file that declares them, requires every
 role agent in the effective `agents:` section (or an explicit agent-name set for embedding), and
 exposes the effective configuration plus the resolution layers for the interactive startup print.
-A literal `target.include` path must exist; a glob with no current match is reported as a warning so
-a future file stays in scope. When `coding.enabled` is false, only structural validation runs.
+A literal `target.include` path must be an existing regular file; directories are not expanded. A
+glob with no current match is reported as a warning so a future file stays in scope. When
+`coding.enabled` is false, only structural validation runs.
 
 `coding.quota.models` is keyed by model id. Every role agent's resolved `llm.model` and optional
 `llm.fallback_model` must be a key; a model shared by several roles appears once.

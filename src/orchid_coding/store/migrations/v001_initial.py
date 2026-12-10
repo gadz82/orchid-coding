@@ -10,24 +10,119 @@ from __future__ import annotations
 VERSION = "001"
 DESCRIPTION = "Initial coding run, task, edit, approval and audit schema"
 
-EXPECTED_TABLES = frozenset(
-    {
-        "coding_runs",
-        "coding_tasks",
-        "coding_edits",
-        "coding_approvals",
-        "coding_llm_usage",
-        "coding_context_manifests",
-        "coding_symbol_cache",
-        "coding_host_tool_invocations",
-        "coding_heartbeats",
-        "coding_job_bindings",
-        "coding_decisions",
-        "coding_sessions",
-        "coding_skill_activations",
-        "coding_memory",
-    }
-)
+# Only the v001 columns are verified. A future migration that changes a v001
+# table must extend this map; verifying later migration versions is a tracked
+# follow-up rather than a silent assumption.
+EXPECTED_COLUMNS: dict[str, frozenset[str]] = {
+    "coding_runs": frozenset(
+        {
+            "id",
+            "goal",
+            "status",
+            "workspace_path",
+            "base_ref",
+            "base_sha",
+            "head_sha",
+            "branch",
+            "config_hash",
+            "report_path",
+            "started_at",
+            "finished_at",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "coding_tasks": frozenset(
+        {
+            "id",
+            "run_id",
+            "sequence",
+            "goal",
+            "acceptance",
+            "target_paths",
+            "status",
+            "attempts",
+            "verifier_verdict",
+            "payload",
+            "created_at",
+            "updated_at",
+        }
+    ),
+    "coding_edits": frozenset(
+        {
+            "id",
+            "run_id",
+            "task_id",
+            "path",
+            "anchor",
+            "op",
+            "before_hash",
+            "after_hash",
+            "author",
+            "rationale",
+            "applied_at",
+        }
+    ),
+    "coding_approvals": frozenset(
+        {
+            "id",
+            "run_id",
+            "task_id",
+            "kind",
+            "request",
+            "decision",
+            "feedback",
+            "edits_json",
+            "remember",
+            "created_at",
+            "decided_at",
+            "resume_requested_at",
+        }
+    ),
+    "coding_llm_usage": frozenset(
+        {
+            "id",
+            "run_id",
+            "agent",
+            "role",
+            "model",
+            "window_key",
+            "prompt_tokens",
+            "completion_tokens",
+            "estimated",
+            "created_at",
+        }
+    ),
+    "coding_context_manifests": frozenset(
+        {"id", "run_id", "task_id", "included", "dropped", "segment_tokens", "created_at"}
+    ),
+    "coding_symbol_cache": frozenset({"repo_root", "path", "sha256", "symbols", "updated_at"}),
+    "coding_host_tool_invocations": frozenset(
+        {"id", "run_id", "tool", "argv", "cwd", "exit_code", "duration_ms", "approver", "invoked_at"}
+    ),
+    "coding_heartbeats": frozenset({"run_id", "beat_at", "host", "pid"}),
+    "coding_job_bindings": frozenset({"job_run_id", "attempt_number", "run_id", "trigger_id", "bound_at"}),
+    "coding_decisions": frozenset(
+        {
+            "id",
+            "run_id",
+            "task_id",
+            "point",
+            "provider",
+            "model",
+            "latency_ms",
+            "confidence",
+            "outcome",
+            "fallback",
+            "created_at",
+        }
+    ),
+    "coding_sessions": frozenset({"id", "workspace", "branch", "current_run_id", "lane", "created_at", "updated_at"}),
+    "coding_skill_activations": frozenset({"id", "run_id", "skill", "activated_at"}),
+    "coding_memory": frozenset({"id", "scope", "content", "created_at"}),
+}
+
+EXPECTED_TABLES = frozenset(EXPECTED_COLUMNS)
 
 _SQLITE_UP = [
     # ── Runs ──────────────────────────────────────────────────────────────

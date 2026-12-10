@@ -549,20 +549,25 @@ async def test_old_chat_database_is_untouched(tmp_path: Path) -> None:
     assert "job_runs" not in coding_tables
 
 
-async def test_the_store_creates_the_database_directory(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
+async def test_the_store_creates_a_private_database_directory(tmp_path: Path) -> None:
     path = tmp_path / "nested" / "deeper" / "coding.db"
     coding_store = OrchidSQLiteCodingStore(path)
     await coding_store.open()
     await coding_store.close()
 
     assert path.is_file()
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
-async def test_the_store_tightens_existing_directory_and_database_permissions(tmp_path: Path) -> None:
-    parent = tmp_path / "private"
+async def test_a_preexisting_shared_parent_keeps_its_mode(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
     parent.mkdir()
     parent.chmod(0o755)
+    other_file = parent / "other.txt"
+    other_file.write_text("keep\n", encoding="utf-8")
     path = parent / "coding.db"
     path.write_bytes(b"")
     path.chmod(0o644)
@@ -571,8 +576,26 @@ async def test_the_store_tightens_existing_directory_and_database_permissions(tm
     await coding_store.open()
     await coding_store.close()
 
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert other_file.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
+async def test_the_default_coding_home_is_tightened(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    default_home = home / ".orchid/coding"
+    default_home.mkdir(parents=True)
+    default_home.chmod(0o755)
+
+    coding_store = OrchidSQLiteCodingStore()
+    await coding_store.open()
+    await coding_store.close()
+
+    assert coding_store.path.parent == default_home.resolve()
+    assert stat.S_IMODE(default_home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(coding_store.path.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
@@ -713,6 +736,27 @@ async def test_refuses_a_partial_coding_marker(tmp_path: Path) -> None:
     message = str(caught.value)
     assert "expected coding table(s) are missing" in message
     assert "coding_runs" in message
+
+
+async def test_refuses_a_coding_table_with_missing_columns(tmp_path: Path) -> None:
+    path = tmp_path / "coding.db"
+    coding_store = OrchidSQLiteCodingStore(path)
+    await coding_store.open()
+    await coding_store.close()
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("ALTER TABLE coding_runs RENAME COLUMN report_path TO report_path_old")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = OrchidSQLiteCodingStore(path)
+    with pytest.raises(StoreConflictError) as caught:
+        await reopened.open()
+
+    message = str(caught.value)
+    assert "table coding_runs is missing expected column(s) report_path" in message
 
 
 async def test_a_fresh_empty_database_is_allowed(tmp_path: Path) -> None:

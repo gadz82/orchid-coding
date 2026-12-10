@@ -507,7 +507,7 @@ def test_repository_override_applies_with_an_explicit_path(tmp_path: Path) -> No
     assert loaded.config.workspace.repository == target.resolve()
 
 
-def test_target_include_must_match_a_literal_path(tmp_path: Path) -> None:
+def test_target_include_must_be_a_regular_file(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
@@ -521,7 +521,99 @@ def test_target_include_must_match_a_literal_path(tmp_path: Path) -> None:
 
     assert caught.value.code == "config_invalid"
     assert "docs/guide.md" in str(caught.value)
-    assert "does not exist" in str(caught.value)
+    assert "is not a regular file" in str(caught.value)
+
+
+def test_literal_target_directory_is_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["src"]})},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert "'src'" in str(caught.value)
+    assert "is not a regular file" in str(caught.value)
+
+
+def test_literal_target_directory_with_trailing_slash_is_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["src/"]})},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert "'src/'" in str(caught.value)
+    assert "is not a regular file" in str(caught.value)
+
+
+def test_literal_target_symlink_to_directory_is_rejected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    link = repo / "src-link"
+    try:
+        link.symlink_to(repo / "src", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlinks are unavailable: {exc}")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["src-link"]})},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert "'src-link'" in str(caught.value)
+    assert "is not a regular file" in str(caught.value)
+
+
+def test_literal_target_real_file_is_accepted(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"agents": AGENTS, "coding": coding(target={"include": ["src/app.py"]})},
+    )
+
+    loaded = load_coding_config(config_path)
+
+    assert loaded.config.target.include == ["src/app.py"]
+    assert loaded.warnings == ()
+
+
+def test_malformed_include_is_rejected_in_the_schema() -> None:
+    with pytest.raises(ValidationError, match="not a valid glob"):
+        CodingConfig.model_validate(coding(target={"include": ["[abc"]}))
+
+
+def test_malformed_exclude_is_rejected_in_the_schema() -> None:
+    with pytest.raises(ValidationError, match="not a valid glob"):
+        CodingConfig.model_validate(coding(target={"exclude": ["[abc"]}))
+
+
+def test_malformed_exclude_is_rejected_even_when_disabled(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": {"enabled": False, "target": {"exclude": ["[abc"]}}},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path, validate_targets=False)
+
+    assert caught.value.code == "config_invalid"
+    assert "[abc" in str(caught.value)
+    assert "not a valid glob" in str(caught.value)
 
 
 def test_target_include_matching_a_file_is_accepted(tmp_path: Path) -> None:

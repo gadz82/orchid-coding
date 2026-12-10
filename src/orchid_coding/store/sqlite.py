@@ -36,11 +36,13 @@ from .base import (
     UsageWindow,
 )
 from .migrations import MIGRATIONS
+from .migrations.v001_initial import EXPECTED_COLUMNS as V001_EXPECTED_COLUMNS
 from .migrations.v001_initial import EXPECTED_TABLES as V001_EXPECTED_TABLES
 
 __all__ = ["DEFAULT_CODING_DB_PATH", "OrchidSQLiteCodingStore"]
 
 DEFAULT_CODING_DB_PATH = Path("~/.orchid/coding/coding.db")
+_DEFAULT_CODING_HOME = DEFAULT_CODING_DB_PATH.parent
 
 _RUN_COLUMNS = {
     "goal",
@@ -98,6 +100,10 @@ _RESERVED_CHAT_TABLES = {
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _is_default_coding_home(path: Path) -> bool:
+    return path.expanduser().resolve() == _DEFAULT_CODING_HOME.expanduser().resolve()
 
 
 def _dump_json(value: Any) -> str:
@@ -283,10 +289,12 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             if self._connection is not None:
                 return
             created_database = not self._is_memory and not self._path.exists()
+            created_parent = False
             if not self._is_memory:
                 parent = self._path.parent
                 if not parent.exists():
                     parent.mkdir(parents=True, mode=0o700)
+                    created_parent = True
                     self._chmod(parent, 0o700)
             connection = await aiosqlite.connect(str(self._path))
             try:
@@ -306,7 +314,8 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 raise
             self._connection = connection
             if not self._is_memory:
-                self._chmod(self._path.parent, 0o700)
+                if created_parent or _is_default_coding_home(self._path.parent):
+                    self._chmod(self._path.parent, 0o700)
                 self._chmod(self._path, 0o600)
 
     @staticmethod
@@ -377,6 +386,16 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 f"expected coding table(s) are missing: {', '.join(missing)}; "
                 "delete the file or restore it from a valid coding database"
             )
+        for table, expected_columns in V001_EXPECTED_COLUMNS.items():
+            cursor = await connection.execute(f"PRAGMA table_info({table})")
+            actual_columns = {row["name"] for row in await cursor.fetchall()}
+            missing_columns = sorted(expected_columns - actual_columns)
+            if missing_columns:
+                raise StoreConflictError(
+                    f"refusing to use {self._path} as a coding store: table {table} is missing "
+                    f"expected column(s) {', '.join(missing_columns)}; "
+                    "delete the file or restore it from a valid coding database"
+                )
 
     async def _fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> Any:
         cursor = await self._conn().execute(sql, tuple(parameters))

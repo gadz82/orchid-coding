@@ -20,7 +20,7 @@ import yaml
 from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
-from .globs import GlobPatternError, compile_pattern, has_glob_magic
+from .globs import compile_pattern, has_glob_magic
 from .schema import CodingConfig, CompatConfig
 
 __all__ = [
@@ -362,13 +362,13 @@ def _validate_target_includes(patterns: list[str], repository: Path) -> list[str
     if not repository.is_dir():
         return warnings
     for pattern in patterns:
-        try:
-            matcher = compile_pattern(pattern)
-        except GlobPatternError as exc:
-            raise CodingConfigError(f"target.include entry {pattern!r} is not a valid glob: {exc}") from exc
+        matcher = compile_pattern(pattern)
         if not has_glob_magic(pattern):
-            if not (repository / pattern).exists():
-                raise CodingConfigError(f"target.include entry {pattern!r} does not exist under {repository}")
+            if not (repository / pattern).is_file():
+                raise CodingConfigError(
+                    f"target.include entry {pattern!r} is not a regular file under {repository}; "
+                    "directories are not expanded"
+                )
             continue
         if not _any_file_matches(repository, matcher):
             warnings.append(f"target.include entry {pattern!r} currently matches no file under {repository}")

@@ -18,6 +18,8 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .globs import GlobPatternError, compile_pattern
+
 __all__ = [
     "CodingConfig",
     "CompatConfig",
@@ -75,6 +77,10 @@ def _validate_globs(patterns: list[str], field_name: str) -> list[str]:
             raise ValueError(f"{field_name} entry {pattern!r} must be repository-relative, not absolute")
         if ".." in pattern.replace("\\", "/").split("/"):
             raise ValueError(f"{field_name} entry {pattern!r} must not escape the repository")
+        try:
+            compile_pattern(pattern)
+        except GlobPatternError as exc:
+            raise ValueError(f"{field_name} entry {pattern!r} is not a valid glob: {exc}") from exc
     return patterns
 
 
