@@ -1,0 +1,399 @@
+"""Acceptance and rejection tests for the strict ``coding:`` configuration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from orchid_coding.config import CodingConfig, CodingConfigError, load_coding_config
+from orchid_coding.config.schema import ContextSharesConfig
+
+ROLES = {
+    "planner": {"agent": "planner_agent"},
+    "implementer": {"agent": "implementer_agent"},
+    "verifier": {"agent": "verifier_agent"},
+}
+
+
+def coding(**overrides: object) -> dict[str, object]:
+    data: dict[str, object] = {"roles": ROLES}
+    data.update(overrides)
+    return data
+
+
+def write_yaml(path: Path, document: dict[str, object]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_minimal_config_uses_documented_defaults() -> None:
+    config = CodingConfig.model_validate(coding())
+
+    assert config.enabled is True
+    assert config.workspace.repository == Path(".")
+    assert config.workspace.base_ref == "main"
+    assert config.workspace.worktree_root == Path("~/.orchid/coding/worktrees")
+    assert config.workspace.keep_worktree is False
+
+    assert config.target.include == ["**/*"]
+    assert config.target.exclude
+    assert config.target.allow_delete is False
+
+    assert config.limits.max_tasks == 10
+    assert config.limits.max_attempts_per_task == 3
+    assert config.limits.max_edit_rounds_per_task == 3
+    assert config.limits.max_tool_rounds_per_task == 20
+    assert config.limits.max_llm_calls_per_task == 12
+    assert config.limits.deadline_minutes == 90
+    assert config.limits.max_tokens_per_task == 60_000
+    assert config.limits.max_diff_lines == 2_000
+
+    assert config.sandbox.backend == "docker"
+    assert config.sandbox.image is None
+    assert config.sandbox.network == "none"
+    assert config.sandbox.memory == "4g"
+    assert config.sandbox.cpus == 2.0
+    assert config.sandbox.pids_limit == 512
+    assert config.sandbox.command_timeout_seconds == 600
+    assert config.sandbox.max_output_bytes == 200_000
+    assert ["pytest"] in config.sandbox.allowlist
+    assert ["git", "status"] in config.sandbox.allowlist
+
+    assert config.quota.windows == ["5h", "week", "month"]
+    assert config.quota.models == {}
+    assert config.quota.on_exhausted == "fallback"
+
+    assert config.context.total_tokens == 120_000
+    assert pytest.approx(sum(config.context.shares.model_dump().values())) == 1.0
+
+    assert config.store.path == Path("~/.orchid/coding/coding.db")
+    assert config.runtime.mode == "auto"
+    assert config.runtime.sync_threshold_minutes == 10
+    assert config.runtime.heartbeat_seconds == 30
+    assert config.runtime.cancel_poll_seconds == 2
+    assert config.interactive.default_mode == "ask"
+    assert config.interactive.confirm_task_start is True
+    assert config.interactive.editor == "$EDITOR"
+    assert config.interactive.show_resolution is True
+
+    assert config.host_tools == []
+    assert config.compat.v1_marker == "v1"
+
+
+def test_disabled_config_does_not_require_roles() -> None:
+    config = CodingConfig.model_validate({"enabled": False})
+
+    assert config.enabled is False
+    assert config.roles is None
+
+
+def test_enabled_config_requires_all_three_roles() -> None:
+    with pytest.raises(ValidationError, match="coding.roles is required"):
+        CodingConfig.model_validate({"enabled": True})
+
+
+def test_unknown_key_names_the_key_and_the_accepted_shape() -> None:
+    with pytest.raises(ValidationError) as caught:
+        CodingConfig.model_validate(coding(bogus="value"))
+
+    message = str(caught.value)
+    assert "'bogus'" in message
+    assert "accepted keys:" in message
+    assert "sandbox" in message
+
+
+@pytest.mark.parametrize("key", ["memory", "decisions"])
+def test_v1_only_blocks_are_rejected(key: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        CodingConfig.model_validate(coding(**{key: {}}))
+
+    assert key in str(caught.value)
+
+
+def test_compat_validates_and_carries_a_v1_marker() -> None:
+    config = CodingConfig.model_validate(
+        coding(
+            compat={
+                "read_agents_md": True,
+                "read_skill_md": True,
+                "agents_md_max_bytes": 1024,
+                "skill_body_max_bytes": 2048,
+                "skill_paths": ["skills"],
+                "allow_skill_workspace_management": True,
+            }
+        )
+    )
+
+    assert config.compat.read_agents_md is True
+    assert config.compat.skill_paths == ["skills"]
+    assert config.compat.v1_marker == "v1"
+    described = config.compat.describe()
+    assert described["v1_marker"] == "v1"
+    assert described["agents_md_max_bytes"] == 1024
+
+
+def test_limits_must_be_positive() -> None:
+    with pytest.raises(ValidationError, match="greater than 0"):
+        CodingConfig.model_validate(coding(limits={"max_tasks": 0}))
+
+
+def test_context_shares_must_sum_to_one() -> None:
+    with pytest.raises(ValidationError, match="sum to 1.0"):
+        CodingConfig.model_validate(coding(context={"shares": {"symbols": 0.5}}))
+
+
+def test_context_share_values_are_fractions() -> None:
+    with pytest.raises(ValidationError, match="between 0 and 1"):
+        ContextSharesConfig(instructions=1.5)
+
+
+def test_context_share_keys_are_strict() -> None:
+    with pytest.raises(ValidationError, match="unknown key"):
+        CodingConfig.model_validate(coding(context={"shares": {"prompt": 0.1}}))
+
+
+def test_sandbox_allowlist_is_exec_form() -> None:
+    with pytest.raises(ValidationError, match="non-empty argv list"):
+        CodingConfig.model_validate(coding(sandbox={"allowlist": [[]]}))
+    with pytest.raises(ValidationError, match="blank arguments"):
+        CodingConfig.model_validate(coding(sandbox={"allowlist": [["python", " "]]}))
+
+
+def test_sandbox_values_are_restricted() -> None:
+    with pytest.raises(ValidationError, match="sandbox.memory"):
+        CodingConfig.model_validate(coding(sandbox={"memory": "lots"}))
+    with pytest.raises(ValidationError):
+        CodingConfig.model_validate(coding(sandbox={"network": "host"}))
+    with pytest.raises(ValidationError):
+        CodingConfig.model_validate(coding(sandbox={"backend": "podman"}))
+
+
+def test_quota_limits_use_declared_windows() -> None:
+    with pytest.raises(ValidationError, match="unknown window"):
+        CodingConfig.model_validate(coding(quota={"models": {"planner": {"model": "m", "limits": {"day": 10}}}}))
+
+
+def test_quota_limits_are_positive() -> None:
+    with pytest.raises(ValidationError, match="must be positive"):
+        CodingConfig.model_validate(coding(quota={"models": {"planner": {"model": "m", "limits": {"5h": 0}}}}))
+
+
+def test_quota_fallback_differs_from_primary() -> None:
+    with pytest.raises(ValidationError, match="must differ"):
+        CodingConfig.model_validate(
+            coding(quota={"models": {"planner": {"model": "m", "fallback": "m", "limits": {"5h": 10}}}})
+        )
+
+
+def test_quota_accepts_a_role_matrix() -> None:
+    config = CodingConfig.model_validate(
+        coding(
+            quota={
+                "models": {
+                    "planner": {
+                        "model": "primary-model",
+                        "fallback": "fallback-model",
+                        "limits": {"5h": 10_000, "week": 50_000, "month": 200_000},
+                    }
+                }
+            }
+        )
+    )
+
+    planner = config.quota.models["planner"]
+    assert planner.model == "primary-model"
+    assert planner.fallback == "fallback-model"
+    assert planner.limits["week"] == 50_000
+
+
+def test_host_tools_are_empty_unless_declared_and_strict() -> None:
+    assert CodingConfig.model_validate(coding()).host_tools == []
+
+    good = {
+        "name": "make",
+        "argv_prefix": ["make"],
+        "executable_sha256": "A" * 64,
+        "cwd": "repository",
+        "timeout_seconds": 60,
+        "env_allowlist": ["PATH"],
+        "requires_approval": True,
+    }
+    config = CodingConfig.model_validate(coding(host_tools=[good]))
+    assert config.host_tools[0].executable_sha256 == "a" * 64
+    assert config.host_tools[0].requires_approval is True
+
+    with pytest.raises(ValidationError, match="SHA-256"):
+        CodingConfig.model_validate(coding(host_tools=[{**good, "executable_sha256": "nope"}]))
+    with pytest.raises(ValidationError, match="must be unique"):
+        CodingConfig.model_validate(coding(host_tools=[good, good]))
+    with pytest.raises(ValidationError, match="argv_prefix"):
+        CodingConfig.model_validate(coding(host_tools=[{**good, "argv_prefix": []}]))
+
+
+def test_role_agent_must_not_be_blank() -> None:
+    roles = {**ROLES, "planner": {"agent": "   "}}
+    with pytest.raises(ValidationError, match="must name an agent"):
+        CodingConfig.model_validate({"roles": roles})
+
+
+def test_target_globs_are_repository_relative() -> None:
+    with pytest.raises(ValidationError, match="repository-relative"):
+        CodingConfig.model_validate(coding(target={"include": ["/etc/passwd"]}))
+    with pytest.raises(ValidationError, match="escape the repository"):
+        CodingConfig.model_validate(coding(target={"exclude": ["../secrets/**"]}))
+
+
+def test_loader_resolves_relative_paths_against_the_config_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    config_path = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "agents": {"planner_agent": {}, "implementer_agent": {}, "verifier_agent": {}},
+            "coding": coding(
+                workspace={"repository": "."},
+                store={"path": "./state/coding.db"},
+            ),
+        },
+    )
+
+    loaded = load_coding_config(config_path, home=home)
+
+    assert loaded.config.workspace.repository == repo.resolve()
+    assert loaded.config.store.path == (repo / "state" / "coding.db").resolve()
+    assert loaded.config.workspace.worktree_root == (home / ".orchid/coding/worktrees").resolve()
+    assert loaded.source_path == config_path.resolve()
+    assert loaded.layers[0].name == "file"
+    assert loaded.layers[0].applied is True
+
+
+def test_loader_expands_user_home_in_paths(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": coding(store={"path": "~/coding.db"})},
+    )
+
+    loaded = load_coding_config(config_path, home=home)
+
+    assert loaded.config.store.path == home / "coding.db"
+
+
+def test_loader_rejects_an_unknown_key_with_the_accepted_shape(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": coding(bogus=True)},
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert caught.value.code == "config_invalid"
+    assert "'bogus'" in str(caught.value)
+    assert "accepted keys:" in str(caught.value)
+
+
+def test_loader_rejects_a_document_without_a_coding_block(tmp_path: Path) -> None:
+    config_path = write_yaml(tmp_path / "coding.yaml", {"agents": {}})
+
+    with pytest.raises(CodingConfigError, match="no 'coding:' block"):
+        load_coding_config(config_path)
+
+
+def test_loader_rejects_a_non_mapping_coding_block(tmp_path: Path) -> None:
+    config_path = write_yaml(tmp_path / "coding.yaml", {"coding": []})
+
+    with pytest.raises(CodingConfigError, match="must be a mapping"):
+        load_coding_config(config_path)
+
+
+def test_loader_rejects_malformed_yaml(tmp_path: Path) -> None:
+    config_path = tmp_path / "coding.yaml"
+    config_path.write_text("coding: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(CodingConfigError, match="invalid YAML"):
+        load_coding_config(config_path)
+
+
+def test_loader_reports_a_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(CodingConfigError, match="not found"):
+        load_coding_config(tmp_path / "absent.yaml")
+
+
+def test_loader_validates_role_agents_against_the_agents_section(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {
+            "agents": {"planner_agent": {}, "implementer_agent": {}},
+            "coding": coding(),
+        },
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    message = str(caught.value)
+    assert "coding.roles.verifier.agent" in message
+    assert "verifier_agent" in message
+    assert "known agents:" in message
+
+
+def test_loader_accepts_an_agent_names_override(tmp_path: Path) -> None:
+    config_path = write_yaml(tmp_path / "coding.yaml", {"coding": coding()})
+
+    loaded = load_coding_config(
+        config_path,
+        agent_names=["planner_agent", "implementer_agent", "verifier_agent"],
+    )
+
+    assert loaded.config.roles is not None
+
+
+def test_loader_merges_repository_over_user_config(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {"planner_agent": {}, "implementer_agent": {}, "verifier_agent": {}},
+            "coding": coding(target={"include": ["user/**"]}, sandbox={"network": "none"}),
+        },
+    )
+    repo_config = write_yaml(
+        repo / ".orchid-coding.yaml",
+        {"coding": {"target": {"include": ["repo/**"]}, "sandbox": {"network": "bridge"}}},
+    )
+
+    loaded = load_coding_config(repository=repo, home=home)
+
+    assert loaded.config.target.include == ["repo/**"]
+    assert loaded.config.sandbox.network == "bridge"
+    assert loaded.config.roles is not None
+    assert loaded.source_path == repo_config.resolve()
+    assert [layer.name for layer in loaded.layers] == ["repository", "repository", "user", "user", "defaults"]
+    assert loaded.layers[0].applied is True
+    assert loaded.layers[2].applied is True
+    assert loaded.layers[4].applied is False
+
+
+def test_loader_prints_the_resolution_with_a_compat_marker(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    write_yaml(repo / ".orchid-coding.yaml", {"coding": coding()})
+
+    loaded = load_coding_config(repository=repo, home=home)
+    rendered = loaded.render_resolution()
+
+    assert "repository:" in rendered
+    assert "user:" in rendered
+    assert "compat:" in rendered
+    assert "v1, inert" in rendered
+
+
+def test_loader_fails_when_no_configuration_exists(tmp_path: Path) -> None:
+    with pytest.raises(CodingConfigError, match="no coding configuration found"):
+        load_coding_config(repository=tmp_path / "empty-repo", home=tmp_path / "empty-home")

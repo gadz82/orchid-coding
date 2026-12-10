@@ -1,0 +1,411 @@
+"""Strict Pydantic schema for the optional ``coding:`` configuration block.
+
+Every model forbids unknown keys. The error message names the rejected key and
+the accepted shape, so a typo fails before a run starts. ``compat`` is accepted
+for forward compatibility and is inert in v0; ``memory`` and top-level
+``decisions`` bindings are v1 contracts and are therefore rejected.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+__all__ = [
+    "CodingConfig",
+    "CompatConfig",
+    "ContextConfig",
+    "ContextSharesConfig",
+    "HostToolConfig",
+    "InteractiveConfig",
+    "LimitsConfig",
+    "QuotaConfig",
+    "QuotaModelConfig",
+    "RoleConfig",
+    "RolesConfig",
+    "RuntimeConfig",
+    "SandboxConfig",
+    "StoreConfig",
+    "TargetConfig",
+    "WorkspaceConfig",
+]
+
+QuotaWindow = Literal["5h", "week", "month"]
+DEFAULT_QUOTA_WINDOWS: tuple[QuotaWindow, ...] = ("5h", "week", "month")
+
+_MEMORY_LIMIT = re.compile(r"^\d+(?:\.\d+)?[bkmgBKMG]$")
+_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class StrictModel(BaseModel):
+    """Base model that rejects unknown keys with an actionable message."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unknown_keys(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        unknown = sorted(key for key in data if key not in cls.model_fields)
+        if unknown:
+            accepted = ", ".join(sorted(cls.model_fields))
+            rejected = ", ".join(repr(key) for key in unknown)
+            raise ValueError(f"unknown key(s) {rejected}; accepted keys: {accepted}")
+        return data
+
+
+def _validate_globs(patterns: list[str], field_name: str) -> list[str]:
+    """Reject entries that cannot describe a repository-relative path."""
+
+    for pattern in patterns:
+        if not pattern or not pattern.strip():
+            raise ValueError(f"{field_name} entries must be non-empty glob patterns")
+        if Path(pattern).is_absolute():
+            raise ValueError(f"{field_name} entry {pattern!r} must be repository-relative, not absolute")
+        if ".." in pattern.replace("\\", "/").split("/"):
+            raise ValueError(f"{field_name} entry {pattern!r} must not escape the repository")
+    return patterns
+
+
+class WorkspaceConfig(StrictModel):
+    """Where the run reads code and creates its worktree."""
+
+    repository: Path = Path(".")
+    base_ref: str = Field(default="main", min_length=1)
+    worktree_root: Path = Path("~/.orchid/coding/worktrees")
+    keep_worktree: bool = False
+
+
+class TargetConfig(StrictModel):
+    """Glob scope enforced by the applier."""
+
+    include: list[str] = Field(default_factory=lambda: ["**/*"])
+    exclude: list[str] = Field(
+        default_factory=lambda: [
+            "**/.git/**",
+            "**/.venv/**",
+            "**/__pycache__/**",
+            "**/node_modules/**",
+            "**/dist/**",
+            "**/build/**",
+            "**/vendor/**",
+            "**/*.pyc",
+        ]
+    )
+    allow_delete: bool = False
+
+    @field_validator("include", "exclude")
+    @classmethod
+    def _globs_are_repository_relative(cls, value: list[str], info: Any) -> list[str]:
+        return _validate_globs(value, f"target.{info.field_name}")
+
+
+class RoleConfig(StrictModel):
+    """A role bound to an agent declared in the ``agents:`` section."""
+
+    agent: str = Field(min_length=1)
+
+    @field_validator("agent")
+    @classmethod
+    def _agent_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("roles.*.agent must name an agent")
+        return value
+
+
+class RolesConfig(StrictModel):
+    planner: RoleConfig
+    implementer: RoleConfig
+    verifier: RoleConfig
+
+
+class LimitsConfig(StrictModel):
+    """Per-run and per-task ceilings; every limit is positive."""
+
+    max_tasks: int = Field(default=10, gt=0)
+    max_attempts_per_task: int = Field(default=3, gt=0)
+    max_edit_rounds_per_task: int = Field(default=3, gt=0)
+    max_tool_rounds_per_task: int = Field(default=20, gt=0)
+    max_llm_calls_per_task: int = Field(default=12, gt=0)
+    deadline_minutes: int = Field(default=90, gt=0)
+    max_tokens_per_task: int = Field(default=60_000, gt=0)
+    max_diff_lines: int = Field(default=2_000, gt=0)
+
+
+def _default_allowlist() -> list[list[str]]:
+    return [
+        ["pytest"],
+        ["python", "-m"],
+        ["ruff"],
+        ["mypy"],
+        ["npm"],
+        ["npx"],
+        ["node"],
+        ["git", "status"],
+        ["git", "diff"],
+        ["git", "log"],
+        ["git", "show"],
+    ]
+
+
+class SandboxConfig(StrictModel):
+    """Docker sandbox policy. The allowlist is exec-form prefixes, never shell strings."""
+
+    backend: Literal["docker"] = "docker"
+    image: str | None = None
+    network: Literal["none", "bridge"] = "none"
+    memory: str = "4g"
+    cpus: float = Field(default=2.0, gt=0)
+    pids_limit: int = Field(default=512, gt=0)
+    command_timeout_seconds: int = Field(default=600, gt=0)
+    max_output_bytes: int = Field(default=200_000, gt=0)
+    allowlist: list[list[str]] = Field(default_factory=_default_allowlist)
+
+    @field_validator("image")
+    @classmethod
+    def _image_is_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("sandbox.image must be omitted or name an image")
+        return value
+
+    @field_validator("memory")
+    @classmethod
+    def _memory_is_a_docker_limit(cls, value: str) -> str:
+        if not _MEMORY_LIMIT.match(value):
+            raise ValueError("sandbox.memory must look like '512m', '4g' or '1.5g'")
+        return value
+
+    @field_validator("allowlist")
+    @classmethod
+    def _allowlist_is_exec_form(cls, value: list[list[str]]) -> list[list[str]]:
+        for index, argv in enumerate(value):
+            if not argv:
+                raise ValueError(f"sandbox.allowlist[{index}] must be a non-empty argv list")
+            if any(not argument or not argument.strip() for argument in argv):
+                raise ValueError(f"sandbox.allowlist[{index}] must not contain blank arguments")
+        return value
+
+
+class QuotaModelConfig(StrictModel):
+    """One role's primary model, fallback and per-window token limits."""
+
+    model: str = Field(min_length=1)
+    fallback: str | None = None
+    limits: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("fallback")
+    @classmethod
+    def _fallback_is_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("quota.models.*.fallback must be omitted or name a model")
+        return value
+
+    @model_validator(mode="after")
+    def _limits_are_positive(self) -> QuotaModelConfig:
+        if not self.limits:
+            raise ValueError("quota.models.*.limits must declare at least one window")
+        for window, limit in self.limits.items():
+            if limit <= 0:
+                raise ValueError(f"quota.models.*.limits.{window} must be positive")
+        return self
+
+    @model_validator(mode="after")
+    def _fallback_differs_from_primary(self) -> QuotaModelConfig:
+        if self.fallback is not None and self.fallback == self.model:
+            raise ValueError("quota.models.*.fallback must differ from the primary model")
+        return self
+
+
+class QuotaConfig(StrictModel):
+    """Token windows shared by every role, with a declared fallback policy."""
+
+    windows: list[QuotaWindow] = Field(default_factory=lambda: list(DEFAULT_QUOTA_WINDOWS))
+    models: dict[str, QuotaModelConfig] = Field(default_factory=dict)
+    on_exhausted: Literal["fallback", "stop"] = "fallback"
+
+    @field_validator("windows")
+    @classmethod
+    def _windows_are_declared_once(cls, value: list[QuotaWindow]) -> list[QuotaWindow]:
+        if not value:
+            raise ValueError("quota.windows must list at least one window")
+        if len(set(value)) != len(value):
+            raise ValueError("quota.windows must not repeat a window")
+        return value
+
+    @model_validator(mode="after")
+    def _limits_match_windows(self) -> QuotaConfig:
+        declared = set(self.windows)
+        for role, config in self.models.items():
+            if not role.strip():
+                raise ValueError("quota.models keys must name a role")
+            unknown = sorted(set(config.limits) - declared)
+            if unknown:
+                raise ValueError(
+                    f"quota.models.{role}.limits has unknown window(s) {', '.join(unknown)}; "
+                    f"declared windows: {', '.join(self.windows)}"
+                )
+        return self
+
+
+class ContextSharesConfig(StrictModel):
+    """Fraction of the context budget reserved for each prompt segment."""
+
+    instructions: float = 0.08
+    task: float = 0.07
+    repo_map: float = 0.15
+    symbols: float = 0.45
+    prior_attempts: float = 0.10
+    tool_output: float = 0.15
+
+    @field_validator("*")
+    @classmethod
+    def _share_is_a_fraction(cls, value: float) -> float:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("context.shares values must be between 0 and 1")
+        return value
+
+    @model_validator(mode="after")
+    def _shares_sum_to_one(self) -> ContextSharesConfig:
+        total = sum(self.model_dump().values())
+        if abs(total - 1.0) > 1e-9:
+            raise ValueError(f"context.shares must sum to 1.0 (got {total:.3f})")
+        return self
+
+
+class ContextConfig(StrictModel):
+    total_tokens: int = Field(default=120_000, gt=0)
+    shares: ContextSharesConfig = Field(default_factory=ContextSharesConfig)
+
+
+class StoreConfig(StrictModel):
+    """The coding database is separate from every chat/event database."""
+
+    path: Path = Path("~/.orchid/coding/coding.db")
+
+
+class RuntimeConfig(StrictModel):
+    mode: Literal["sync", "async", "auto"] = "auto"
+    sync_threshold_minutes: int = Field(default=10, gt=0)
+    heartbeat_seconds: int = Field(default=30, gt=0)
+    cancel_poll_seconds: int = Field(default=2, gt=0)
+
+
+class InteractiveConfig(StrictModel):
+    default_mode: Literal["ask", "task"] = "ask"
+    confirm_task_start: bool = True
+    editor: str = "$EDITOR"
+    show_resolution: bool = True
+
+    @field_validator("editor")
+    @classmethod
+    def _editor_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("interactive.editor must name an editor or an environment variable")
+        return value
+
+
+class HostToolConfig(StrictModel):
+    """A host command trusted only because the operator declared it."""
+
+    name: str = Field(min_length=1)
+    argv_prefix: list[str] = Field(min_length=1)
+    executable_sha256: str
+    cwd: Literal["repository", "worktree"] = "repository"
+    timeout_seconds: int = Field(default=300, gt=0)
+    env_allowlist: list[str] = Field(default_factory=list)
+    requires_approval: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("host_tools[].name must be non-empty")
+        return value
+
+    @field_validator("argv_prefix")
+    @classmethod
+    def _prefix_is_exec_form(cls, value: list[str]) -> list[str]:
+        if any(not argument or not argument.strip() for argument in value):
+            raise ValueError("host_tools[].argv_prefix must be a non-empty exec-form argv list")
+        return value
+
+    @field_validator("executable_sha256")
+    @classmethod
+    def _hash_is_sha256(cls, value: str) -> str:
+        if not _SHA256.match(value):
+            raise ValueError("host_tools[].executable_sha256 must be a 64-character SHA-256 hex digest")
+        return value.lower()
+
+    @field_validator("env_allowlist")
+    @classmethod
+    def _env_names_are_explicit(cls, value: list[str]) -> list[str]:
+        for name in value:
+            if not _ENV_NAME.match(name):
+                raise ValueError(f"host_tools[].env_allowlist entry {name!r} is not an environment variable name")
+        return value
+
+
+class CompatConfig(StrictModel):
+    """v0 accepts and prints these keys; they have no behaviour until v1."""
+
+    V1_MARKER: ClassVar[str] = "v1"
+
+    read_agents_md: bool = False
+    read_skill_md: bool = False
+    agents_md_max_bytes: int = Field(default=32_768, gt=0)
+    skill_body_max_bytes: int = Field(default=65_536, gt=0)
+    skill_paths: list[str] = Field(default_factory=list)
+    allow_skill_workspace_management: bool = False
+
+    @property
+    def v1_marker(self) -> str:
+        return self.V1_MARKER
+
+    def describe(self) -> dict[str, Any]:
+        payload = self.model_dump()
+        payload["v1_marker"] = self.V1_MARKER
+        return payload
+
+
+class CodingConfig(StrictModel):
+    """The optional ``coding:`` block.
+
+    ``memory`` and ``decisions`` are not fields: they are v1 contracts and a
+    silent no-op would be worse than a validation error.
+    """
+
+    enabled: bool = True
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    target: TargetConfig = Field(default_factory=TargetConfig)
+    roles: RolesConfig | None = None
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+    quota: QuotaConfig = Field(default_factory=QuotaConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
+    store: StoreConfig = Field(default_factory=StoreConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)
+    host_tools: list[HostToolConfig] = Field(default_factory=list)
+    compat: CompatConfig = Field(default_factory=CompatConfig)
+
+    @model_validator(mode="after")
+    def _enabled_requires_roles(self) -> CodingConfig:
+        if self.enabled and self.roles is None:
+            raise ValueError(
+                "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier"
+            )
+        return self
+
+    @field_validator("host_tools")
+    @classmethod
+    def _host_tool_names_are_unique(cls, value: list[HostToolConfig]) -> list[HostToolConfig]:
+        names = [tool.name for tool in value]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"host_tools[].name must be unique; repeated: {', '.join(duplicates)}")
+        return value

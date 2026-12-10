@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orchid-coding"
+version = "0.1.0"
+description = "Sandboxed coding run mode for the Orchid AI framework"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = ["ai", "agents", "coding", "sandbox", "worktree", "sqlite"]
+dependencies = [
+    # Development floor: the local orchid library is 1.13.0 while the coding
+    # JobSpec fields ship. The publication release raises this to >=1.14.0.
+    "orchid-ai>=1.13.0",
+    "pydantic>=2,<3",
+    "typer>=0.12,<1",
+    "aiosqlite>=0.20,<1",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+docker = ["docker>=7,<8"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0",
+    "ruff>=0.9.0",
+]
+
+[project.entry-points."orchid_cli.commands"]
+# Declarative hook: orchid-cli discovers "coding" only when this package is
+# installed. The app module ships with the facade prompt.
+coding = "orchid_coding.cli.app:app"
+
+[project.urls]
+Homepage = "https://github.com/gadz82/orchid-coding"
+Issues = "https://github.com/gadz82/orchid-coding/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orchid_coding"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

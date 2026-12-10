@@ -1,0 +1,848 @@
+"""aiosqlite adapter for :class:`OrchidCodingStore`.
+
+The adapter owns one connection for its lifetime, enables WAL and foreign keys,
+and applies the package's own idempotent migrations on open. It never opens the
+chat/event database: the coding database is a separate file that is safe to
+delete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from .base import (
+    CodingApproval,
+    CodingContextManifest,
+    CodingDecision,
+    CodingEdit,
+    CodingHeartbeat,
+    CodingJobBinding,
+    CodingRun,
+    CodingSession,
+    CodingTask,
+    CodingUsage,
+    DecisionOutcome,
+    HostToolInvocation,
+    OrchidCodingStore,
+    UsageWindow,
+)
+from .migrations import MIGRATIONS
+
+__all__ = ["DEFAULT_CODING_DB_PATH", "OrchidSQLiteCodingStore"]
+
+DEFAULT_CODING_DB_PATH = Path("~/.orchid/coding/coding.db")
+
+_RUN_COLUMNS = {
+    "goal",
+    "status",
+    "workspace_path",
+    "base_ref",
+    "base_sha",
+    "head_sha",
+    "branch",
+    "config_hash",
+    "report_path",
+    "started_at",
+    "finished_at",
+}
+_TASK_COLUMNS = {
+    "sequence",
+    "goal",
+    "acceptance",
+    "target_paths",
+    "status",
+    "attempts",
+    "verifier_verdict",
+    "payload",
+}
+_EDIT_AUTHORS = {"agent", "human"}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _dump_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _load_json(value: str | None, default: Any) -> Any:
+    if value is None or value == "":
+        return default
+    return json.loads(value)
+
+
+def _run_from_row(row: Any) -> CodingRun:
+    return CodingRun(
+        id=row["id"],
+        goal=row["goal"],
+        status=row["status"],
+        workspace_path=row["workspace_path"],
+        base_ref=row["base_ref"],
+        base_sha=row["base_sha"],
+        head_sha=row["head_sha"],
+        branch=row["branch"],
+        config_hash=row["config_hash"],
+        report_path=row["report_path"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _task_from_row(row: Any) -> CodingTask:
+    return CodingTask(
+        id=row["id"],
+        run_id=row["run_id"],
+        sequence=row["sequence"],
+        goal=row["goal"],
+        status=row["status"],
+        acceptance=tuple(_load_json(row["acceptance"], [])),
+        target_paths=tuple(_load_json(row["target_paths"], [])),
+        attempts=row["attempts"],
+        verifier_verdict=row["verifier_verdict"],
+        payload=_load_json(row["payload"], {}),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _edit_from_row(row: Any) -> CodingEdit:
+    return CodingEdit(
+        id=row["id"],
+        run_id=row["run_id"],
+        task_id=row["task_id"],
+        path=row["path"],
+        anchor=_load_json(row["anchor"], {}),
+        op=row["op"],
+        before_hash=row["before_hash"],
+        after_hash=row["after_hash"],
+        author=row["author"],
+        rationale=row["rationale"],
+        applied_at=row["applied_at"],
+    )
+
+
+def _approval_from_row(row: Any) -> CodingApproval:
+    return CodingApproval(
+        id=row["id"],
+        run_id=row["run_id"],
+        task_id=row["task_id"],
+        kind=row["kind"],
+        request=_load_json(row["request"], {}),
+        decision=row["decision"],
+        feedback=row["feedback"],
+        edits=tuple(_load_json(row["edits_json"], [])),
+        remember=bool(row["remember"]),
+        created_at=row["created_at"],
+        decided_at=row["decided_at"],
+        resume_requested_at=row["resume_requested_at"],
+    )
+
+
+def _usage_from_row(row: Any) -> CodingUsage:
+    return CodingUsage(
+        id=row["id"],
+        run_id=row["run_id"],
+        agent=row["agent"],
+        role=row["role"],
+        model=row["model"],
+        window_key=row["window_key"],
+        prompt_tokens=row["prompt_tokens"],
+        completion_tokens=row["completion_tokens"],
+        estimated=bool(row["estimated"]),
+        created_at=row["created_at"],
+    )
+
+
+def _manifest_from_row(row: Any) -> CodingContextManifest:
+    return CodingContextManifest(
+        id=row["id"],
+        run_id=row["run_id"],
+        task_id=row["task_id"],
+        included=tuple(_load_json(row["included"], [])),
+        dropped=tuple(_load_json(row["dropped"], [])),
+        segment_tokens=_load_json(row["segment_tokens"], {}),
+        created_at=row["created_at"],
+    )
+
+
+def _decision_from_row(row: Any) -> CodingDecision:
+    return CodingDecision(
+        id=row["id"],
+        run_id=row["run_id"],
+        task_id=row["task_id"],
+        point=row["point"],
+        provider=row["provider"],
+        model=row["model"],
+        latency_ms=row["latency_ms"],
+        confidence=row["confidence"],
+        outcome=row["outcome"],
+        fallback=bool(row["fallback"]),
+        created_at=row["created_at"],
+    )
+
+
+def _heartbeat_from_row(row: Any) -> CodingHeartbeat:
+    return CodingHeartbeat(run_id=row["run_id"], beat_at=row["beat_at"], host=row["host"], pid=row["pid"])
+
+
+def _binding_from_row(row: Any) -> CodingJobBinding:
+    return CodingJobBinding(
+        run_id=row["run_id"],
+        job_run_id=row["job_run_id"],
+        attempt_number=row["attempt_number"],
+        trigger_id=row["trigger_id"],
+        bound_at=row["bound_at"],
+    )
+
+
+def _session_from_row(row: Any) -> CodingSession:
+    return CodingSession(
+        id=row["id"],
+        workspace=row["workspace"],
+        branch=row["branch"],
+        current_run_id=row["current_run_id"],
+        lane=row["lane"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _host_tool_from_row(row: Any) -> HostToolInvocation:
+    return HostToolInvocation(
+        id=row["id"],
+        run_id=row["run_id"],
+        tool=row["tool"],
+        argv=tuple(_load_json(row["argv"], [])),
+        cwd=row["cwd"],
+        exit_code=row["exit_code"],
+        duration_ms=row["duration_ms"],
+        approver=row["approver"],
+        invoked_at=row["invoked_at"],
+    )
+
+
+class OrchidSQLiteCodingStore(OrchidCodingStore):
+    """SQLite-backed coding store with idempotent, package-owned migrations."""
+
+    def __init__(self, path: str | Path = DEFAULT_CODING_DB_PATH) -> None:
+        self._path = Path(path).expanduser()
+        self._connection: aiosqlite.Connection | None = None
+        self._open_lock = asyncio.Lock()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def _is_memory(self) -> bool:
+        return str(self._path) == ":memory:"
+
+    async def open(self) -> None:
+        async with self._open_lock:
+            if self._connection is not None:
+                return
+            if not self._is_memory:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+            connection = await aiosqlite.connect(str(self._path))
+            connection.row_factory = aiosqlite.Row
+            await connection.execute("PRAGMA foreign_keys = ON")
+            await connection.execute("PRAGMA busy_timeout = 5000")
+            if not self._is_memory:
+                cursor = await connection.execute("PRAGMA journal_mode = WAL")
+                await cursor.fetchone()
+            try:
+                await self._migrate(connection)
+            except Exception:
+                await connection.close()
+                raise
+            await connection.commit()
+            self._connection = connection
+
+    async def close(self) -> None:
+        async with self._open_lock:
+            if self._connection is not None:
+                await self._connection.close()
+                self._connection = None
+
+    def _conn(self) -> aiosqlite.Connection:
+        if self._connection is None:
+            raise RuntimeError("coding store is not open; call open() or use async with")
+        return self._connection
+
+    async def _migrate(self, connection: aiosqlite.Connection) -> None:
+        await connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS _coding_migrations (
+                version      TEXT PRIMARY KEY,
+                description  TEXT NOT NULL DEFAULT '',
+                applied_at   TEXT NOT NULL
+            )
+            """
+        )
+        cursor = await connection.execute("SELECT version FROM _coding_migrations")
+        applied = {row["version"] for row in await cursor.fetchall()}
+        for migration in MIGRATIONS:
+            if migration.VERSION in applied:
+                continue
+            await migration.up(connection)
+            await connection.execute(
+                "INSERT INTO _coding_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (migration.VERSION, migration.DESCRIPTION, _now()),
+            )
+            await connection.commit()
+
+    async def _fetchone(self, sql: str, parameters: Sequence[Any] = ()) -> Any:
+        cursor = await self._conn().execute(sql, tuple(parameters))
+        return await cursor.fetchone()
+
+    async def _fetchall(self, sql: str, parameters: Sequence[Any] = ()) -> list[Any]:
+        cursor = await self._conn().execute(sql, tuple(parameters))
+        return list(await cursor.fetchall())
+
+    @staticmethod
+    def _reject_unknown(changes: Mapping[str, Any], allowed: set[str], table: str) -> None:
+        unknown = sorted(set(changes) - allowed)
+        if unknown:
+            raise ValueError(
+                f"unknown {table} update field(s): {', '.join(unknown)}; allowed: {', '.join(sorted(allowed))}"
+            )
+
+    # ── Runs ──────────────────────────────────────────────────────────────
+
+    async def create_run(self, run: CodingRun) -> CodingRun:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_runs (
+                id, goal, status, workspace_path, base_ref, base_sha, head_sha,
+                branch, config_hash, report_path, started_at, finished_at,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run.id,
+                run.goal,
+                run.status,
+                run.workspace_path,
+                run.base_ref,
+                run.base_sha,
+                run.head_sha,
+                run.branch,
+                run.config_hash,
+                run.report_path,
+                run.started_at,
+                run.finished_at,
+                run.created_at,
+                run.updated_at,
+            ),
+        )
+        await connection.commit()
+        return run
+
+    async def update_run(self, run_id: str, *, at: str, **changes: Any) -> CodingRun:
+        self._reject_unknown(changes, _RUN_COLUMNS, "coding_runs")
+        connection = self._conn()
+        assignments = ["updated_at = ?"]
+        parameters: list[Any] = [at]
+        for column, value in changes.items():
+            assignments.append(f"{column} = ?")
+            parameters.append(value)
+        parameters.append(run_id)
+        cursor = await connection.execute(
+            f"UPDATE coding_runs SET {', '.join(assignments)} WHERE id = ?",
+            tuple(parameters),
+        )
+        await connection.commit()
+        if cursor.rowcount == 0:
+            raise KeyError(f"coding run not found: {run_id}")
+        row = await self._fetchone("SELECT * FROM coding_runs WHERE id = ?", (run_id,))
+        return _run_from_row(row)
+
+    async def get_run(self, run_id: str) -> CodingRun | None:
+        row = await self._fetchone("SELECT * FROM coding_runs WHERE id = ?", (run_id,))
+        return _run_from_row(row) if row is not None else None
+
+    async def list_runs(self, *, status: str | None = None, limit: int | None = None) -> list[CodingRun]:
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be positive")
+        sql = "SELECT * FROM coding_runs"
+        parameters: list[Any] = []
+        if status is not None:
+            sql += " WHERE status = ?"
+            parameters.append(status)
+        sql += " ORDER BY created_at DESC, rowid DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            parameters.append(limit)
+        return [_run_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    # ── Tasks ─────────────────────────────────────────────────────────────
+
+    async def create_task(self, task: CodingTask) -> CodingTask:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_tasks (
+                id, run_id, sequence, goal, acceptance, target_paths, status,
+                attempts, verifier_verdict, payload, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task.id,
+                task.run_id,
+                task.sequence,
+                task.goal,
+                _dump_json(list(task.acceptance)),
+                _dump_json(list(task.target_paths)),
+                task.status,
+                task.attempts,
+                task.verifier_verdict,
+                _dump_json(dict(task.payload)),
+                task.created_at,
+                task.updated_at,
+            ),
+        )
+        await connection.commit()
+        return task
+
+    async def update_task(self, task_id: str, *, at: str, **changes: Any) -> CodingTask:
+        self._reject_unknown(changes, _TASK_COLUMNS, "coding_tasks")
+        connection = self._conn()
+        assignments = ["updated_at = ?"]
+        parameters: list[Any] = [at]
+        for column, value in changes.items():
+            assignments.append(f"{column} = ?")
+            if column in {"acceptance", "target_paths"}:
+                parameters.append(_dump_json(list(value)))
+            elif column == "payload":
+                parameters.append(_dump_json(dict(value)))
+            else:
+                parameters.append(value)
+        parameters.append(task_id)
+        cursor = await connection.execute(
+            f"UPDATE coding_tasks SET {', '.join(assignments)} WHERE id = ?",
+            tuple(parameters),
+        )
+        await connection.commit()
+        if cursor.rowcount == 0:
+            raise KeyError(f"coding task not found: {task_id}")
+        row = await self._fetchone("SELECT * FROM coding_tasks WHERE id = ?", (task_id,))
+        return _task_from_row(row)
+
+    async def list_tasks(self, run_id: str) -> list[CodingTask]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_tasks WHERE run_id = ? ORDER BY sequence ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_task_from_row(row) for row in rows]
+
+    # ── Edit journal ──────────────────────────────────────────────────────
+
+    async def record_edit(self, edit: CodingEdit) -> CodingEdit:
+        if edit.author not in _EDIT_AUTHORS:
+            raise ValueError(f"coding edit author must be one of {sorted(_EDIT_AUTHORS)}, got {edit.author!r}")
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_edits (
+                id, run_id, task_id, path, anchor, op, before_hash,
+                after_hash, author, rationale, applied_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                edit.id,
+                edit.run_id,
+                edit.task_id,
+                edit.path,
+                _dump_json(dict(edit.anchor)),
+                edit.op,
+                edit.before_hash,
+                edit.after_hash,
+                edit.author,
+                edit.rationale,
+                edit.applied_at,
+            ),
+        )
+        await connection.commit()
+        return edit
+
+    async def list_edits(self, run_id: str) -> list[CodingEdit]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_edits WHERE run_id = ? ORDER BY applied_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_edit_from_row(row) for row in rows]
+
+    # ── Approvals ─────────────────────────────────────────────────────────
+
+    async def create_approval(self, approval: CodingApproval) -> CodingApproval:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_approvals (
+                id, run_id, task_id, kind, request, decision, feedback,
+                edits_json, remember, created_at, decided_at, resume_requested_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                approval.id,
+                approval.run_id,
+                approval.task_id,
+                approval.kind,
+                _dump_json(dict(approval.request)),
+                approval.decision,
+                approval.feedback,
+                _dump_json([dict(edit) for edit in approval.edits]),
+                int(approval.remember),
+                approval.created_at,
+                approval.decided_at,
+                approval.resume_requested_at,
+            ),
+        )
+        await connection.commit()
+        return approval
+
+    async def get_pending_approval(self, run_id: str) -> CodingApproval | None:
+        row = await self._fetchone(
+            """
+            SELECT * FROM coding_approvals
+            WHERE run_id = ? AND decided_at IS NULL
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (run_id,),
+        )
+        return _approval_from_row(row) if row is not None else None
+
+    async def decide_approval(
+        self,
+        approval_id: str,
+        decision: str,
+        *,
+        at: str,
+        feedback: str | None = None,
+        edits: Sequence[Mapping[str, Any]] = (),
+        remember: bool = False,
+    ) -> DecisionOutcome:
+        if not decision or not decision.strip():
+            raise ValueError("approval decision must be non-empty")
+        connection = self._conn()
+        cursor = await connection.execute(
+            """
+            UPDATE coding_approvals
+            SET decision = ?, feedback = ?, edits_json = ?, remember = ?, decided_at = ?
+            WHERE id = ? AND decided_at IS NULL
+            """,
+            (
+                decision,
+                feedback,
+                _dump_json([dict(edit) for edit in edits]),
+                int(remember),
+                at,
+                approval_id,
+            ),
+        )
+        await connection.commit()
+        if cursor.rowcount == 1:
+            return "decided"
+        row = await self._fetchone("SELECT decision FROM coding_approvals WHERE id = ?", (approval_id,))
+        if row is None:
+            return "not_found"
+        return "already_decided" if row["decision"] == decision else "conflict"
+
+    async def list_approvals(self, run_id: str) -> list[CodingApproval]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_approvals WHERE run_id = ? ORDER BY created_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_approval_from_row(row) for row in rows]
+
+    async def mark_resume_requested(self, approval_id: str, *, at: str) -> bool:
+        connection = self._conn()
+        cursor = await connection.execute(
+            "UPDATE coding_approvals SET resume_requested_at = ? WHERE id = ? AND resume_requested_at IS NULL",
+            (at, approval_id),
+        )
+        await connection.commit()
+        return cursor.rowcount == 1
+
+    async def find_unresumed_approvals(self) -> list[CodingApproval]:
+        rows = await self._fetchall(
+            """
+            SELECT a.* FROM coding_approvals AS a
+            WHERE a.decided_at IS NOT NULL
+              AND a.resume_requested_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM coding_job_bindings AS b
+                  WHERE b.run_id = a.run_id AND b.bound_at >= a.decided_at
+              )
+            ORDER BY a.decided_at ASC, a.rowid ASC
+            """
+        )
+        return [_approval_from_row(row) for row in rows]
+
+    # ── Usage, context, decisions ─────────────────────────────────────────
+
+    async def record_usage(self, usage: CodingUsage) -> CodingUsage:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_llm_usage (
+                id, run_id, agent, role, model, window_key,
+                prompt_tokens, completion_tokens, estimated, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                usage.id,
+                usage.run_id,
+                usage.agent,
+                usage.role,
+                usage.model,
+                usage.window_key,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                int(usage.estimated),
+                usage.created_at,
+            ),
+        )
+        await connection.commit()
+        return usage
+
+    async def usage_windows(self, *, run_id: str | None = None) -> list[UsageWindow]:
+        sql = """
+            SELECT window_key, model, role,
+                   SUM(prompt_tokens) AS prompt_tokens,
+                   SUM(completion_tokens) AS completion_tokens,
+                   COUNT(*) AS calls
+            FROM coding_llm_usage
+        """
+        parameters: list[Any] = []
+        if run_id is not None:
+            sql += " WHERE run_id = ?"
+            parameters.append(run_id)
+        sql += " GROUP BY window_key, model, role ORDER BY window_key ASC, model ASC, role ASC"
+        rows = await self._fetchall(sql, parameters)
+        return [
+            UsageWindow(
+                window_key=row["window_key"],
+                model=row["model"],
+                role=row["role"],
+                prompt_tokens=row["prompt_tokens"],
+                completion_tokens=row["completion_tokens"],
+                calls=row["calls"],
+            )
+            for row in rows
+        ]
+
+    async def record_context_manifest(self, manifest: CodingContextManifest) -> CodingContextManifest:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_context_manifests (
+                id, run_id, task_id, included, dropped, segment_tokens, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                manifest.id,
+                manifest.run_id,
+                manifest.task_id,
+                _dump_json([dict(symbol) for symbol in manifest.included]),
+                _dump_json([dict(symbol) for symbol in manifest.dropped]),
+                _dump_json(dict(manifest.segment_tokens)),
+                manifest.created_at,
+            ),
+        )
+        await connection.commit()
+        return manifest
+
+    async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_context_manifests WHERE run_id = ? ORDER BY created_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_manifest_from_row(row) for row in rows]
+
+    async def record_decision(self, decision: CodingDecision) -> CodingDecision:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_decisions (
+                id, run_id, task_id, point, provider, model, latency_ms,
+                confidence, outcome, fallback, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision.id,
+                decision.run_id,
+                decision.task_id,
+                decision.point,
+                decision.provider,
+                decision.model,
+                decision.latency_ms,
+                decision.confidence,
+                decision.outcome,
+                int(decision.fallback),
+                decision.created_at,
+            ),
+        )
+        await connection.commit()
+        return decision
+
+    async def list_decisions(self, run_id: str) -> list[CodingDecision]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_decisions WHERE run_id = ? ORDER BY created_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_decision_from_row(row) for row in rows]
+
+    # ── Liveness and Bloom bindings ───────────────────────────────────────
+
+    async def write_heartbeat(self, heartbeat: CodingHeartbeat) -> CodingHeartbeat:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_heartbeats (run_id, beat_at, host, pid)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (run_id) DO UPDATE SET
+                beat_at = excluded.beat_at,
+                host = excluded.host,
+                pid = excluded.pid
+            """,
+            (heartbeat.run_id, heartbeat.beat_at, heartbeat.host, heartbeat.pid),
+        )
+        await connection.commit()
+        return heartbeat
+
+    async def latest_heartbeat(self, run_id: str) -> CodingHeartbeat | None:
+        row = await self._fetchone("SELECT * FROM coding_heartbeats WHERE run_id = ?", (run_id,))
+        return _heartbeat_from_row(row) if row is not None else None
+
+    async def bind_job(self, binding: CodingJobBinding) -> CodingJobBinding:
+        existing = await self.get_job_binding(binding.job_run_id, binding.attempt_number)
+        if existing is not None:
+            if existing.run_id != binding.run_id:
+                raise ValueError(
+                    f"job run {binding.job_run_id!r} attempt {binding.attempt_number} "
+                    f"is already bound to coding run {existing.run_id!r}"
+                )
+            return existing
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_job_bindings (job_run_id, attempt_number, run_id, trigger_id, bound_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                binding.job_run_id,
+                binding.attempt_number,
+                binding.run_id,
+                binding.trigger_id,
+                binding.bound_at,
+            ),
+        )
+        await connection.commit()
+        return binding
+
+    async def get_job_binding(self, job_run_id: str, attempt_number: int = 1) -> CodingJobBinding | None:
+        row = await self._fetchone(
+            "SELECT * FROM coding_job_bindings WHERE job_run_id = ? AND attempt_number = ?",
+            (job_run_id, attempt_number),
+        )
+        return _binding_from_row(row) if row is not None else None
+
+    # ── Interactive sessions ──────────────────────────────────────────────
+
+    async def create_session(self, session: CodingSession) -> CodingSession:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_sessions (
+                id, workspace, branch, current_run_id, lane, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session.id,
+                session.workspace,
+                session.branch,
+                session.current_run_id,
+                session.lane,
+                session.created_at,
+                session.updated_at,
+            ),
+        )
+        await connection.commit()
+        return session
+
+    async def update_session(self, session: CodingSession) -> CodingSession:
+        connection = self._conn()
+        cursor = await connection.execute(
+            """
+            UPDATE coding_sessions
+            SET workspace = ?, branch = ?, current_run_id = ?, lane = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                session.workspace,
+                session.branch,
+                session.current_run_id,
+                session.lane,
+                session.updated_at,
+                session.id,
+            ),
+        )
+        await connection.commit()
+        if cursor.rowcount == 0:
+            raise KeyError(f"coding session not found: {session.id}")
+        return session
+
+    async def list_sessions(self, *, workspace: str | None = None) -> list[CodingSession]:
+        sql = "SELECT * FROM coding_sessions"
+        parameters: list[Any] = []
+        if workspace is not None:
+            sql += " WHERE workspace = ?"
+            parameters.append(workspace)
+        sql += " ORDER BY updated_at DESC, rowid DESC"
+        rows = await self._fetchall(sql, parameters)
+        return [_session_from_row(row) for row in rows]
+
+    # ── Host tool audit ───────────────────────────────────────────────────
+
+    async def record_host_tool_invocation(self, invocation: HostToolInvocation) -> HostToolInvocation:
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_host_tool_invocations (
+                id, run_id, tool, argv, cwd, exit_code, duration_ms, approver, invoked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                invocation.id,
+                invocation.run_id,
+                invocation.tool,
+                _dump_json(list(invocation.argv)),
+                invocation.cwd,
+                invocation.exit_code,
+                invocation.duration_ms,
+                invocation.approver,
+                invocation.invoked_at,
+            ),
+        )
+        await connection.commit()
+        return invocation
+
+    async def list_host_tool_invocations(self, run_id: str) -> list[HostToolInvocation]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_host_tool_invocations WHERE run_id = ? ORDER BY invoked_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_host_tool_from_row(row) for row in rows]

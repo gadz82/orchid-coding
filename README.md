@@ -1,7 +1,91 @@
 # orchid-coding
 
-Coding run mode for Orchid: a task on a git worktree, symbol-anchored edits, a Docker sandbox,
-human approval, and an auditable run record.
+Sandboxed coding run mode for the [Orchid](https://github.com/gadz82/orchid) framework. A coding
+run is a goal on a git worktree: the repository is copied to an isolated worktree, a planner turns
+the goal into ordered tasks, an implementer emits symbol-anchored edits, a verifier runs the
+acceptance command in a Docker sandbox, and a human approves the risky moments. Every run is
+persisted in its own SQLite store so it can be inspected and resumed after a restart.
 
-Status: v0 in progress. The implementation plan lives in the active orchid-sdd iteration; the
-public contract is defined by that plan and the package `AGENTS.md`.
+Status: v0 in progress. This package currently ships the strict `coding:` configuration schema and
+loader plus the coding store; the facade, CLI, workspace, sandbox, roles and report land in later
+prompts of the same iteration.
+
+## Install
+
+```bash
+pip install orchid-coding          # core package, no Docker client
+pip install "orchid-coding[docker]"  # adds the Docker SDK for the v0 sandbox
+```
+
+The package requires Python 3.11 or newer and `orchid-ai>=1.13.0` while the coding `JobSpec`
+fields are pre-release. The published release raises the floor to `orchid-ai>=1.14.0`.
+
+## Configuration
+
+The `coding:` block is optional and strict: an unknown key fails validation and the message names
+the key and the accepted shape. `memory` and top-level `decisions` bindings are v1 contracts and
+are rejected in v0. The `compat` block validates and is printed with a `v1` marker, but has no
+behaviour.
+
+```yaml
+agents:
+  planner_agent: {}
+  implementer_agent: {}
+  verifier_agent: {}
+
+coding:
+  workspace:
+    repository: "."
+    base_ref: "main"
+  roles:
+    planner:
+      agent: planner_agent
+    implementer:
+      agent: implementer_agent
+    verifier:
+      agent: verifier_agent
+  sandbox:
+    backend: docker
+    network: none
+  store:
+    path: "~/.orchid/coding/coding.db"
+```
+
+The loader resolves `~` and relative paths against the configuration file, validates every role
+against the `agents:` section when the file declares one, and exposes the effective configuration
+plus the resolution layers for the interactive startup print.
+
+Configuration precedence is nearest-first: `<repository>/.orchid-coding.yaml`, then
+`~/.orchid/coding/agents.yaml`. Relative paths resolve against the highest-precedence file.
+
+## Store
+
+`OrchidCodingStore` is the port; `OrchidSQLiteCodingStore` is the v0 adapter. The database is a
+separate SQLite file (default `~/.orchid/coding/coding.db`), created on first use with WAL mode,
+foreign keys on, and idempotent migrations. The coding store never opens, migrates or reads the
+chat/event databases.
+
+Approval decisions are a compare-and-set on `decided_at IS NULL` and return one of `decided`,
+`already_decided`, `conflict` or `not_found`, which the facade and the future HTTP router map to
+their exit/status codes.
+
+## Package boundary
+
+- The package imports `orchid_ai` through its public modules only.
+- It never imports `orchid_api` or `orchid_cli`; the CLI is discovered through the
+  `orchid_cli.commands` entry point.
+- `store/base.py` imports only the standard library.
+- The Docker SDK is an optional extra; the core package imports without it.
+
+## Development
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e ../orchid -e ".[dev]"
+.venv/bin/python -m pytest tests -x --no-cov
+.venv/bin/ruff check src tests
+```
+
+The v0 boundary deliberately excludes the HTTP API, `AGENTS.md`/`SKILL.md` behaviour, tree-sitter,
+memory promotion and MCP stdio. Those are v1 seams and are documented as such in the iteration
+plan.
