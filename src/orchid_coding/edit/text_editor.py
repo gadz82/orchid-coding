@@ -2,8 +2,10 @@
 
 The backend is deliberately lexical: it resolves an explicit line range, or the
 literal text named by the anchor, and never infers a block boundary. It splices
-the emitted text and guards the complete result with cheap per-language
-invariants. ``content_hash`` is verified by the applier, which owns the file.
+the emitted text verbatim: no re-indentation, no newline normalization and no
+blank-line trimming. ``content_hash`` covers the old range and is verified by
+the applier, which owns the file. The per-language checks are guards, not
+parsers, and the backend fails closed when it sees a construct it cannot scan.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from .ir import (
     SymbolEdit,
 )
 from .registry import UNSUPPORTED_ENCODING, UNSUPPORTED_FILE_TYPE
-from .splice import Span, splice, split_lines
+from .splice import split_lines
 
 __all__ = ["TextEditor", "decode_source", "read_source"]
 
@@ -30,6 +32,8 @@ _BINARY_PROBE_BYTES: Final = 8192
 
 _JSON_EXTENSIONS = frozenset({".json"})
 _YAML_EXTENSIONS = frozenset({".yaml", ".yml"})
+_JAVASCRIPT_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+_JSX_EXTENSIONS = frozenset({".jsx", ".tsx"})
 _C_LIKE_EXTENSIONS = frozenset(
     {
         ".c",
@@ -71,11 +75,30 @@ _C_LIKE_EXTENSIONS = frozenset(
     }
 )
 _PYTHON_LIKE_EXTENSIONS = frozenset({".py", ".pyi", ".pyw", ".pyx", ".pxd"})
-_SINGLE_QUOTE_STRING_EXTENSIONS = frozenset(
-    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".php", ".css", ".scss", ".less", ".dart", ".sol"}
+_NESTED_COMMENT_EXTENSIONS = frozenset({".rs", ".swift", ".kt", ".kts", ".scala", ".sc"})
+_CXX_RAW_STRING_EXTENSIONS = frozenset({".cc", ".cp", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++"})
+_SINGLE_QUOTE_STRING_EXTENSIONS = frozenset({".php", ".css", ".scss", ".less", ".dart", ".sol"})
+_BACKTICK_STRING_EXTENSIONS = frozenset({".php", ".go"})
+
+_JS_REGEX_KEYWORDS = frozenset(
+    {
+        "return",
+        "case",
+        "typeof",
+        "instanceof",
+        "delete",
+        "void",
+        "throw",
+        "new",
+        "in",
+        "of",
+        "yield",
+        "await",
+        "else",
+        "do",
+    }
 )
-_BACKTICK_STRING_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".php", ".go"})
-_REGEX_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"})
+_JS_REGEX_PRECEDING = frozenset("([{,;:=!?&|+-*%^~<>")
 
 
 def read_source(path: str | os.PathLike[str], *, probe_bytes: int = _BINARY_PROBE_BYTES) -> str:
@@ -121,8 +144,8 @@ class TextEditor:
         self._validate_anchor(edit)
         _require_text(source, file)
         lines = split_lines(source)
-        span = self._resolve_span(lines, edit, file)
-        return _span_text(lines, span)
+        start, end = self._resolve_span(lines, edit, file)
+        return _range_text(lines, start, end)
 
     def apply(self, source: str, edit: SymbolEdit, file: str = "<memory>") -> str:
         """Return the complete new source, or raise ``EditError`` with a position."""
@@ -130,14 +153,8 @@ class TextEditor:
         self._validate_edit(edit)
         _require_text(source, file)
         lines = split_lines(source)
-        span = self._resolve_span(lines, edit, file)
-        current = _span_text(lines, span)
-        if edit.op == "replace" and edit.new_text == current:
-            # The generic re-indenter cannot preserve a range that spans a dedent; the
-            # emitted bytes already equal the anchor, so rewriting them would be a guess.
-            self.validate(source, file)
-            return source
-        new_source = splice(source, edit, span)
+        start, end = self._resolve_span(lines, edit, file)
+        new_source = _splice(source, lines, start, end, edit)
         self.validate(new_source, file)
         return new_source
 
@@ -151,14 +168,17 @@ class TextEditor:
         elif suffix in _YAML_EXTENSIONS:
             _validate_yaml(source, file)
         elif suffix in _C_LIKE_EXTENSIONS:
-            _scan_c_like(source, file)
+            if suffix in _JAVASCRIPT_EXTENSIONS:
+                _scan_javascript(source, file, jsx=suffix in _JSX_EXTENSIONS)
+            else:
+                _scan_brace_language(source, file)
         elif suffix in _PYTHON_LIKE_EXTENSIONS:
             _validate_indentation(source, file)
 
-    def _resolve_span(self, lines: list[str], edit: SymbolEdit, file: str) -> Span:
+    def _resolve_span(self, lines: list[str], edit: SymbolEdit, file: str) -> tuple[int, int]:
         anchor = edit.anchor
         if anchor.kind == "module":
-            return Span(start_line=1, end_line=len(lines), indent="")
+            return 1, len(lines)
 
         start = anchor.line_start if anchor.line_start is not None else anchor.line_end
         end = anchor.line_end if anchor.line_end is not None else anchor.line_start
@@ -169,28 +189,27 @@ class TextEditor:
                     f"lines {start}..{end} are outside {file} ({len(lines)} line(s))",
                     line=start,
                 )
-            return Span(start_line=start, end_line=end, indent=_indent_of(lines[start - 1]))
+            return start, end
 
         matches = [number for number, line in enumerate(lines, start=1) if anchor.symbol in line]
         if not matches:
             raise EditError(ANCHOR_NOT_FOUND, f"literal selector {anchor.symbol!r} does not occur in {file}")
-        if anchor.occurrence > len(matches):
+        if len(matches) > 1:
+            candidates = ", ".join(f"line {line}" for line in matches)
             raise EditError(
                 ANCHOR_NOT_FOUND,
-                f"literal selector {anchor.symbol!r} occurs on {len(matches)} line(s) in {file}; "
+                f"literal selector {anchor.symbol!r} occurs on {len(matches)} lines in {file} ({candidates}); "
+                "occurrence cannot bind the position reliably, pass line_start/line_end instead",
+                line=matches[0],
+            )
+        if anchor.occurrence > 1:
+            raise EditError(
+                ANCHOR_NOT_FOUND,
+                f"literal selector {anchor.symbol!r} occurs on 1 line in {file}; "
                 f"occurrence {anchor.occurrence} is out of range",
                 line=matches[0],
             )
-        if anchor.occurrence == 0 and len(matches) > 1:
-            candidates = ", ".join(f"occurrence {index} at line {line}" for index, line in enumerate(matches, start=1))
-            raise EditError(
-                ANCHOR_NOT_FOUND,
-                f"literal selector {anchor.symbol!r} occurs on {len(matches)} lines in {file}; "
-                f"pass occurrence=1..{len(matches)} ({candidates})",
-                line=matches[0],
-            )
-        line_number = matches[0] if anchor.occurrence == 0 else matches[anchor.occurrence - 1]
-        return Span(start_line=line_number, end_line=line_number, indent=_indent_of(lines[line_number - 1]))
+        return matches[0], matches[0]
 
     def _validate_edit(self, edit: SymbolEdit) -> None:
         self._validate_anchor(edit)
@@ -231,25 +250,46 @@ class TextEditor:
 def _require_text(source: str, file: str) -> None:
     if "\x00" in source:
         raise EditError(UNSUPPORTED_FILE_TYPE, f"{file} looks binary (NUL byte); refusing to edit it as text")
+    try:
+        source.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        line = source.count("\n", 0, exc.start) + 1
+        column = exc.start - source.rfind("\n", 0, exc.start)
+        raise EditError(
+            INVALID_EDIT,
+            f"{file} contains text that cannot be encoded as UTF-8 at line {line}, column {column}: {exc.reason}",
+            line=line,
+            column=column,
+        ) from exc
+
+
+def _splice(source: str, lines: list[str], start: int, end: int, edit: SymbolEdit) -> str:
+    prefix = "".join(lines[: start - 1])
+    suffix = "".join(lines[end:])
+    if edit.op == "replace":
+        return prefix + edit.new_text + suffix
+    if edit.op == "delete":
+        return prefix + suffix
+    if edit.op == "insert_before":
+        return prefix + edit.new_text + "".join(lines[start - 1 :])
+    if edit.op == "insert_after":
+        return "".join(lines[:end]) + edit.new_text + suffix
+    return source + edit.new_text
+
+
+def _range_text(lines: list[str], start: int, end: int) -> str:
+    if not lines:
+        return ""
+    return "".join(lines[start - 1 : end])
 
 
 def _suffix(file: str) -> str:
     return PurePath(file).suffix.lower()
 
 
-def _span_text(lines: list[str], span: Span) -> str:
-    if not lines:
-        return ""
-    return "".join(lines[span.start_line - 1 : span.end_line])
-
-
-def _indent_of(line: str) -> str:
-    return line[: len(line) - len(line.lstrip(" \t"))]
-
-
 def _validate_json(source: str, file: str) -> None:
     try:
-        json.loads(source.removeprefix("\ufeff"))
+        json.loads(source.removeprefix("\ufeff"), parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise EditError(
             INVALID_EDIT,
@@ -257,6 +297,12 @@ def _validate_json(source: str, file: str) -> None:
             line=exc.lineno,
             column=exc.colno,
         ) from exc
+    except ValueError as exc:
+        raise EditError(INVALID_EDIT, f"cannot parse {file} as JSON: {exc}") from exc
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not valid JSON")
 
 
 def _validate_yaml(source: str, file: str) -> None:
@@ -265,7 +311,9 @@ def _validate_yaml(source: str, file: str) -> None:
     except ImportError as exc:
         raise EditError(INVALID_EDIT, f"cannot validate {file} as YAML: PyYAML is not installed") from exc
     try:
-        yaml.safe_load(source)
+        # Composing only accepts multi-document streams and custom tags without
+        # constructing Python objects; construction is what rejects both.
+        list(yaml.compose_all(source))
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         problem = getattr(exc, "problem", None) or str(exc)
@@ -277,7 +325,7 @@ def _validate_yaml(source: str, file: str) -> None:
         ) from exc
 
 
-def _scan_c_like(source: str, file: str) -> None:
+def _scan_brace_language(source: str, file: str) -> None:
     suffix = _suffix(file)
     depth = 0
     index = 0
@@ -292,20 +340,22 @@ def _scan_c_like(source: str, file: str) -> None:
             newline = source.find("\n", index + 2)
             index = length if newline < 0 else newline
         elif char == "/" and index + 1 < length and source[index + 1] == "*":
-            end = source.find("*/", index + 2)
-            if end < 0:
-                raise EditError(
-                    INVALID_EDIT,
-                    f"cannot validate {file}: block comment starting at line {line} is not closed",
-                    line=line,
-                )
-            line += source.count("\n", index, end)
-            index = end + 2
-        elif char == "/" and suffix in _REGEX_EXTENSIONS and not (index > 0 and source[index - 1] == "<"):
-            end = _regex_end(source, index)
-            index = index + 1 if end is None else end
+            index, line = _skip_block_comment(
+                source,
+                index,
+                line,
+                file,
+                nested=suffix in _NESTED_COMMENT_EXTENSIONS,
+            )
         elif suffix == ".rs" and char in "bcr":
             raw_end = _rust_raw_end(source, index, line, file)
+            if raw_end is None:
+                index += 1
+            else:
+                line += source.count("\n", index, raw_end)
+                index = raw_end
+        elif suffix in _CXX_RAW_STRING_EXTENSIONS and char == "R":
+            raw_end = _cxx_raw_end(source, index, line, file)
             if raw_end is None:
                 index += 1
             else:
@@ -342,6 +392,182 @@ def _scan_c_like(source: str, file: str) -> None:
         )
 
 
+def _scan_javascript(source: str, file: str, *, jsx: bool) -> None:
+    depth = 0
+    index = 0
+    line = 1
+    length = len(source)
+    previous = ""
+    previous_word = ""
+    jsx_angle = False
+    while index < length:
+        char = source[index]
+        if char == "\n":
+            line += 1
+            index += 1
+            continue
+        if char in " \t\r\f\v":
+            index += 1
+            continue
+        if char == "<":
+            jsx_angle = _can_start_jsx(previous, previous_word)
+            previous = "<"
+            previous_word = ""
+            index += 1
+            continue
+        if char == "/" and index + 1 < length:
+            following = source[index + 1]
+            if following == "/":
+                newline = source.find("\n", index + 2)
+                index = length if newline < 0 else newline
+                continue
+            if following == "*":
+                index, line = _skip_block_comment(source, index, line, file, nested=False)
+                continue
+            if following == "=":
+                index += 2
+                previous = "="
+                previous_word = ""
+                continue
+            if following == ">":
+                # A JSX self-closing tag slash is punctuation, never a regex.
+                index += 1
+                previous = "/"
+                previous_word = ""
+                continue
+        if char == "/" and previous == "<" and jsx_angle:
+            # A JSX closing tag slash follows its tag opener.
+            index += 1
+            previous = "/"
+            previous_word = ""
+            continue
+        if char == "/":
+            if _can_start_js_regex(previous, previous_word):
+                end = _regex_end(source, index)
+                if end is not None:
+                    index = end
+                    previous = "0"
+                    previous_word = ""
+                    continue
+            index += 1
+            previous = "/"
+            previous_word = ""
+            continue
+        if char == '"' or (char == "'" and not (jsx and _is_jsx_text_quote(source, index, previous_word))):
+            index, line = _skip_quoted(source, index, char, line, file, "string")
+            previous = char
+            previous_word = ""
+            continue
+        if char == "`":
+            index, line = _skip_quoted(source, index, "`", line, file, "template string")
+            previous = "`"
+            previous_word = ""
+            continue
+        if char == "{":
+            depth += 1
+            previous = "{"
+            previous_word = ""
+            index += 1
+            continue
+        if char == "}":
+            depth -= 1
+            if depth < 0:
+                raise EditError(
+                    INVALID_EDIT,
+                    f"cannot validate {file}: unbalanced closing brace at line {line}",
+                    line=line,
+                )
+            previous = "}"
+            previous_word = ""
+            index += 1
+            continue
+        if char in "([)]":
+            previous = char
+            previous_word = ""
+            index += 1
+            continue
+        if char.isdigit() or (char == "." and index + 1 < length and source[index + 1].isdigit()):
+            while index < length and (source[index].isalnum() or source[index] in "._"):
+                index += 1
+            previous = "0"
+            previous_word = ""
+            continue
+        if char.isalpha() or char in "_$":
+            start = index
+            while index < length and (source[index].isalnum() or source[index] in "_$"):
+                index += 1
+            previous_word = source[start:index]
+            previous = source[index - 1]
+            continue
+        previous = char
+        previous_word = ""
+        index += 1
+    if depth > 0:
+        raise EditError(
+            INVALID_EDIT,
+            f"cannot validate {file}: {depth} unclosed brace(s) at end of file",
+            line=line,
+        )
+
+
+def _can_start_js_regex(previous: str, previous_word: str) -> bool:
+    if previous_word in _JS_REGEX_KEYWORDS:
+        return True
+    if not previous:
+        return True
+    return previous in _JS_REGEX_PRECEDING
+
+
+def _can_start_jsx(previous: str, previous_word: str) -> bool:
+    if previous_word in _JS_REGEX_KEYWORDS:
+        return True
+    if not previous:
+        return True
+    return previous in _JS_REGEX_PRECEDING or previous == "}"
+
+
+def _is_jsx_text_quote(source: str, index: int, previous_word: str) -> bool:
+    if index == 0:
+        return False
+    before = source[index - 1]
+    if not (before.isalnum() or before in "_$"):
+        return False
+    return previous_word not in _JS_REGEX_KEYWORDS
+
+
+def _skip_block_comment(
+    source: str,
+    start: int,
+    line: int,
+    file: str,
+    *,
+    nested: bool,
+) -> tuple[int, int]:
+    start_line = line
+    depth = 1
+    index = start + 2
+    length = len(source)
+    while index < length:
+        if nested and source.startswith("/*", index):
+            depth += 1
+            index += 2
+            continue
+        if source.startswith("*/", index):
+            depth -= 1
+            index += 2
+            if depth == 0:
+                return index, line
+            continue
+        if source[index] == "\n":
+            line += 1
+        index += 1
+    raise EditError(
+        INVALID_EDIT,
+        f"cannot validate {file}: block comment starting at line {start_line} is not closed",
+        line=start_line,
+    )
+
+
 def _rust_raw_end(source: str, start: int, line: int, file: str) -> int | None:
     index = start
     if source[index] in "bc":
@@ -368,9 +594,39 @@ def _rust_raw_end(source: str, start: int, line: int, file: str) -> int | None:
     return end + len(delimiter)
 
 
+def _cxx_raw_end(source: str, start: int, line: int, file: str) -> int | None:
+    if not source.startswith('R"', start):
+        return None
+    index = start + 2
+    delimiter_start = index
+    length = len(source)
+    while index < length and source[index] != "(":
+        if source[index] in " \t\r\n\\()" or index - delimiter_start >= 16:
+            raise EditError(
+                INVALID_EDIT,
+                f"cannot validate {file}: malformed C++ raw string at line {line}",
+                line=line,
+            )
+        index += 1
+    if index >= length:
+        raise EditError(
+            INVALID_EDIT,
+            f"cannot validate {file}: malformed C++ raw string at line {line}",
+            line=line,
+        )
+    delimiter = source[delimiter_start:index]
+    closing = ")" + delimiter + '"'
+    end = source.find(closing, index + 1)
+    if end < 0:
+        raise EditError(
+            INVALID_EDIT,
+            f"cannot validate {file}: C++ raw string starting at line {line} is not closed",
+            line=line,
+        )
+    return end + len(closing)
+
+
 def _regex_end(source: str, start: int) -> int | None:
-    # A regex literal is not a division expression often enough to matter here: skipping
-    # it can only hide a brace, while counting its escaped braces would refuse valid code.
     index = start + 1
     in_class = False
     length = len(source)
@@ -403,8 +659,6 @@ def _skip_quoted(source: str, start: int, quote: str, line: int, file: str, kind
         if char == quote:
             return index + 1, line
         if char == "\n":
-            if quote == "'":
-                break
             line += 1
         index += 1
     raise EditError(
@@ -437,6 +691,7 @@ def _validate_indentation(source: str, file: str) -> None:
     depth = 0
     triple = ""
     continued = False
+    first_code_line = True
     for line_number, raw in enumerate(split_lines(source), start=1):
         line = raw.removesuffix("\n").removesuffix("\r")
         in_string_tail = False
@@ -450,18 +705,26 @@ def _validate_indentation(source: str, file: str) -> None:
         if depth == 0 and not continued and not in_string_tail:
             stripped = line.strip()
             if stripped and not stripped.startswith("#"):
-                _check_indent(line, line_number, levels, file)
+                _check_indent(line, line_number, levels, file, at_start=first_code_line)
+                first_code_line = False
         depth, triple, continued = _scan_python_line(line, depth, triple)
     if triple:
         raise EditError(INVALID_EDIT, f"cannot validate {file}: a triple-quoted string is not closed")
 
 
-def _check_indent(line: str, line_number: int, levels: list[str], file: str) -> None:
+def _check_indent(line: str, line_number: int, levels: list[str], file: str, *, at_start: bool) -> None:
     indent = _indent_of(line)
     if " " in indent and "\t" in indent:
         raise EditError(
             INVALID_EDIT,
             f"cannot validate {file}: line {line_number} mixes tabs and spaces in its indentation",
+            line=line_number,
+            column=1,
+        )
+    if at_start and indent:
+        raise EditError(
+            INVALID_EDIT,
+            f"cannot validate {file}: line {line_number} has unexpected indentation at the module level",
             line=line_number,
             column=1,
         )
@@ -479,6 +742,10 @@ def _check_indent(line: str, line_number: int, levels: list[str], file: str) -> 
             line=line_number,
             column=1,
         )
+
+
+def _indent_of(line: str) -> str:
+    return line[: len(line) - len(line.lstrip(" \t"))]
 
 
 def _scan_python_line(line: str, depth: int, triple: str) -> tuple[int, str, bool]:

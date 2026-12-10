@@ -1,4 +1,4 @@
-"""Text backend tests: ranges, literal selectors, invariants and binary refusal."""
+"""Text backend tests: verbatim splices, selectors, invariants and binary refusal."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from orchid_coding.edit.registry import (
     UNSUPPORTED_ENCODING,
     UNSUPPORTED_FILE_TYPE,
     backend_for,
+    backend_selector,
 )
 from orchid_coding.edit.text_editor import TextEditor, decode_source, read_source
 
@@ -73,6 +74,93 @@ def test_a_no_op_replace_through_the_applier_keeps_both_hashes(tmp_path: Path) -
     assert path.read_text(encoding="utf-8") == source
 
 
+def test_a_single_line_replacement_keeps_the_emitted_indentation() -> None:
+    source = "fn main() {\n    run();\n}\n"
+    anchor = _anchor("main.rs", "run()")
+
+    result = EDITOR.apply(source, _edit(anchor, text="run();\n"), "main.rs")
+
+    assert result == "fn main() {\nrun();\n}\n"
+
+
+def test_a_multi_line_range_crossing_a_dedent_does_not_move_the_siblings() -> None:
+    source = "root:\n  first: 1\nsibling:\n  value: 2\n"
+    anchor = _anchor("config.yaml", kind="function", line_start=2, line_end=3)
+    current = _anchor_text(source, anchor, "config.yaml")
+
+    result = EDITOR.apply(source, _edit(anchor, text=current + "  # note\n"), "config.yaml")
+
+    assert result == "root:\n  first: 1\nsibling:\n  # note\n  value: 2\n"
+
+
+def test_yaml_structure_is_preserved_by_a_verbatim_insert() -> None:
+    source = "root:\n  items:\n    - one\n"
+    anchor = _anchor("config.yml", "    - one")
+
+    result = EDITOR.apply(source, _edit(anchor, "insert_after", "    - two\n"), "config.yml")
+
+    assert result == "root:\n  items:\n    - one\n    - two\n"
+
+
+@pytest.mark.parametrize(
+    ("file", "source", "symbol", "payload", "expected"),
+    [
+        ("notes.txt", "Title\n\nBody\n", "Body", "New body\n", "Title\n\nNew body\n"),
+        ("README.md", "# Title\n\nOld\n", "Old", "New\n", "# Title\n\nNew\n"),
+    ],
+)
+def test_plain_text_and_markdown_replace_verbatim(
+    file: str, source: str, symbol: str, payload: str, expected: str
+) -> None:
+    assert EDITOR.apply(source, _edit(_anchor(file, symbol), text=payload), file) == expected
+
+
+def test_insert_and_append_are_verbatim() -> None:
+    source = "fn main() {\n    run();\n}\n"
+    line = _anchor("main.rs", "run()")
+    module = _anchor("main.rs", "", "module")
+
+    inserted_before = EDITOR.apply(source, _edit(line, "insert_before", "// note\n"), "main.rs")
+    inserted_after = EDITOR.apply(source, _edit(line, "insert_after", "// note\n"), "main.rs")
+    appended = EDITOR.apply(source, _edit(module, "append_module", "fn extra() {}\n"), "main.rs")
+
+    assert inserted_before == "fn main() {\n// note\n    run();\n}\n"
+    assert inserted_after == "fn main() {\n    run();\n// note\n}\n"
+    assert appended == source + "fn extra() {}\n"
+
+
+def test_delete_removes_exactly_the_anchored_range() -> None:
+    source = "alpha\n\nbeta\n"
+
+    result = EDITOR.apply(source, _edit(_anchor("notes.txt", "alpha"), "delete", ""), "notes.txt")
+
+    assert result == "\nbeta\n"
+
+
+def test_an_empty_file_accepts_a_module_append() -> None:
+    module = _anchor("notes.txt", "", "module")
+
+    assert EDITOR.apply("", _edit(module, "append_module", "first\n"), "notes.txt") == "first\n"
+
+
+def test_mixed_line_endings_survive_delete_insert_append_and_replace() -> None:
+    source = "a\r\nb\nc\r\n"
+    line = _anchor("notes.txt", kind="function", line_start=2, line_end=2)
+    module = _anchor("notes.txt", "", "module")
+
+    deleted = EDITOR.apply(source, _edit(line, "delete", ""), "notes.txt")
+    inserted_before = EDITOR.apply(source, _edit(line, "insert_before", "x\r\n"), "notes.txt")
+    inserted_after = EDITOR.apply(source, _edit(line, "insert_after", "x\n"), "notes.txt")
+    appended = EDITOR.apply(source, _edit(module, "append_module", "d\r\n"), "notes.txt")
+    replaced = EDITOR.apply(source, _edit(line, text="x\r\n"), "notes.txt")
+
+    assert deleted == "a\r\nc\r\n"
+    assert inserted_before == "a\r\nx\r\nb\nc\r\n"
+    assert inserted_after == "a\r\nb\nx\nc\r\n"
+    assert appended == "a\r\nb\nc\r\nd\r\n"
+    assert replaced == "a\r\nx\r\nc\r\n"
+
+
 def test_an_explicit_range_wins_over_the_literal_selector() -> None:
     source = "alpha\nbeta\nalpha\n"
 
@@ -88,29 +176,40 @@ def test_a_range_beyond_the_file_is_an_anchor_failure() -> None:
     assert "outside" in caught.value.detail
 
 
-def test_literal_selector_needs_an_occurrence_when_repeated() -> None:
-    source = "fn main() {\n}\n\nfn main() {\n}\n"
+def test_a_repeated_selector_requires_an_explicit_range() -> None:
+    source = "alpha\nbeta\nalpha\n"
+
+    for occurrence in (0, 1, 2):
+        with pytest.raises(EditError) as caught:
+            _anchor_text(source, _anchor("notes.txt", "alpha", occurrence=occurrence), "notes.txt")
+
+        assert caught.value.code == ANCHOR_NOT_FOUND
+        assert "pass line_start/line_end" in caught.value.detail
+
+
+def test_an_identical_line_inserted_before_occurrence_two_is_refused() -> None:
+    original = "alpha\nbeta\nalpha\n"
+    shifted = "alpha\n" + original
+    anchor = SymbolAnchor("notes.txt", "alpha", "function", occurrence=2, content_hash=sha256_text("alpha\n"))
 
     with pytest.raises(EditError) as caught:
-        _anchor_text(source, _anchor("main.rs", "fn main"), "main.rs")
+        _anchor_text(shifted, anchor, "notes.txt")
 
     assert caught.value.code == ANCHOR_NOT_FOUND
-    assert "occurs on 2 lines" in caught.value.detail
-    assert "occurrence 1 at line 1" in caught.value.detail
-    assert "occurrence 2 at line 4" in caught.value.detail
-    assert "pass occurrence=1..2" in caught.value.detail
+    assert "line_start/line_end" in caught.value.detail
 
 
-def test_occurrence_selects_the_nth_matching_line() -> None:
-    source = "fn main() {\n}\n\nfn main() {\n}\n"
+def test_a_unique_selector_accepts_occurrence_zero_or_one() -> None:
+    source = "alpha\nbeta\n"
 
-    assert _anchor_text(source, _anchor("main.rs", "fn main", occurrence=2), "main.rs") == "fn main() {\n"
+    assert _anchor_text(source, _anchor("notes.txt", "alpha"), "notes.txt") == "alpha\n"
+    assert _anchor_text(source, _anchor("notes.txt", "alpha", occurrence=1), "notes.txt") == "alpha\n"
 
     with pytest.raises(EditError) as caught:
-        _anchor_text(source, _anchor("main.rs", "fn main", occurrence=3), "main.rs")
+        _anchor_text(source, _anchor("notes.txt", "alpha", occurrence=2), "notes.txt")
 
     assert caught.value.code == ANCHOR_NOT_FOUND
-    assert "occurrence 3 is out of range" in caught.value.detail
+    assert "out of range" in caught.value.detail
 
 
 def test_a_missing_literal_selector_is_an_anchor_failure() -> None:
@@ -125,24 +224,6 @@ def test_a_module_anchor_covers_the_whole_file_and_ignores_line_hints() -> None:
     source = "alpha\nbeta\n"
 
     assert _anchor_text(source, _anchor("notes.txt", "", "module", line_start=2), "notes.txt") == source
-
-
-def test_replace_insert_delete_and_append_through_the_text_backend() -> None:
-    source = "fn main() {\n    let value = 1;\n}\n"
-    line = _anchor("main.rs", "let value")
-    module = _anchor("main.rs", "", "module")
-
-    replaced = EDITOR.apply(source, _edit(line, text="    let value = 2;"), "main.rs")
-    inserted_before = EDITOR.apply(source, _edit(line, "insert_before", "// note"), "main.rs")
-    inserted_after = EDITOR.apply(source, _edit(line, "insert_after", "// note"), "main.rs")
-    deleted = EDITOR.apply(source, _edit(line, "delete", ""), "main.rs")
-    appended = EDITOR.apply(source, _edit(module, "append_module", "fn extra() {}"), "main.rs")
-
-    assert replaced == "fn main() {\n    let value = 2;\n}\n"
-    assert inserted_before == "fn main() {\n    // note\n    let value = 1;\n}\n"
-    assert inserted_after == "fn main() {\n    let value = 1;\n    // note\n}\n"
-    assert deleted == "fn main() {\n}\n"
-    assert appended == source + "fn extra() {}\n"
 
 
 def test_invalid_payloads_are_refused_before_splicing() -> None:
@@ -189,6 +270,16 @@ def test_valid_json_edits_are_accepted() -> None:
     assert result == '{"name": "coding"}\n'
 
 
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_json_numbers_are_refused(literal: str) -> None:
+    with pytest.raises(EditError) as caught:
+        EDITOR.validate(f'{{"value": {literal}}}', "config.json")
+
+    assert caught.value.code == INVALID_EDIT
+    assert literal in caught.value.detail
+    assert "not valid JSON" in caught.value.detail
+
+
 def test_invalid_yaml_is_refused_with_a_position() -> None:
     anchor = _anchor("config.yaml", "", "module")
 
@@ -211,6 +302,12 @@ def test_valid_yaml_edits_are_accepted() -> None:
     )
 
     assert result == "name: coding\nitems:\n  - one\n"
+
+
+def test_yaml_multi_documents_and_custom_tags_are_accepted() -> None:
+    source = "---\nname: one\n---\nvalue: !Custom\n  nested: true\n"
+
+    EDITOR.validate(source, "config.yaml")
 
 
 def test_an_unclosed_brace_is_refused() -> None:
@@ -239,24 +336,102 @@ def test_braces_in_strings_and_comments_do_not_count() -> None:
     EDITOR.validate(source, "main.rs")
 
 
-def test_escaped_braces_in_a_regex_literal_do_not_count() -> None:
-    source = "const pattern = /\\{/;\nfunction match(value: string) {\n  return pattern.test(value);\n}\n"
-
-    EDITOR.validate(source, "app.ts")
-
-
 def test_rust_raw_strings_with_inner_quotes_are_skipped() -> None:
     source = 'fn main() {\n    let text = r#"a "b" c" d"#;\n}\n'
 
     EDITOR.validate(source, "main.rs")
 
 
-def test_an_unterminated_block_comment_is_a_trailing_structure_error() -> None:
+def test_rust_nested_block_comments_are_skipped() -> None:
+    source = "fn main() {\n    /* outer /* inner */ still } */\n}\n"
+
+    EDITOR.validate(source, "main.rs")
+
+
+def test_kotlin_nested_block_comments_are_skipped() -> None:
+    source = "fun main() {\n    /* outer /* inner */ still } */\n}\n"
+
+    EDITOR.validate(source, "main.kt")
+
+
+def test_an_unclosed_nested_block_comment_is_refused() -> None:
     with pytest.raises(EditError) as caught:
-        EDITOR.validate("fn main() {\n/* note\n}\n", "main.rs")
+        EDITOR.validate("fn main() {\n/* outer /* inner */\n}\n", "main.rs")
 
     assert caught.value.code == INVALID_EDIT
     assert "block comment starting at line 2 is not closed" in caught.value.detail
+
+
+def test_cxx_raw_strings_are_skipped() -> None:
+    source = 'int main() {\n    const char* s = R"tag({"a": "}"})tag";\n}\n'
+
+    EDITOR.validate(source, "main.cpp")
+
+
+def test_an_unclosed_cxx_raw_string_is_refused() -> None:
+    with pytest.raises(EditError) as caught:
+        EDITOR.validate('const char* s = R"tag(abc";\n', "main.cpp")
+
+    assert caught.value.code == INVALID_EDIT
+    assert "C++ raw string" in caught.value.detail
+
+
+def test_escaped_braces_in_a_regex_literal_do_not_count() -> None:
+    source = "const pattern = /\\{/;\nfunction match(value: string) {\n  return pattern.test(value);\n}\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["total / count", "(total) / count", "values[0] / count", "{value: 1}.value / count"],
+)
+def test_division_after_an_operand_is_not_mistaken_for_a_regex(expression: str) -> None:
+    source = f"const ratio = {expression}, pattern = /{{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_a_division_assignment_is_not_a_regex() -> None:
+    source = "let scale = 2;\nscale /= 2;\nconst pattern = /{/;\n"
+
+    EDITOR.validate(source, "app.ts")
+
+
+def test_a_less_than_comparison_before_a_regex_is_not_a_jsx_closing_tag() -> None:
+    source = "const ok = a < /{/;\n"
+
+    EDITOR.validate(source, "app.js")
+
+
+def test_a_jsx_self_closing_tag_is_not_a_regex() -> None:
+    source = 'const el = <img src="x" />;\nfunction f() { return el; }\n'
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_a_jsx_apostrophe_does_not_open_a_string() -> None:
+    source = "const el = <p>Don't panic</p>;\nfunction f() { return el; }\n"
+
+    EDITOR.validate(source, "app.tsx")
+
+
+def test_a_jsx_attribute_string_and_text_apostrophe_both_scan() -> None:
+    source = "const el = <div title='{'>It's fine</div>;\n"
+
+    EDITOR.validate(source, "app.jsx")
+
+
+def test_a_normal_single_quoted_javascript_string_still_scans() -> None:
+    source = "const name = '{';\nfunction f() { return name; }\n"
+
+    EDITOR.validate(source, "app.js")
+
+
+def test_a_regex_after_return_starts_an_expression() -> None:
+    source = 'function f() {\n  return /{/.test("{");\n}\n'
+
+    EDITOR.validate(source, "app.ts")
 
 
 def test_a_dedent_to_a_level_that_was_never_opened_is_refused() -> None:
@@ -277,6 +452,21 @@ def test_mixed_tabs_and_spaces_in_one_indent_are_refused() -> None:
     assert caught.value.code == INVALID_EDIT
     assert caught.value.line == 2
     assert "mixes tabs and spaces" in caught.value.detail
+
+
+def test_separate_tab_and_space_blocks_are_allowed() -> None:
+    source = "def one():\n\treturn 1\n\ndef two():\n    return 2\n"
+
+    EDITOR.validate(source, "mod.pyx")
+
+
+def test_unexpected_module_indentation_is_refused() -> None:
+    with pytest.raises(EditError) as caught:
+        EDITOR.validate("    x = 1\n", "mod.pxd")
+
+    assert caught.value.code == INVALID_EDIT
+    assert caught.value.line == 1
+    assert "unexpected indentation" in caught.value.detail
 
 
 def test_continuation_lines_and_triple_quoted_strings_are_not_indentation_blocks() -> None:
@@ -310,6 +500,39 @@ def test_a_nul_in_the_source_is_refused_as_binary() -> None:
 
     assert caught.value.code == UNSUPPORTED_FILE_TYPE
     assert "binary" in caught.value.detail
+
+
+def test_a_surrogate_in_the_emitted_text_is_refused() -> None:
+    anchor = _anchor("notes.txt", "", "module")
+
+    with pytest.raises(EditError) as caught:
+        EDITOR.apply("ok\n", _edit(anchor, text="bad \ud800\n"), "notes.txt")
+
+    assert caught.value.code == INVALID_EDIT
+    assert "UTF-8" in caught.value.detail
+
+
+def test_a_surrogate_in_the_source_is_refused_by_validate() -> None:
+    with pytest.raises(EditError) as caught:
+        EDITOR.validate("bad \ud800", "notes.txt")
+
+    assert caught.value.code == INVALID_EDIT
+    assert "UTF-8" in caught.value.detail
+
+
+def test_a_surrogate_never_escapes_the_applier(tmp_path: Path) -> None:
+    source = "ok\n"
+    target = tmp_path / "notes.txt"
+    target.write_text(source, encoding="utf-8")
+
+    result = EditApplier(tmp_path, backend_selector=backend_selector(tmp_path)).apply(
+        SymbolEdit(SymbolAnchor("notes.txt", "", "module"), "replace", "bad \ud800\n")
+    )
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "UTF-8" in result.error_detail
+    assert target.read_text(encoding="utf-8") == source
 
 
 def test_decode_source_refuses_a_nul_byte() -> None:
@@ -392,7 +615,7 @@ def test_a_rust_file_edits_through_the_text_backend_and_reports_text(tmp_path: P
     )
 
     result = EditApplier(tmp_path, backend_selector=backend_for).apply(
-        SymbolEdit(anchor, "replace", "    let value = 2;")
+        SymbolEdit(anchor, "replace", "    let value = 2;\n")
     )
 
     assert result.ok is True, result.error_detail
@@ -426,3 +649,58 @@ def test_the_applier_refuses_a_binary_file_through_the_registry(tmp_path: Path) 
     assert result.ok is False
     assert result.error_code == UNSUPPORTED_FILE_TYPE
     assert path.read_bytes() == raw
+
+
+def test_a_backend_apply_failure_becomes_an_invalid_edit(tmp_path: Path) -> None:
+    source = "alpha\n"
+    path = tmp_path / "notes.txt"
+    path.write_text(source, encoding="utf-8")
+    backend = _FailingBackend(apply_error=RuntimeError("apply exploded"))
+
+    result = EditApplier(tmp_path, backend=backend).apply(
+        SymbolEdit(SymbolAnchor("notes.txt", "alpha", "function"), "replace", "beta\n")
+    )
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "apply exploded" in result.error_detail
+    assert path.read_text(encoding="utf-8") == source
+
+
+def test_a_backend_validation_failure_becomes_an_invalid_edit(tmp_path: Path) -> None:
+    source = "alpha\n"
+    path = tmp_path / "notes.txt"
+    path.write_text(source, encoding="utf-8")
+    backend = _FailingBackend(validate_error=RuntimeError("validate exploded"))
+
+    result = EditApplier(tmp_path, backend=backend).apply(
+        SymbolEdit(SymbolAnchor("notes.txt", "alpha", "function"), "replace", "beta\n")
+    )
+
+    assert result.ok is False
+    assert result.error_code == INVALID_EDIT
+    assert "validate exploded" in result.error_detail
+    assert path.read_text(encoding="utf-8") == source
+    assert [candidate for candidate in tmp_path.rglob("*.tmp")] == []
+
+
+class _FailingBackend:
+    name = "text"
+
+    def __init__(self, *, apply_error: Exception | None = None, validate_error: Exception | None = None) -> None:
+        self._inner = TextEditor()
+        self._apply_error = apply_error
+        self._validate_error = validate_error
+
+    def anchor_text(self, source: str, edit: SymbolEdit, file: str = "<memory>") -> str:
+        return self._inner.anchor_text(source, edit, file)
+
+    def apply(self, source: str, edit: SymbolEdit, file: str = "<memory>") -> str:
+        if self._apply_error is not None:
+            raise self._apply_error
+        return self._inner.apply(source, edit, file)
+
+    def validate(self, source: str, file: str = "<memory>") -> None:
+        if self._validate_error is not None:
+            raise self._validate_error
+        self._inner.validate(source, file)

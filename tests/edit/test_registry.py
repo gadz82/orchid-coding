@@ -13,6 +13,7 @@ from orchid_coding.edit.python_editor import PythonEditor
 from orchid_coding.edit.registry import (
     UNSUPPORTED_FILE_TYPE,
     backend_for,
+    backend_selector,
     register_backend,
     registered_extensions,
     unregister_backend,
@@ -42,6 +43,11 @@ class _OtherStubBackend(_StubBackend):
     name = "other"
 
 
+class _FalsyStubBackend(_StubBackend):
+    def __bool__(self) -> bool:
+        return False
+
+
 @pytest.fixture(autouse=True)
 def _clean_custom_registrations() -> None:
     yield
@@ -50,11 +56,10 @@ def _clean_custom_registrations() -> None:
 
 
 def test_python_files_use_the_python_backend() -> None:
-    backend = backend_for("pkg/mod.py")
-
-    assert isinstance(backend, PythonEditor)
-    assert backend.name == "python"
-    assert backend_for("pkg/mod.PY").name == "python"
+    for path in ("pkg/mod.py", "pkg/mod.PY", "pkg/mod.pyi", "pkg/mod.pyw"):
+        backend = backend_for(path)
+        assert isinstance(backend, PythonEditor)
+        assert backend.name == "python"
 
 
 @pytest.mark.parametrize("path", ["main.rs", "app.ts", "config.yaml", "notes.unknown", "Makefile.am"])
@@ -109,15 +114,60 @@ def test_a_registered_backend_is_used_by_the_applier(tmp_path: Path) -> None:
     path.write_text(source, encoding="utf-8")
     anchor = SymbolAnchor("mod.stub", "alpha", "function", content_hash=sha256_text("alpha\n"))
 
-    result = EditApplier(tmp_path, backend_selector=backend_for).apply(SymbolEdit(anchor, "replace", "beta"))
+    result = EditApplier(tmp_path, backend_selector=backend_for).apply(SymbolEdit(anchor, "replace", "beta\n"))
 
     assert result.ok is True, result.error_detail
     assert result.resolved_by == "stub"
     assert path.read_text(encoding="utf-8") == "beta\n"
 
 
+def test_backend_selector_edits_files_and_probes_their_head(tmp_path: Path) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_text("alpha\n", encoding="utf-8")
+    anchor = SymbolAnchor("notes.txt", "alpha", "function", content_hash=sha256_text("alpha\n"))
+
+    result = EditApplier(tmp_path, backend_selector=backend_selector(tmp_path)).apply(
+        SymbolEdit(anchor, "replace", "beta\n")
+    )
+
+    assert result.ok is True, result.error_detail
+    assert result.resolved_by == "text"
+    assert path.read_text(encoding="utf-8") == "beta\n"
+
+
+def test_backend_selector_refuses_binary_before_the_applier_reads_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = b"\x00binary payload"
+    path = tmp_path / "blob.rs"
+    path.write_bytes(raw)
+    anchor = SymbolAnchor("blob.rs", "", "module")
+
+    def forbidden_read(_path: Path) -> bytes:
+        raise AssertionError("the applier must not read the whole file")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read)
+
+    result = EditApplier(tmp_path, backend_selector=backend_selector(tmp_path)).apply(
+        SymbolEdit(anchor, "replace", "fn main() {}\n")
+    )
+
+    assert result.ok is False
+    assert result.error_code == UNSUPPORTED_FILE_TYPE
+    assert "binary" in result.error_detail
+    with path.open("rb") as handle:
+        assert handle.read() == raw
+
+
 def test_a_backend_instance_can_be_registered_and_is_reused() -> None:
     stub = _StubBackend()
+    register_backend(".stub", stub)
+
+    assert backend_for("file.stub") is stub
+
+
+def test_a_falsy_backend_instance_does_not_fall_through() -> None:
+    stub = _FalsyStubBackend()
     register_backend(".stub", stub)
 
     assert backend_for("file.stub") is stub

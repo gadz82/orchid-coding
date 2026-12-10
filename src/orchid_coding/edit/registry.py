@@ -1,17 +1,22 @@
 """Extension to edit-backend resolution and the v1 registration seam.
 
-``.py`` resolves to the standard-library backend; every other single extension
-resolves to the universal text backend. Files with no extension and binary
-prefixes are refused before a backend is chosen. Backend modules are imported
-inside their factories, so a missing optional backend cannot break the package
-import and a failing factory becomes a typed edit error.
+``.py``, ``.pyi`` and ``.pyw`` resolve to the standard-library Python backend
+because they use Python syntax. Every other single extension resolves to the
+universal text backend. Files with no extension and binary prefixes are refused
+before a backend is chosen.
+
+Backend modules are imported inside their factories, so a missing optional
+backend cannot break the package import and a failing factory becomes a typed
+edit error. ``unsupported_file_type`` and ``unsupported_encoding`` are
+backend-level codes outside the IR's applier-owned code literal: the registry
+and the text backend raise them before an edit is attempted.
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Final
 
 from .ir import INVALID_EDIT, EditError
@@ -27,6 +32,7 @@ __all__ = [
     "UNSUPPORTED_ENCODING",
     "UNSUPPORTED_FILE_TYPE",
     "backend_for",
+    "backend_selector",
     "register_backend",
     "registered_extensions",
     "unregister_backend",
@@ -34,6 +40,9 @@ __all__ = [
 
 UNSUPPORTED_FILE_TYPE: Final = "unsupported_file_type"
 UNSUPPORTED_ENCODING: Final = "unsupported_encoding"
+
+# These are backend-level codes outside the IR's applier-owned EditErrorCode literal:
+# the registry and the text backend refuse a file before an edit reaches the applier.
 
 _BINARY_PROBE_BYTES: Final = 8192
 
@@ -50,7 +59,8 @@ def _text_backend() -> EditBackend:
     return TextEditor()
 
 
-_BUILTINS: Final[dict[str, BackendFactory]] = {".py": _python_backend}
+_PYTHON_EXTENSIONS: Final = (".py", ".pyi", ".pyw")
+_BUILTINS: Final[dict[str, BackendFactory]] = {extension: _python_backend for extension in _PYTHON_EXTENSIONS}
 _CUSTOM: dict[str, BackendFactory] = {}
 
 
@@ -78,8 +88,29 @@ def backend_for(
             f"{label} looks binary (NUL byte in the first {len(head[:_BINARY_PROBE_BYTES])} bytes); "
             "refusing to edit it as text",
         )
-    factory = _CUSTOM.get(extension) or _BUILTINS.get(extension) or _text_backend
+    factory = _CUSTOM.get(extension)
+    if factory is None:
+        factory = _BUILTINS.get(extension)
+    if factory is None:
+        factory = _text_backend
     return _instantiate(extension, factory)
+
+
+def backend_selector(root: str | os.PathLike[str]) -> Callable[[str], EditBackend]:
+    """Return an ``EditApplier`` selector that probes each file before selection.
+
+    The applier passes only a repository-relative path, so this selector reads a
+    bounded prefix from the worktree and can refuse a binary file before the
+    applier reads the whole file. A path that resolves through a symlink is not
+    probed; the applier refuses it before writing.
+    """
+
+    base = Path(root).expanduser().resolve(strict=True)
+
+    def select(relative: str) -> EditBackend:
+        return backend_for(relative, head=_probe_head(base, relative))
+
+    return select
 
 
 def register_backend(extension: str, backend: BackendFactory, *, replace: bool = False) -> None:
@@ -107,6 +138,23 @@ def registered_extensions() -> tuple[str, ...]:
     """Return the extensions with an explicit backend, built-ins included."""
 
     return tuple(sorted({*_BUILTINS, *_CUSTOM}))
+
+
+def _probe_head(base: Path, relative: str) -> bytes | None:
+    lexical = base / relative
+    try:
+        resolved = lexical.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved != lexical or not resolved.is_relative_to(base):
+        return None
+    if not resolved.is_file():
+        return None
+    try:
+        with open(resolved, "rb") as handle:
+            return handle.read(_BINARY_PROBE_BYTES)
+    except (OSError, ValueError):
+        return None
 
 
 def _instantiate(extension: str, factory: BackendFactory) -> EditBackend:

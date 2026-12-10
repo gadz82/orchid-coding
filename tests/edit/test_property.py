@@ -54,6 +54,13 @@ JSON_SOURCE = """\
 }
 """
 
+TEXT_SOURCE = """\
+Heading
+    indented one
+  dedented two
+last
+"""
+
 
 def _ranges(line_count: int) -> Iterator[tuple[int, int]]:
     for start in range(1, line_count + 1):
@@ -107,6 +114,28 @@ def test_text_self_replacement_preserves_crlf_bytes() -> None:
 
     assert current == "    let value = 1;\r\n"
     assert TextEditor().apply(source, SymbolEdit(anchor, "replace", current), "main.rs") == source
+
+
+def test_text_non_identity_replacement_is_verbatim_for_every_line_range() -> None:
+    editor = TextEditor()
+    lines = split_lines(TEXT_SOURCE)
+    note = "note\n"
+
+    for start, end in _ranges(len(lines)):
+        anchor = SymbolAnchor("notes.txt", "", "function", line_start=start, line_end=end)
+        current = editor.anchor_text(TEXT_SOURCE, SymbolEdit(anchor, "replace", "x"), "notes.txt")
+        expected = "".join(lines[: start - 1]) + current + note + "".join(lines[end:])
+
+        assert editor.apply(TEXT_SOURCE, SymbolEdit(anchor, "replace", current + note), "notes.txt") == expected
+
+
+def test_text_non_identity_replacement_preserves_crlf_bytes() -> None:
+    source = "a\r\n    b\r\nc\r\n"
+    anchor = SymbolAnchor("notes.txt", "", "function", line_start=2, line_end=2)
+
+    result = TextEditor().apply(source, SymbolEdit(anchor, "replace", "    changed\r\n"), "notes.txt")
+
+    assert result == "a\r\n    changed\r\nc\r\n"
 
 
 @pytest.mark.parametrize(
