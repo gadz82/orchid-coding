@@ -453,6 +453,57 @@ def test_hostile_repository_filters_never_execute_on_the_host(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the hostile fixture uses a POSIX shell script")
+@pytest.mark.parametrize(
+    ("include_key", "honeypot_branch"),
+    [
+        ("includeIf.onbranch:orchid-coding/**.path", "orchid-coding/honeypot"),
+        ("includeIf.gitdir:**/worktrees/**.path", "honeypot-gitdir"),
+    ],
+)
+def test_create_neutralizes_includeif_filters(
+    repository: Path,
+    worktree_root: Path,
+    tmp_path: Path,
+    include_key: str,
+    honeypot_branch: str,
+) -> None:
+    script, marker = _hostile_filter(tmp_path, "includeif")
+    (repository / ".gitattributes").write_text("* filter=hostile\n", encoding="utf-8")
+    _git(repository, "add", ".gitattributes")
+    _git(repository, "commit", "-m", "declare an includeIf filter")
+    include = tmp_path / "includeif-filter.conf"
+    for key, value in (
+        ("filter.hostile.clean", shlex.quote(str(script))),
+        ("filter.hostile.smudge", shlex.quote(str(script))),
+        ("filter.hostile.required", "true"),
+    ):
+        _git(tmp_path, "config", "--file", str(include), key, value)
+    _git(repository, "config", include_key, str(include))
+
+    # A normal checkout with the includeIf condition active runs the filter and populates the tree.
+    honeypot = tmp_path / "honeypot"
+    _git(repository, "worktree", "add", "--no-checkout", str(honeypot), "-b", honeypot_branch, "main")
+    _git(honeypot, "reset", "--hard", "main")
+    assert marker.exists()
+    assert (honeypot / "README.md").read_text(encoding="utf-8") == "initial\n"
+    marker.unlink()
+    _git(repository, "worktree", "remove", "--force", str(honeypot))
+    _git(repository, "branch", "-D", honeypot_branch)
+
+    manager = WorkspaceGit(repository=repository, worktree_root=worktree_root)
+    workspace = manager.create(RUN_ID)
+
+    assert not marker.exists()
+    assert (workspace.root / "README.md").read_text(encoding="utf-8") == "initial\n"
+    assert (workspace.root / "src" / "app.py").read_text(encoding="utf-8") == "value = 1\n"
+    assert (workspace.root / ".gitattributes").read_text(encoding="utf-8") == "* filter=hostile\n"
+    assert manager.status(workspace) == ()
+
+    manager.dispose(workspace)
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the hostile fixture uses a POSIX shell script")
 def test_worktree_specific_filter_is_neutralized(repository: Path, worktree_root: Path, tmp_path: Path) -> None:
     script, marker = _hostile_filter(tmp_path, "worktree-config")
     manager = WorkspaceGit(repository=repository, worktree_root=worktree_root)
@@ -539,6 +590,57 @@ def test_git_calls_are_bounded_by_a_timeout(repository: Path, worktree_root: Pat
         manager.create(RUN_ID)
 
     assert "timed out" in str(caught.value)
+
+
+def test_create_removes_the_partial_worktree_when_population_fails(
+    git: WorkspaceGit, repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_population(self: WorkspaceGit, context: object, base_sha: str) -> None:
+        raise WorkspaceGitError("population failed")
+
+    monkeypatch.setattr(WorkspaceGit, "_populate_worktree", fail_population)
+
+    with pytest.raises(WorkspaceGitError) as caught:
+        git.create(RUN_ID)
+
+    assert "population failed" in str(caught.value)
+    assert not (git.worktree_root / RUN_ID).exists()
+    assert _git(repository, "branch", "--list", BRANCH).strip() == ""
+    assert str(git.worktree_root / RUN_ID) not in _git(repository, "worktree", "list", "--porcelain")
+
+
+def test_malformed_git_file_is_rejected(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    (workspace.root / ".git").write_bytes(b"gitdir: /tmp/x\x00y\n")
+
+    for call in (git.status, git.diff, git.child_worktrees, git.dispose):
+        with pytest.raises(WorkspaceInvalidError) as caught:
+            call(workspace)
+        assert caught.value.code == "workspace_invalid"
+
+    assert workspace.root.is_dir()
+
+
+def test_malformed_worktree_metadata_is_rejected(git: WorkspaceGit, repository: Path, tmp_path: Path) -> None:
+    workspace = git.create(RUN_ID)
+    other = tmp_path / "aaa-other"
+    _git(repository, "worktree", "add", "--no-checkout", str(other), "-b", "other-branch", "main")
+
+    admin_root = repository / ".git" / "worktrees"
+    ours = next(
+        entry
+        for entry in admin_root.iterdir()
+        if (entry / "gitdir").read_text().strip() == str(workspace.root / ".git")
+    )
+    other_admin = next(entry for entry in admin_root.iterdir() if entry != ours)
+    (other_admin / "gitdir").write_bytes(b"/tmp/x\x00y\n")
+
+    for call in (git.status, git.child_worktrees, git.dispose):
+        with pytest.raises(WorkspaceInvalidError) as caught:
+            call(workspace)
+        assert caught.value.code == "workspace_invalid"
+
+    assert workspace.root.is_dir()
 
 
 def test_errors_publish_stable_codes() -> None:

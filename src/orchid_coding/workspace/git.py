@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -283,15 +284,15 @@ class WorkspaceGit:
         if self._branch_exists(repository, branch, overrides):
             raise WorkspaceExistsError(root, branch=branch)
 
-        args = ("worktree", "add", str(root), "-b", branch, base_sha)
-        completed = self._run(args, cwd=repository, overrides=overrides, allow_failure=True)
+        add_args = ("worktree", "add", "--no-checkout", str(root), "-b", branch, base_sha)
+        completed = self._run(add_args, cwd=repository, overrides=overrides, allow_failure=True)
         if completed.returncode != 0:
             # A concurrent run may have won the branch or the path after the pre-checks.
             if os.path.lexists(root) or self._branch_exists(repository, branch, overrides):
                 raise WorkspaceExistsError(root, branch=branch)
-            raise self._failure(self._git_argv(args, overrides=overrides), completed)
+            raise self._failure(self._git_argv(add_args, overrides=overrides), completed)
 
-        return OrchidWorkspace(
+        workspace = OrchidWorkspace(
             root=root,
             repository=repository,
             base_ref=base_ref,
@@ -299,6 +300,20 @@ class WorkspaceGit:
             branch=branch,
             run_id=run_id,
         )
+        try:
+            # Filters can be selected by includeIf conditions that only match the new
+            # branch/gitdir, so populate only after re-enumerating in the worktree context.
+            context = self._prepare_workspace(workspace)
+            self._populate_worktree(context, base_sha)
+        except Exception as exc:
+            try:
+                cleanup_error = self._discard_partial_worktree(repository, root, branch, overrides)
+            except (OSError, RuntimeError, ValueError, WorkspaceError) as cleanup_exc:
+                raise WorkspaceGitError(f"create failed for {root}: {exc}; cleanup failed: {cleanup_exc}") from exc
+            if cleanup_error:
+                raise WorkspaceGitError(f"create failed for {root}: {exc}; cleanup failed: {cleanup_error}") from exc
+            raise
+        return workspace
 
     def status(self, workspace: OrchidWorkspace, *, include_ignored: bool = False) -> tuple[WorkspaceStatusEntry, ...]:
         """List changed paths, including untracked files and optionally ignored paths."""
@@ -363,6 +378,41 @@ class WorkspaceGit:
             untracked=untracked,
             ignored=ignored,
         )
+
+    def _populate_worktree(self, context: _WorkspaceContext, base_sha: str) -> None:
+        base_sha = self._safe_revision(base_sha, "base sha")
+        self._run(
+            ("reset", "--hard", base_sha),
+            cwd=context.root,
+            overrides=context.filter_overrides,
+            git_dir=context.admin_dir,
+            work_tree=context.root,
+        )
+
+    def _discard_partial_worktree(
+        self,
+        repository: Path,
+        root: Path,
+        branch: str,
+        overrides: tuple[str, ...],
+    ) -> str | None:
+        problems: list[str] = []
+        if os.path.lexists(root):
+            args = ("worktree", "remove", "--force", "--force", str(root))
+            completed = self._run(args, cwd=repository, overrides=overrides, allow_failure=True)
+            if completed.returncode != 0:
+                if root.is_dir() and not root.is_symlink():
+                    shutil.rmtree(root, ignore_errors=True)
+                if os.path.lexists(root):
+                    problems.append(f"worktree {root} could not be removed")
+                pruned = self._run(("worktree", "prune"), cwd=repository, overrides=overrides, allow_failure=True)
+                if pruned.returncode != 0:
+                    problems.append("worktree prune failed")
+        if self._branch_exists(repository, branch, overrides):
+            completed = self._run(("branch", "-D", branch), cwd=repository, overrides=overrides, allow_failure=True)
+            if completed.returncode != 0 or self._branch_exists(repository, branch, overrides):
+                problems.append(f"branch {branch!r} could not be deleted")
+        return "; ".join(problems) or None
 
     def _status(self, context: _WorkspaceContext, *, include_ignored: bool) -> tuple[WorkspaceStatusEntry, ...]:
         args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
@@ -525,7 +575,11 @@ class WorkspaceGit:
         if not worktrees_dir.is_dir():
             return None
         target = _absolute(git_file)
-        for entry in sorted(worktrees_dir.iterdir()):
+        try:
+            entries = sorted(worktrees_dir.iterdir())
+        except OSError as exc:
+            raise WorkspaceInvalidError(f"worktree metadata {worktrees_dir} is unreadable: {exc}") from exc
+        for entry in entries:
             if not entry.is_dir():
                 continue
             gitdir_file = entry / "gitdir"
@@ -663,12 +717,20 @@ class WorkspaceGit:
 
 
 def _absolute(path: Path) -> Path:
-    return Path(path).expanduser().resolve(strict=False)
+    try:
+        return Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkspaceInvalidError(f"path {path!r} cannot be resolved") from exc
 
 
 def _absolute_from(base: Path, value: str) -> Path:
-    path = Path(value).expanduser()
-    return _absolute(path if path.is_absolute() else base / path)
+    try:
+        path = Path(value).expanduser()
+        return _absolute(path if path.is_absolute() else base / path)
+    except WorkspaceInvalidError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkspaceInvalidError(f"git reported a path that cannot be resolved: {value!r}") from exc
 
 
 def _git_environment() -> dict[str, str]:
