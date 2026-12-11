@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import socket
 from contextlib import asynccontextmanager
@@ -19,6 +20,8 @@ from typing import Any
 from ..store.base import CodingHeartbeat, OrchidCodingStore
 
 __all__ = ["HeartbeatManager"]
+
+logger = logging.getLogger(__name__)
 
 
 def _clock_now(clock: Any) -> datetime:
@@ -62,6 +65,13 @@ class HeartbeatManager:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._host = host or socket.gethostname()
         self._pid = pid if pid is not None else os.getpid()
+        self._last_error: BaseException | None = None
+
+    @property
+    def last_error(self) -> BaseException | None:
+        """The first monitor write failure, if the heartbeat was lost."""
+
+        return self._last_error
 
     @property
     def interval_seconds(self) -> int:
@@ -107,7 +117,12 @@ class HeartbeatManager:
 
         async def loop() -> None:
             while not stop.is_set():
-                await self.beat(run_id)
+                try:
+                    await self.beat(run_id)
+                except Exception as exc:  # noqa: BLE001 - a lost heartbeat must not replace the run result
+                    self._last_error = exc
+                    logger.warning("coding heartbeat lost for run %s: %s", run_id, exc)
+                    return
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=self._interval)
                 except TimeoutError:

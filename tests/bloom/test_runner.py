@@ -59,6 +59,20 @@ class FakeStarter:
         return self.resume_result
 
 
+class SlowStarter(FakeStarter):
+    def __init__(self, *, resume: Any = None, delay: float = 0.05) -> None:
+        super().__init__(resume=resume)
+        self.delay = delay
+
+    async def resume(self, run_id: str, *, feedback: str | None = None) -> CodingRunResult:
+        self.resume_calls.append((run_id, feedback))
+        await asyncio.sleep(self.delay)
+        if isinstance(self.resume_result, BaseException):
+            raise self.resume_result
+        assert isinstance(self.resume_result, CodingRunResult)
+        return self.resume_result
+
+
 class FakeEmitter:
     def __init__(self) -> None:
         self.calls: list[CodingApproval] = []
@@ -232,6 +246,77 @@ async def test_a_resume_attempt_uses_the_run_and_the_approval_feedback(
     binding = await store.get_job_binding(str(job.run_id), 2)
     assert binding is not None
     assert binding.run_id == RUN_ID
+
+
+async def test_a_paused_run_with_a_fresh_heartbeat_still_resumes(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    await _seed_run(store, status="paused")
+    starter = FakeStarter(resume=_result())
+    runner, heartbeat, _ = _runner(store, starter)
+    await heartbeat.beat(RUN_ID)
+    job = _job(_spec(coding_run_id=RUN_ID), attempt=2)
+
+    await runner.run(job, auth=None)
+
+    assert starter.resume_calls == [(RUN_ID, None)]
+    assert job.status is JobStatus.SUCCEEDED
+
+
+async def test_a_lost_heartbeat_does_not_replace_a_completed_result(
+    store: OrchidSQLiteCodingStore,
+    monkeypatch: Any,
+) -> None:
+    await _seed_run(store, status="paused")
+    original = store.write_heartbeat
+    calls = 0
+
+    async def failing(heartbeat) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("sqlite is locked")
+        return await original(heartbeat)
+
+    monkeypatch.setattr(store, "write_heartbeat", failing)
+    starter = SlowStarter(resume=_result())
+    runner, heartbeat, _ = _runner(store, starter)
+    job = _job(_spec(coding_run_id=RUN_ID), attempt=2)
+
+    await runner.run(job, auth=None)
+
+    assert job.status is JobStatus.SUCCEEDED
+    assert job.result is not None
+    assert job.result["status"] == "completed"
+    assert heartbeat.last_error is not None
+    assert "locked" in str(heartbeat.last_error)
+
+
+async def test_a_lost_heartbeat_does_not_swallow_a_cancelled_resume(
+    store: OrchidSQLiteCodingStore,
+    monkeypatch: Any,
+) -> None:
+    await _seed_run(store, status="paused")
+    original = store.write_heartbeat
+    calls = 0
+
+    async def failing(heartbeat) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("sqlite is locked")
+        return await original(heartbeat)
+
+    monkeypatch.setattr(store, "write_heartbeat", failing)
+    starter = SlowStarter(resume=asyncio.CancelledError())
+    runner, heartbeat, _ = _runner(store, starter)
+    job = _job(_spec(coding_run_id=RUN_ID), attempt=2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner.run(job, auth=None)
+
+    assert job.status is JobStatus.CANCELLED
+    assert heartbeat.last_error is not None
 
 
 async def test_a_live_heartbeat_refuses_a_duplicate(store: OrchidSQLiteCodingStore) -> None:
