@@ -1,0 +1,9 @@
+{
+  "name": "benchmark-typescript-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --experimental-strip-types --input-type=module -e \"await import('./src/index.ts')\""
+  }
+}

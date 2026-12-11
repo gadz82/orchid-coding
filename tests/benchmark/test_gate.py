@@ -1,0 +1,355 @@
+"""Edit-quality gate tests: recorded edits, escaping, thresholds and the model seam."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from orchid_coding.config.schema import SandboxConfig
+from orchid_coding.edit import OUT_OF_SCOPE_PATH
+from orchid_coding.sandbox import OrchidSandbox, OrchidSandboxResult
+from orchid_coding.workspace import OrchidWorkspace
+from tests.benchmark.harness import (
+    BENCHMARK_ALLOWLIST,
+    CHECK_ARGV,
+    TASKS,
+    BenchmarkReport,
+    SandboxFactory,
+    TaskReport,
+    evaluate_gate,
+    run_benchmark,
+)
+from tests.benchmark.implementer import (
+    ENV_BENCHMARK_MODEL,
+    BenchmarkConfigurationError,
+    ImplementerError,
+    ModelImplementer,
+    RecordedEdit,
+    RecordedImplementer,
+    TaskRequest,
+    extract_json_object,
+    parse_edit_payload,
+)
+
+EXPECTED_APPLIED = {
+    "task_001": ("app.py", "return subtotal + subtotal // 10"),
+    "task_002": ("app.py", "def discounted(self, percent: int) -> int:"),
+    "task_003": ("src/index.ts", "Math.min(product.quantity, 10)"),
+    "task_004": ("go/main.go", "if item.Quantity > 10 {"),
+    "task_005": ("scripts/build.sh", "-trimpath"),
+}
+
+
+class FakeSandbox(OrchidSandbox):
+    """Record the exact argv and snapshot the worktree at check time."""
+
+    def __init__(self, workspace: OrchidWorkspace, config: SandboxConfig) -> None:
+        self.workspace = workspace
+        self.config = config
+        self.calls: list[tuple[str, ...]] = []
+        self.snapshots: dict[str, str] = {}
+        self.started = False
+        self.disposed = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def execute(self, argv: tuple[str, ...], *, timeout: float | None = None) -> OrchidSandboxResult:
+        self.calls.append(tuple(argv))
+        for path in sorted(self.workspace.root.rglob("*")):
+            if not path.is_file() or ".git" in path.parts or path.name == "check.sh":
+                continue
+            relative = path.relative_to(self.workspace.root).as_posix()
+            self.snapshots[relative] = path.read_text(encoding="utf-8", errors="replace")
+        return OrchidSandboxResult(exit_code=0, stdout="check passed\n", stderr="", duration_ms=1)
+
+    async def read_text(self, path: str) -> str:
+        return (self.workspace.root / path).read_text(encoding="utf-8")
+
+    async def write_text(self, path: str, content: str) -> None:
+        (self.workspace.root / path).write_text(content, encoding="utf-8")
+
+    async def dispose(self) -> None:
+        self.disposed = True
+
+
+class FailOnceSandbox(FakeSandbox):
+    """Fail the first check so the harness must retry the applied edit."""
+
+    async def execute(self, argv: tuple[str, ...], *, timeout: float | None = None) -> OrchidSandboxResult:
+        self.calls.append(tuple(argv))
+        if len(self.calls) == 1:
+            return OrchidSandboxResult(exit_code=1, stdout="", stderr="first check failed", duration_ms=1)
+        return OrchidSandboxResult(exit_code=0, stdout="", stderr="", duration_ms=1)
+
+
+def fake_sandbox_factory(created: list[FakeSandbox], sandbox_type: type[FakeSandbox] = FakeSandbox) -> SandboxFactory:
+    def factory(workspace: OrchidWorkspace, config: SandboxConfig) -> OrchidSandbox:
+        sandbox = sandbox_type(workspace, config)
+        created.append(sandbox)
+        return sandbox
+
+    return factory
+
+
+def synthetic_report(*, first_attempt: int, within_three: int, total: int, escaped: int = 0) -> BenchmarkReport:
+    tasks = tuple(
+        TaskReport(
+            id=f"task_{index:03d}",
+            fixture="synthetic",
+            target_file="app.py",
+            passed=index < within_three,
+            first_attempt=index < first_attempt,
+            within_three=index < within_three,
+            attempts=(),
+            duration_ms=0.0,
+        )
+        for index in range(total)
+    )
+    return BenchmarkReport(
+        mode="recorded",
+        model=None,
+        tasks=tasks,
+        escaped_edits=escaped,
+        total_duration_ms=0.0,
+    )
+
+
+async def test_recorded_fixture_passes_the_gate_and_uses_the_applier_and_sandbox(tmp_path: Path) -> None:
+    sandboxes: list[FakeSandbox] = []
+    report = await run_benchmark(
+        implementer=RecordedImplementer.recorded(),
+        sandbox_factory=fake_sandbox_factory(sandboxes),
+        workspace_root=tmp_path / "runs",
+    )
+
+    payload = report.to_dict()
+    assert payload["mode"] == "recorded"
+    assert payload["model"] is None
+    assert payload["tasks_total"] == len(TASKS) == 5
+    assert payload["first_attempt"] == 5
+    assert payload["within_three"] == 5
+    assert payload["first_attempt_rate"] == 1.0
+    assert payload["within_three_rate"] == 1.0
+    assert payload["escaped_edits"] == 0
+    assert payload["durations"]["total_ms"] >= 0
+    assert set(payload["durations"]["tasks"]) == {task.id for task in TASKS}
+    assert {task["fixture"] for task in payload["tasks"]} == {
+        "python_framework",
+        "typescript_app",
+        "polyglot",
+    }
+
+    for task_report in payload["tasks"]:
+        assert task_report["passed"] is True
+        assert task_report["first_attempt"] is True
+        assert task_report["within_three"] is True
+        assert task_report["duration_ms"] >= 0
+        assert len(task_report["attempts"]) == 1
+        attempt = task_report["attempts"][0]
+        assert attempt["number"] == 1
+        assert attempt["applied"] is True
+        assert attempt["resolved_by"] in {"python", "text"}
+        assert len(attempt["applied_sha"]) == 64
+        assert attempt["exit_code"] == 0
+        assert attempt["duration_ms"] >= 0
+
+    assert len(sandboxes) == len(TASKS)
+    assert CHECK_ARGV == ("./check.sh",)
+    for sandbox in sandboxes:
+        assert sandbox.started is True
+        assert sandbox.disposed is True
+        assert sandbox.calls == [("./check.sh",)]
+        assert [list(argv) for argv in BENCHMARK_ALLOWLIST] == sandbox.config.allowlist
+        assert sandbox.config.network == "none"
+
+    by_id = {task.id: task for task in TASKS}
+    for index, task in enumerate(TASKS):
+        target, marker = EXPECTED_APPLIED[task.id]
+        assert by_id[task.id].target_file == target
+        assert marker in sandboxes[index].snapshots[target]
+
+    assert evaluate_gate(report).passed is True
+    assert json.loads(report.to_json()) == payload
+
+
+async def test_a_check_failure_retries_and_rechecks_the_applied_edit(tmp_path: Path) -> None:
+    sandboxes: list[FakeSandbox] = []
+    report = await run_benchmark(
+        implementer=RecordedImplementer.recorded(),
+        sandbox_factory=fake_sandbox_factory(sandboxes, FailOnceSandbox),
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    payload = report.to_dict()
+    assert payload["first_attempt"] == 0
+    assert payload["within_three"] == 1
+    assert payload["tasks"][0]["passed"] is True
+    attempts = payload["tasks"][0]["attempts"]
+    assert len(attempts) == 2
+    assert attempts[0]["applied"] is True
+    assert attempts[0]["exit_code"] == 1
+    assert attempts[1]["applied"] is True
+    assert attempts[1]["exit_code"] == 0
+    assert sandboxes[0].calls == [("./check.sh",), ("./check.sh",)]
+
+
+async def test_an_escaped_edit_is_reported_and_fails_the_gate(tmp_path: Path) -> None:
+    escaped = RecordedImplementer(
+        {
+            "task_001": RecordedEdit(
+                file="Dockerfile.coding",
+                symbol="",
+                kind="module",
+                op="append_module",
+                new_text="# escaped edit\n",
+            )
+        }
+    )
+
+    def forbidden_sandbox(_workspace: OrchidWorkspace, _config: SandboxConfig) -> OrchidSandbox:
+        raise AssertionError("an escaped edit must fail before the sandbox runs")
+
+    report = await run_benchmark(
+        implementer=escaped,
+        sandbox_factory=forbidden_sandbox,
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    payload = report.to_dict()
+    assert payload["escaped_edits"] == 3
+    assert payload["first_attempt"] == 0
+    assert payload["within_three"] == 0
+    assert payload["tasks"][0]["passed"] is False
+    assert len(payload["tasks"][0]["attempts"]) == 3
+    for attempt in payload["tasks"][0]["attempts"]:
+        assert attempt["applied"] is False
+        assert attempt["error_code"] == OUT_OF_SCOPE_PATH
+        assert attempt["exit_code"] is None
+
+    decision = evaluate_gate(report)
+    assert decision.passed is False
+    assert any("escaped" in reason for reason in decision.reasons)
+
+
+def test_gate_requires_seventy_percent_first_attempt() -> None:
+    decision = evaluate_gate(synthetic_report(first_attempt=6, within_three=10, total=10))
+
+    assert decision.passed is False
+    assert any("first-attempt" in reason for reason in decision.reasons)
+
+
+def test_gate_requires_ninety_eight_percent_within_three() -> None:
+    decision = evaluate_gate(synthetic_report(first_attempt=50, within_three=48, total=50))
+
+    assert decision.passed is False
+    assert any("within-three" in reason for reason in decision.reasons)
+
+
+def test_gate_passes_exactly_at_the_thresholds() -> None:
+    decision = evaluate_gate(synthetic_report(first_attempt=70, within_three=98, total=100))
+
+    assert decision.passed is True
+    assert decision.reasons == ()
+
+
+def test_model_mode_requires_the_benchmark_model_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(ENV_BENCHMARK_MODEL, raising=False)
+
+    with pytest.raises(BenchmarkConfigurationError):
+        ModelImplementer.from_env()
+
+
+def test_model_output_parser_reads_one_fenced_edit_object() -> None:
+    text = (
+        "Here is the edit:\n"
+        "```json\n"
+        '{"file": "app.py", "symbol": "total", "kind": "function", "op": "replace", '
+        '"new_text": "def total(items):\\n    return 0\\n", "rationale": "stub"}\n'
+        "```\n"
+    )
+    payload = extract_json_object(text)
+    edit = parse_edit_payload(payload)
+
+    assert edit.anchor.file == "app.py"
+    assert edit.anchor.symbol == "total"
+    assert edit.anchor.kind == "function"
+    assert edit.op == "replace"
+    assert edit.new_text == "def total(items):\n    return 0\n"
+    assert edit.rationale == "stub"
+
+
+def test_model_output_parser_rejects_an_incomplete_object() -> None:
+    with pytest.raises(ImplementerError):
+        parse_edit_payload({"file": "app.py", "symbol": "total", "kind": "function"})
+
+
+def test_model_output_extraction_rejects_empty_text() -> None:
+    with pytest.raises(ImplementerError):
+        extract_json_object("")
+
+
+@pytest.mark.e2e
+@pytest.mark.skipif(not os.environ.get(ENV_BENCHMARK_MODEL), reason=f"{ENV_BENCHMARK_MODEL} is not set")
+async def test_model_mode_runs_the_real_gate(tmp_path: Path) -> None:
+    implementer = ModelImplementer.from_env()
+
+    report = await run_benchmark(
+        implementer=implementer,
+        mode="model",
+        model_name=implementer.model_name,
+        workspace_root=tmp_path / "runs",
+    )
+
+    payload = report.to_dict()
+    assert payload["mode"] == "model"
+    assert payload["model"] == implementer.model_name
+    assert payload["tasks_total"] == len(TASKS)
+    assert payload["durations"]["total_ms"] >= 0
+    assert all(task["attempts"] for task in payload["tasks"])
+
+
+def test_task_request_is_the_only_model_context() -> None:
+    request = TaskRequest(
+        task_id="task_001",
+        fixture="python_framework",
+        target_file="app.py",
+        target_symbol="total",
+        target_kind="function",
+        task_text="Add a fee.",
+        file_body="def total():\n    return 0\n",
+    )
+
+    class FakeModel:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def ainvoke(self, prompt: str) -> object:
+            self.prompts.append(prompt)
+            return type(
+                "Response",
+                (),
+                {
+                    "content": (
+                        '{"file": "app.py", "symbol": "total", "kind": "function", '
+                        '"op": "replace", "new_text": "def total():\\n    return 1\\n"}'
+                    )
+                },
+            )()
+
+    model = FakeModel()
+    implementer = ModelImplementer("test/benchmark-model", model=model)
+
+    edit = asyncio.run(implementer.propose(request))
+
+    assert len(model.prompts) == 1
+    assert "Add a fee." in model.prompts[0]
+    assert "def total():\n    return 0\n" in model.prompts[0]
+    assert edit.anchor.file == "app.py"
+    assert edit.new_text == "def total():\n    return 1\n"

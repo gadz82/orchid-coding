@@ -1,0 +1,6 @@
+# Benchmark fixture image: polyglot profile (ADR-038).
+FROM golang:1.23-alpine
+
+ENV CGO_ENABLED=0
+
+WORKDIR /workspace
