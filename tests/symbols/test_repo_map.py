@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest_asyncio
 
+from orchid_coding.edit.registry import register_backend, unregister_backend
 from orchid_coding.store import OrchidSQLiteCodingStore
 from orchid_coding.symbols import RepoMapBuilder, SymbolCache, search
 
@@ -146,6 +148,97 @@ async def test_lexical_map_covers_more_common_languages(tmp_path: Path) -> None:
     assert ruby["App"].kind == "module"
 
 
+class _FakeBackend:
+    name = "fake_backend"
+
+    def anchor_text(self, source: str, edit: Any, file: str = "<memory>") -> str:
+        return ""
+
+    def apply(self, source: str, edit: Any, file: str = "<memory>") -> str:
+        return source
+
+    def validate(self, source: str, file: str = "<memory>") -> None:
+        return None
+
+
+async def test_a_registered_edit_backend_name_is_reported(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/x.foo", "def thing():\n    return 1\n")
+    register_backend(".foo", _FakeBackend(), replace=True)
+    try:
+        entry = _entry(await RepoMapBuilder(root).build(), "src/x.foo")
+    finally:
+        unregister_backend(".foo")
+
+    assert entry.resolved_by == "fake_backend"
+    assert entry.symbols[0].resolved_by == "fake_backend"
+    assert {symbol.qualname for symbol in entry.symbols} == {"thing"}
+
+
+async def test_a_python_syntax_error_falls_back_without_a_body(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "broken.py", "def ok():\n    return 1\n\ndef broken(:\n    pass\n")
+
+    entry = _entry(await RepoMapBuilder(root).build(), "broken.py")
+
+    assert entry.resolved_by == "text"
+    signatures = [symbol.signature for symbol in entry.symbols]
+    assert "def ok():" in signatures
+    assert all("return" not in signature for signature in signatures)
+
+
+async def test_a_kotlin_expression_body_is_not_rendered(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "Main.kt", "fun f() = 1\n")
+
+    entry = _entry(await RepoMapBuilder(root).build(), "Main.kt")
+
+    assert entry.symbols[0].signature == "fun f() ="
+
+
+async def test_c_block_comments_and_includes_are_parsed(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root,
+        "c/lib.c",
+        "#include <stdio.h>\n/**\n * Adds numbers.\n */\nint add(int a, int b) {\n    return a + b;\n}\n",
+    )
+
+    entry = _entry(await RepoMapBuilder(root).build(), "c/lib.c")
+
+    assert entry.imports == ("stdio.h",)
+    assert entry.symbols[0].qualname == "add"
+    assert entry.symbols[0].signature == "int add(int a, int b)"
+    assert entry.symbols[0].doc_first_line == "Adds numbers."
+
+
+async def test_python_definitions_under_control_flow_and_decorators_are_mapped(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root,
+        "src/conditional.py",
+        "from typing import TYPE_CHECKING\n\n"
+        "if TYPE_CHECKING:\n"
+        "    def hidden() -> None:\n"
+        "        pass\n\n"
+        "def decorate(fn):\n"
+        "    return fn\n\n"
+        "@decorate\n"
+        "def decorated() -> None:\n"
+        "    pass\n",
+    )
+
+    entry = _entry(await RepoMapBuilder(root).build(), "src/conditional.py")
+
+    symbols = {symbol.qualname: symbol for symbol in entry.symbols}
+    assert "hidden" in symbols
+    assert "decorated" in symbols
+    assert symbols["decorated"].lineno == 10
+    assert entry.module_doc == ""
+
+
 async def test_the_map_reports_the_backend_for_every_file(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     _write(root, "src/app.py", PY_APP)
@@ -162,6 +255,28 @@ async def test_binary_and_undecodable_files_are_skipped(tmp_path: Path) -> None:
     _write(root, "src/app.py", PY_APP)
     (root / "bin.dat").write_bytes(b"\x00\x01\x02")
     (root / "latin.txt").write_bytes(b"caf\xe9")
+
+    repo_map = await RepoMapBuilder(root).build()
+
+    assert [entry.path for entry in repo_map.files] == ["src/app.py"]
+
+
+async def test_a_git_worktree_file_is_not_in_the_map(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/app.py", PY_APP)
+    (root / ".git").write_text("gitdir: /elsewhere/.git/worktrees/repo\n", encoding="utf-8")
+
+    repo_map = await RepoMapBuilder(root).build()
+
+    assert [entry.path for entry in repo_map.files] == ["src/app.py"]
+
+
+async def test_a_git_directory_is_pruned(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/app.py", PY_APP)
+    for index in range(100):
+        _write(root, f".git/objects/{index:02d}/blob", "not a symbol map")
+    _write(root, ".venv/lib/site.py", "def ignored() -> None:\n    pass\n")
 
     repo_map = await RepoMapBuilder(root).build()
 
@@ -275,6 +390,52 @@ async def test_the_store_cache_hits_and_reparses_only_the_changed_file(
     assert cache.misses >= 1
     app = _entry(third, "src/app.py")
     assert any(symbol.doc_first_line == "Build one paginator." for symbol in app.symbols)
+
+
+async def test_a_corrupt_cache_row_is_a_miss_and_rebuilds(tmp_path: Path, store: OrchidSQLiteCodingStore) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/app.py", PY_APP)
+    cache = SymbolCache(store, root)
+    builder = RepoMapBuilder(root)
+    await builder.build(cache=cache)
+
+    connection = sqlite3.connect(store.path)
+    try:
+        connection.execute("UPDATE coding_symbol_cache SET symbols = ?", ("{not json",))
+        connection.commit()
+    finally:
+        connection.close()
+    builder.parsed.clear()
+    rebuilt = await builder.build(cache=cache)
+    assert builder.parsed == ["src/app.py"]
+    assert _entry(rebuilt, "src/app.py").symbols
+
+    connection = sqlite3.connect(store.path)
+    try:
+        connection.execute(
+            "UPDATE coding_symbol_cache SET symbols = ?",
+            ('{"path":"src/app.py","symbols":["x"],"resolved_by":"text"}',),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    builder.parsed.clear()
+    await builder.build(cache=cache)
+    assert builder.parsed == ["src/app.py"]
+
+
+async def test_the_cache_detects_a_same_size_content_change(tmp_path: Path, store: OrchidSQLiteCodingStore) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/app.py", "def f():\n    return 1\n")
+    cache = SymbolCache(store, root)
+    builder = RepoMapBuilder(root)
+    await builder.build(cache=cache)
+
+    _write(root, "src/app.py", "def f():\n    return 2\n")
+    builder.parsed.clear()
+    await builder.build(cache=cache)
+
+    assert builder.parsed == ["src/app.py"]
 
 
 async def test_the_cache_never_lives_in_the_worktree(tmp_path: Path, store: OrchidSQLiteCodingStore) -> None:

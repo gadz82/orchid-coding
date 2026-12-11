@@ -54,21 +54,28 @@ class SymbolCache:
         return self._repo_root
 
     async def get(self, path: str, sha256: str) -> FileEntry | None:
-        row = await self._store.get_symbol_cache(self._repo_root, path, sha256)
+        try:
+            row = await self._store.get_symbol_cache(self._repo_root, path, sha256)
+        except (ValueError, TypeError, KeyError):
+            # A disposable cache entry must never break a rebuild; a store row
+            # with invalid JSON is a miss and the fresh parse replaces it.
+            self.misses += 1
+            return None
         if row is None:
             self.misses += 1
             return None
         try:
             entry = FileEntry.from_payload(row.symbols)
         except (KeyError, TypeError, ValueError):
-            # A disposable cache entry must never break a rebuild; treat a
-            # malformed payload as a miss and let the fresh parse replace it.
+            self.misses += 1
+            return None
+        if entry.path != path or not entry.resolved_by:
             self.misses += 1
             return None
         self.hits += 1
         return entry
 
-    async def put(self, path: str, sha256: str, entry: FileEntry) -> FileEntry:
+    async def put(self, path: str, sha256: str, entry: FileEntry) -> None:
         await self._store.put_symbol_cache(
             CodingSymbolCache(
                 repo_root=self._repo_root,
@@ -78,4 +85,3 @@ class SymbolCache:
                 updated_at=_iso(_clock_now(self._clock)),
             )
         )
-        return entry

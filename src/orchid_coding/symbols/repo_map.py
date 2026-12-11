@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,7 +25,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from ..config.globs import matches
-from ..edit.ir import SymbolKind
+from ..edit.ir import EditError, SymbolKind
+from ..edit.registry import backend_for
 
 __all__ = [
     "FileEntry",
@@ -41,6 +43,8 @@ _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 _BINARY_PROBE_BYTES = 8192
 _DEFAULT_INCLUDE: tuple[str, ...] = ("**/*",)
 _DEFAULT_EXCLUDE: tuple[str, ...] = (
+    ".git",
+    "**/.git",
     "**/.git/**",
     "**/.venv/**",
     "**/__pycache__/**",
@@ -67,6 +71,17 @@ _KEYWORDS = frozenset(
         "when",
         "loop",
     }
+)
+_CONTROL_FLOW_NODES = (
+    ast.If,
+    ast.Try,
+    ast.With,
+    ast.AsyncWith,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Match,
+    getattr(ast, "TryStar", ast.Try),
 )
 
 _PATTERNS: tuple[tuple[re.Pattern[str], SymbolKind], ...] = (
@@ -106,15 +121,14 @@ _GENERIC_FUNCTION = re.compile(
     r"^(?!(?:if|for|while|switch|catch|else|return|do|try|match|when|loop)\b)"
     r"(?:[\w:<>\[\]\*&,\s]+\s+)([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?[;{]?\s*$"
 )
-_IMPORT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^import\s+([\w.]+)"),
-    re.compile(r"^from\s+([\w.]+)\s+import\b"),
-    re.compile(r"^use\s+([\w:]+)"),
-    re.compile(r"^import\s+[`\"]([^`\"]+)[`\"]"),
-    re.compile(r"^import\s+.*?\s+from\s+[`\"]([^`\"]+)[`\"]"),
-    re.compile(r"require\s*\(\s*[`\"]([^`\"]+)[`\"]\s*\)"),
-    re.compile(r"^#include\s*[<\"]([^>\"]+)[>\"]"),
-)
+_PY_FROM = re.compile(r"^from\s+([\w.]+)\s+import\b")
+_JS_FROM = re.compile(r"^import\s+.*?\s+from\s+[`\"]([^`\"]+)[`\"]")
+_BARE_IMPORT = re.compile(r"^import\s+([\w.]+)")
+_GO_IMPORT = re.compile(r"^import\s+[`\"]([^`\"]+)[`\"]")
+_USE_IMPORT = re.compile(r"^use\s+([\w:]+)")
+_REQUIRE_IMPORT = re.compile(r"require\s*\(\s*[`\"]([^`\"]+)[`\"]\s*\)")
+_INCLUDE = re.compile(r"^#include\s*[<\"]([^>\"]+)[>\"]")
+_GROUPED_IMPORT = re.compile(r"^[\"`]([^\"`]+)[\"`]")
 
 
 class SymbolCachePort(Protocol):
@@ -152,15 +166,40 @@ class SymbolEntry:
 
     @classmethod
     def from_payload(cls, data: Mapping[str, Any]) -> SymbolEntry:
+        if not isinstance(data, Mapping):
+            raise TypeError("a cached symbol must be a mapping")
+        path = data.get("path")
+        qualname = data.get("qualname")
+        signature = data.get("signature")
+        if not isinstance(path, str):
+            raise TypeError("a cached symbol path must be text")
+        if not path:
+            raise ValueError("a cached symbol needs a path")
+        if not isinstance(qualname, str):
+            raise TypeError("a cached symbol qualname must be text")
+        if not isinstance(signature, str):
+            raise TypeError("a cached symbol signature must be text")
+        if not signature:
+            raise ValueError("a cached symbol needs a signature")
+        lineno = _positive_int(data.get("lineno"), "lineno")
+        end_lineno = _positive_int(data.get("end_lineno"), "end_lineno")
+        if end_lineno < lineno:
+            raise ValueError("a cached symbol ends before it starts")
+        doc = data.get("doc_first_line", "")
+        resolved_by = data.get("resolved_by", "")
+        if not isinstance(doc, str) or not isinstance(resolved_by, str):
+            raise TypeError("a cached symbol doc and parser name must be text")
+        if not resolved_by:
+            raise ValueError("a cached symbol needs a parser name")
         return cls(
-            path=str(data["path"]),
-            qualname=str(data["qualname"]),
+            path=path,
+            qualname=qualname,
             kind=_as_kind(data.get("kind")),
-            lineno=int(data["lineno"]),
-            end_lineno=int(data["end_lineno"]),
-            signature=str(data["signature"]),
-            doc_first_line=str(data.get("doc_first_line", "")),
-            resolved_by=str(data.get("resolved_by", "")),
+            lineno=lineno,
+            end_lineno=end_lineno,
+            signature=signature,
+            doc_first_line=doc,
+            resolved_by=resolved_by,
         )
 
 
@@ -185,15 +224,40 @@ class FileEntry:
 
     @classmethod
     def from_payload(cls, data: Mapping[str, Any]) -> FileEntry:
-        symbols = data.get("symbols", ())
-        if isinstance(symbols, (str, bytes)) or not isinstance(symbols, Sequence):
-            symbols = ()
+        if not isinstance(data, Mapping):
+            raise TypeError("a cached file entry must be a mapping")
+        path = data.get("path")
+        module_doc = data.get("module_doc", "")
+        resolved_by = data.get("resolved_by", "")
+        if not isinstance(path, str):
+            raise TypeError("a cached file entry path must be text")
+        if not path:
+            raise ValueError("a cached file entry needs a path")
+        if not isinstance(module_doc, str):
+            raise TypeError("a cached file entry module_doc must be text")
+        if not isinstance(resolved_by, str):
+            raise TypeError("a cached file entry parser name must be text")
+        if not resolved_by:
+            raise ValueError("a cached file entry needs a parser name")
+        imports_data = data.get("imports", ())
+        if isinstance(imports_data, (str, bytes)) or not isinstance(imports_data, Sequence):
+            raise TypeError("a cached file entry imports must be a sequence")
+        if any(not isinstance(value, str) for value in imports_data):
+            raise TypeError("a cached file entry has a non-string import")
+        symbols_data = data.get("symbols", ())
+        if isinstance(symbols_data, (str, bytes)) or not isinstance(symbols_data, Sequence):
+            raise TypeError("a cached file entry symbols must be a sequence")
+        symbols: list[SymbolEntry] = []
+        for symbol in symbols_data:
+            if not isinstance(symbol, Mapping):
+                raise TypeError("a cached file entry has a non-mapping symbol")
+            symbols.append(SymbolEntry.from_payload(symbol))
         return cls(
-            path=str(data["path"]),
-            module_doc=str(data.get("module_doc", "")),
-            imports=tuple(str(value) for value in data.get("imports", ())),
-            symbols=tuple(SymbolEntry.from_payload(symbol) for symbol in symbols if isinstance(symbol, Mapping)),
-            resolved_by=str(data.get("resolved_by", "")),
+            path=path,
+            module_doc=module_doc,
+            imports=tuple(imports_data),
+            symbols=tuple(symbols),
+            resolved_by=resolved_by,
         )
 
 
@@ -282,66 +346,87 @@ class RepoMapBuilder:
 
     async def build(self, *, cache: SymbolCachePort | None = None) -> RepoMap:
         files: list[FileEntry] = []
-        for candidate in sorted(self._root.rglob("*")):
-            if not candidate.is_file() or candidate.is_symlink():
-                continue
-            relative = candidate.relative_to(self._root).as_posix()
-            if not any(matches(relative, pattern) for pattern in self._include):
-                continue
-            if any(matches(relative, pattern) for pattern in self._exclude):
-                continue
-            try:
-                size = candidate.stat().st_size
-            except OSError:
-                continue
-            if size > self._max_file_bytes:
-                continue
-            try:
-                raw = candidate.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-                continue
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            digest = hashlib.sha256(raw).hexdigest()
-            cached = await cache.get(relative, digest) if cache is not None else None
-            if cached is not None:
-                files.append(cached)
-                continue
-            entry = _parse_file(relative, text)
-            self.parsed.append(relative)
-            if cache is not None:
-                await cache.put(relative, digest, entry)
-            files.append(entry)
+        for dirpath, dirnames, filenames in os.walk(self._root):
+            current = Path(dirpath)
+            relative_dir = current.relative_to(self._root)
+            dirnames[:] = sorted(name for name in dirnames if not self._excluded_directory(relative_dir / name))
+            for name in sorted(filenames):
+                candidate = current / name
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                relative = (relative_dir / name).as_posix()
+                if not any(matches(relative, pattern) for pattern in self._include):
+                    continue
+                if any(matches(relative, pattern) for pattern in self._exclude):
+                    continue
+                try:
+                    size = candidate.stat().st_size
+                except OSError:
+                    continue
+                if size > self._max_file_bytes:
+                    continue
+                try:
+                    raw = candidate.read_bytes()
+                except OSError:
+                    continue
+                if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
+                    continue
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                cached = await cache.get(relative, digest) if cache is not None else None
+                if cached is not None and cached.path == relative:
+                    files.append(cached)
+                    continue
+                entry = _parse_file(relative, text, raw[:_BINARY_PROBE_BYTES])
+                self.parsed.append(relative)
+                if cache is not None:
+                    await cache.put(relative, digest, entry)
+                files.append(entry)
         return RepoMap(root=self._root, files=tuple(sorted(files, key=lambda entry: entry.path)))
 
+    def _excluded_directory(self, relative: Path) -> bool:
+        text = relative.as_posix()
+        for pattern in self._exclude:
+            if pattern in {".git", "**/.git"} and text == ".git":
+                return True
+            if pattern.endswith("/**"):
+                base = pattern[:-3]
+                if matches(text, base) or matches(f"{text}/__dir__", pattern):
+                    return True
+        return False
 
-def _parse_file(path: str, text: str) -> FileEntry:
+
+def _parse_file(path: str, text: str, head: bytes) -> FileEntry:
+    try:
+        backend = backend_for(path, head=head)
+    except EditError:
+        return _parse_lexical(path, text, resolved_by=_RESOLVED_TEXT)
+    resolved_by = backend.name or _RESOLVED_TEXT
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix in _PYTHON_SUFFIXES:
+    if resolved_by == _RESOLVED_PYTHON or suffix in _PYTHON_SUFFIXES:
         try:
-            return _parse_python(path, text)
+            return _parse_python(path, text, resolved_by=resolved_by)
         except SyntaxError:
-            return _parse_lexical(path, text)
-    return _parse_lexical(path, text)
+            return _parse_lexical(path, text, resolved_by=_RESOLVED_TEXT)
+    return _parse_lexical(path, text, resolved_by=resolved_by)
 
 
-def _parse_python(path: str, text: str) -> FileEntry:
+def _parse_python(path: str, text: str, *, resolved_by: str = _RESOLVED_PYTHON) -> FileEntry:
     tree = ast.parse(text, filename=path)
-    module_doc = _first_line(ast.get_docstring(tree) or "")
+    module_doc = (ast.get_docstring(tree) or "").strip()
     imports = _python_imports(tree, path)
     symbols: list[SymbolEntry] = []
-    _collect_python_symbols(path, tree.body, prefix="", in_class=False, symbols=symbols)
+    _collect_python_symbols(path, tree.body, prefix="", in_class=False, symbols=symbols, resolved_by=resolved_by)
     symbols.sort(key=lambda symbol: (symbol.lineno, symbol.qualname))
     return FileEntry(
         path=path,
         module_doc=module_doc,
         imports=imports,
         symbols=tuple(symbols),
-        resolved_by=_RESOLVED_PYTHON,
+        resolved_by=resolved_by,
     )
 
 
@@ -352,6 +437,7 @@ def _collect_python_symbols(
     prefix: str,
     in_class: bool,
     symbols: list[SymbolEntry],
+    resolved_by: str = _RESOLVED_PYTHON,
 ) -> None:
     for node in nodes:
         if isinstance(node, ast.ClassDef):
@@ -361,14 +447,21 @@ def _collect_python_symbols(
                     path=path,
                     qualname=qualname,
                     kind="type",
-                    lineno=node.lineno,
+                    lineno=_python_start_line(node),
                     end_lineno=node.end_lineno or node.lineno,
                     signature=_python_class_signature(node),
                     doc_first_line=_first_line(ast.get_docstring(node, clean=True) or ""),
-                    resolved_by=_RESOLVED_PYTHON,
+                    resolved_by=resolved_by,
                 )
             )
-            _collect_python_symbols(path, node.body, prefix=f"{qualname}.", in_class=True, symbols=symbols)
+            _collect_python_symbols(
+                path,
+                node.body,
+                prefix=f"{qualname}.",
+                in_class=True,
+                symbols=symbols,
+                resolved_by=resolved_by,
+            )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             qualname = f"{prefix}{node.name}"
             is_async = isinstance(node, ast.AsyncFunctionDef)
@@ -377,14 +470,43 @@ def _collect_python_symbols(
                     path=path,
                     qualname=qualname,
                     kind="method" if in_class else "function",
-                    lineno=node.lineno,
+                    lineno=_python_start_line(node),
                     end_lineno=node.end_lineno or node.lineno,
                     signature=_python_function_signature(node, is_async=is_async),
                     doc_first_line=_first_line(ast.get_docstring(node, clean=True) or ""),
-                    resolved_by=_RESOLVED_PYTHON,
+                    resolved_by=resolved_by,
                 )
             )
-            _collect_python_symbols(path, node.body, prefix=f"{qualname}.", in_class=False, symbols=symbols)
+            _collect_python_symbols(
+                path,
+                node.body,
+                prefix=f"{qualname}.",
+                in_class=False,
+                symbols=symbols,
+                resolved_by=resolved_by,
+            )
+        elif isinstance(node, _CONTROL_FLOW_NODES):
+            bodies: list[ast.AST] = []
+            bodies.extend(getattr(node, "body", ()))
+            bodies.extend(getattr(node, "orelse", ()))
+            bodies.extend(getattr(node, "finalbody", ()))
+            for handler in getattr(node, "handlers", ()):
+                bodies.extend(handler.body)
+            for case in getattr(node, "cases", ()):
+                bodies.extend(case.body)
+            _collect_python_symbols(
+                path,
+                bodies,
+                prefix=prefix,
+                in_class=in_class,
+                symbols=symbols,
+                resolved_by=resolved_by,
+            )
+
+
+def _python_start_line(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    decorators = getattr(node, "decorator_list", ())
+    return min([node.lineno, *(decorator.lineno for decorator in decorators)])
 
 
 def _python_function_signature(node: ast.FunctionDef | ast.AsyncFunctionDef, *, is_async: bool) -> str:
@@ -434,7 +556,7 @@ def _relative_prefix(package: str, level: int) -> str:
     return ".".join(parts)
 
 
-def _parse_lexical(path: str, text: str) -> FileEntry:
+def _parse_lexical(path: str, text: str, *, resolved_by: str = _RESOLVED_TEXT) -> FileEntry:
     lines = text.splitlines()
     imports = _lexical_imports(lines)
     module_doc = _module_doc(lines)
@@ -449,8 +571,6 @@ def _parse_lexical(path: str, text: str) -> FileEntry:
         if match is None:
             continue
         qualname, kind = match
-        if qualname in _KEYWORDS:
-            continue
         signature = _signature_from_line(stripped)
         symbols.append(
             SymbolEntry(
@@ -461,7 +581,7 @@ def _parse_lexical(path: str, text: str) -> FileEntry:
                 end_lineno=_lexical_end(lines, index, stripped),
                 signature=signature,
                 doc_first_line=_doc_above(lines, index),
-                resolved_by=_RESOLVED_TEXT,
+                resolved_by=resolved_by,
             )
         )
     symbols.sort(key=lambda symbol: (symbol.lineno, symbol.qualname))
@@ -470,7 +590,7 @@ def _parse_lexical(path: str, text: str) -> FileEntry:
         module_doc=module_doc,
         imports=imports,
         symbols=tuple(symbols),
-        resolved_by=_RESOLVED_TEXT,
+        resolved_by=resolved_by,
     )
 
 
@@ -480,24 +600,55 @@ def _match_definition(stripped: str) -> tuple[str, SymbolKind] | None:
         if match is not None:
             return match.group(1), kind
     generic = _GENERIC_FUNCTION.match(stripped)
-    if generic is not None:
+    if generic is not None and generic.group(1) not in _KEYWORDS:
         return generic.group(1), "function"
     return None
 
 
 def _signature_from_line(stripped: str) -> str:
     line = stripped
-    for marker in ("{",):
-        cut = line.find(marker)
-        if cut != -1:
-            line = line[:cut].rstrip()
+    cut = line.find("{")
+    if cut != -1:
+        line = line[:cut].rstrip()
     cut = line.find("=>")
     if cut != -1:
         return f"{line[:cut].rstrip()}=>"
     cut = line.find(";")
     if cut != -1:
         line = line[:cut].rstrip()
+    if line.startswith(("def ", "async def ", "class ")):
+        colon = _top_level_colon(line)
+        if colon != -1:
+            return line[: colon + 1].rstrip()
+    if line.startswith(("fun ", "def ")):
+        equals = _top_level_equals(line)
+        if equals != -1:
+            return f"{line[:equals].rstrip()} ="
     return line
+
+
+def _top_level_colon(line: str) -> int:
+    depth = 0
+    for index, char in enumerate(line):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif char == ":" and depth == 0:
+            return index
+    return -1
+
+
+def _top_level_equals(line: str) -> int:
+    depth = 0
+    for index, char in enumerate(line):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif char == "=" and depth == 0:
+            return index
+    return -1
 
 
 def _lexical_end(lines: Sequence[str], index: int, raw_line: str) -> int:
@@ -523,16 +674,40 @@ def _lexical_end(lines: Sequence[str], index: int, raw_line: str) -> int:
 
 def _lexical_imports(lines: Sequence[str]) -> tuple[str, ...]:
     imports: set[str] = set()
+    in_group = False
     for line in lines:
         stripped = line.strip()
-        if not stripped or _is_comment(stripped):
+        if not stripped:
             continue
-        for pattern in _IMPORT_PATTERNS:
+        if _INCLUDE.match(stripped):
+            imports.add(_INCLUDE.match(stripped).group(1))  # type: ignore[union-attr]
+            continue
+        if in_group:
+            if stripped.startswith(")"):
+                in_group = False
+                continue
+            grouped = _GROUPED_IMPORT.match(stripped)
+            if grouped is not None:
+                imports.add(grouped.group(1))
+            continue
+        if stripped.startswith("import ("):
+            in_group = True
+            continue
+        if _is_comment(stripped):
+            continue
+        for pattern in (_PY_FROM, _JS_FROM, _GO_IMPORT, _USE_IMPORT, _REQUIRE_IMPORT):
             match = pattern.search(stripped)
             if match is not None:
                 value = match.group(1).replace("::", ".")
                 if value:
                     imports.add(value)
+                break
+        else:
+            if " from " in stripped:
+                continue
+            match = _BARE_IMPORT.match(stripped)
+            if match is not None:
+                imports.add(match.group(1))
     return tuple(sorted(imports))
 
 
@@ -544,11 +719,15 @@ def _module_doc(lines: Sequence[str]) -> str:
             if comments:
                 break
             continue
+        if stripped.startswith("#include"):
+            if comments:
+                break
+            continue
         if _is_comment(stripped):
             comments.append(_clean_comment(stripped))
             continue
         break
-    return comments[0] if comments else ""
+    return "\n".join(comment for comment in comments if comment).strip()
 
 
 def _doc_above(lines: Sequence[str], index: int) -> str:
@@ -559,12 +738,14 @@ def _doc_above(lines: Sequence[str], index: int) -> str:
         if not stripped or stripped.startswith(_ATTRIBUTE_PREFIXES):
             cursor -= 1
             continue
+        if stripped.startswith("#include"):
+            break
         if _is_comment(stripped):
             comments.append(_clean_comment(stripped))
             cursor -= 1
             continue
         break
-    return comments[-1] if comments else ""
+    return next((comment for comment in reversed(comments) if comment), "")
 
 
 def _is_comment(stripped: str) -> bool:
@@ -572,10 +753,12 @@ def _is_comment(stripped: str) -> bool:
 
 
 def _clean_comment(stripped: str) -> str:
+    value = stripped
     for prefix in _COMMENT_PREFIXES:
-        if stripped.startswith(prefix):
-            return stripped[len(prefix) :].strip()
-    return stripped.strip()
+        if value.startswith(prefix):
+            value = value[len(prefix) :]
+            break
+    return value.lstrip("*").strip()
 
 
 def _first_line(value: str) -> str:
@@ -588,7 +771,13 @@ def _first_line(value: str) -> str:
 def _as_kind(value: Any) -> SymbolKind:
     if value in {"module", "type", "function", "method"}:
         return value  # type: ignore[return-value]
-    return "module"
+    raise ValueError(f"unknown cached symbol kind {value!r}")
+
+
+def _positive_int(value: Any, field: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(f"a cached symbol needs a positive {field}")
+    return value
 
 
 def _fan_in(files: Sequence[FileEntry]) -> dict[str, int]:
