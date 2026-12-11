@@ -108,6 +108,7 @@ class CodingApprovalRequest:
     diff: str = ""
     edits: tuple[SymbolEdit, ...] = ()
     risk: ApprovalRisk = "high"
+    remember_suppressible: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,7 +234,7 @@ class PauseManager:
                 f"another approval is pending for run {run.id}: {existing.kind} (task {existing.task_id or 'unknown'})"
             )
         approvals = await self._store.list_approvals(run.id)
-        if any(
+        if request.remember_suppressible and any(
             approval.remember and approval.kind == request.kind and approval.decision in _REMEMBERABLE_DECISIONS
             for approval in approvals
         ):

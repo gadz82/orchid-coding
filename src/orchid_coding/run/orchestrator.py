@@ -1,0 +1,828 @@
+"""Sequential orchestration: one planner call, then implement/apply/verify per task.
+
+The orchestrator is the P-012 ``TaskPlanner`` and ``TaskExecutor`` in one object.
+It owns no task state: :meth:`plan` returns specs and lets the run session order
+and persist them, and :meth:`execute` returns a committed, failed or paused
+``TaskOutcome`` without touching the task row. That split is what keeps a
+resumed run able to trust the stored plan.
+
+The loop is deterministic and frugal. There is exactly one planner call per run
+and one implementer call per attempt; the verifier is a sandbox command, never a
+model. A failure feeds back into the next implementer call, the same failure
+class twice escalates without spending another call, and every cap turns into a
+rich pause instead of a silent stop. ``spec_gap`` is a v0 escalation: the task
+list is fixed once the session persists it, so re-planning is not attempted here.
+An attempt is one implementer call; edit rounds count applied edits and tool
+rounds count sandbox commands, so the three caps stay independent.
+
+All model calls go through :class:`CountingChatModel` when a ledger is supplied;
+without a ledger the raw injected model is used (tests) and the per-task call
+ceiling is still enforced by the orchestrator. No other component calls a model.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import uuid
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from inspect import isawaitable
+from pathlib import Path
+from typing import Any, ClassVar
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage
+
+from ..agents.prompts import (
+    PromptParseError,
+    build_implementer_messages,
+    build_planner_messages,
+    parse_implementer_response,
+    parse_planner_response,
+)
+from ..agents.roles import CodingRole, CodingRoles
+from ..config.schema import ContextConfig, LimitsConfig, SandboxConfig, TargetConfig
+from ..context.assembler import AssembledPrompt, ContextAssembler
+from ..context.budget import ContextBudget
+from ..edit.applier import EditApplier
+from ..edit.ir import EditResult, SymbolEdit
+from ..quota.counting import CountingChatModel, extract_usage
+from ..quota.ledger import QuotaLedger, TaskCallCounter
+from ..run.pause import ApprovalKind, CodingApprovalRequest, PauseManager
+from ..run.session import (
+    CallCeilingReached,
+    Clock,
+    DeadlineExceeded,
+    PauseRequested,
+    RunCancelled,
+    RunContext,
+    SystemClock,
+)
+from ..run.task import CodingTaskSpec, RunTask, TaskOutcome
+from ..sandbox.base import OrchidSandbox, SandboxCommandNotAllowedError, SandboxError
+from ..sandbox.result import OrchidSandboxResult
+from ..store.base import (
+    CodingContextManifest,
+    CodingDecision,
+    CodingEdit,
+    OrchidCodingStore,
+)
+from ..symbols.cache import SymbolCache
+from ..symbols.repo_map import RepoMap, RepoMapBuilder, SymbolEntry
+
+__all__ = [
+    "CodingOrchestrator",
+    "OrchestratorError",
+    "PlanningError",
+    "TaskContext",
+    "WorktreeSymbolReader",
+]
+
+_RULE_PROVIDER = "(rule)"
+_TRUNCATED_OUTPUT_CHARS = 8192
+_FEEDBACK_OUTPUT_CHARS = 4000
+_SUMMARY_CHARS = 500
+_MAX_FEEDBACK_RUNS = 2
+_LIMIT_FAILURES: frozenset[str] = frozenset(
+    {"call_ceiling", "edit_ceiling", "tool_ceiling", "token_ceiling", "sandbox_unavailable", "quota_exhausted"}
+)
+
+
+class OrchestratorError(RuntimeError):
+    """The orchestrator was constructed or called incorrectly."""
+
+    code: ClassVar[str] = "orchestrator_invalid"
+
+
+class PlanningError(OrchestratorError):
+    """The one planner call failed or returned an invalid plan."""
+
+    code = "planning_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskContext:
+    """The per-task context inputs the assembler and repo map render from."""
+
+    assembler: ContextAssembler
+    repo_map: RepoMap | None = None
+
+
+class WorktreeSymbolReader:
+    """Read one whole symbol body from a worktree path.
+
+    The context assembler includes a body whole or omits it; this reader never
+    clips, so a partial body can never be presented as a complete symbol. Paths
+    are resolved under the worktree so a malformed cache row cannot read outside.
+    """
+
+    def __init__(self, root: str | Path) -> None:
+        self._root = Path(root).expanduser().resolve()
+
+    def read(self, symbol: SymbolEntry) -> str:
+        path = (self._root / symbol.path).resolve()
+        if not path.is_relative_to(self._root):
+            raise ValueError(f"symbol path {symbol.path!r} escapes the worktree")
+        if not path.is_file():
+            raise OSError(f"symbol path {symbol.path!r} is not a file in the worktree")
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if (
+            symbol.lineno < 1
+            or symbol.end_lineno < symbol.lineno
+            or symbol.lineno > len(lines)
+            or symbol.end_lineno > len(lines)
+        ):
+            raise ValueError(
+                f"symbol {symbol.qualname!r} in {symbol.path!r} has lines "
+                f"{symbol.lineno}-{symbol.end_lineno}, outside the file"
+            )
+        return "".join(lines[symbol.lineno - 1 : symbol.end_lineno])
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure:
+    """One classified failure inside a task attempt."""
+
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Verification:
+    """The verifier's verdict plus the command runs that produced it."""
+
+    verdict: str
+    runs: tuple[Mapping[str, Any], ...] = ()
+    failure: _Failure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AppliedEdit:
+    """One journalled edit and the result that authorised it."""
+
+    edit: SymbolEdit
+    result: EditResult
+
+
+class CodingOrchestrator:
+    """Plan once and execute tasks in a deterministic implement/verify loop."""
+
+    def __init__(
+        self,
+        *,
+        roles: CodingRoles,
+        model_factory: Callable[[str], BaseChatModel],
+        store: OrchidCodingStore,
+        sandbox: OrchidSandbox,
+        applier_factory: Callable[[Path], EditApplier],
+        pause_manager: PauseManager | None = None,
+        ledger: QuotaLedger | None = None,
+        limits: LimitsConfig,
+        clock: Clock | None = None,
+        context_config: ContextConfig | None = None,
+        target_config: TargetConfig | None = None,
+        command_timeout_seconds: float | None = None,
+        context_factory: Callable[[Path], TaskContext | Awaitable[TaskContext]] | None = None,
+        assembler_factory: Callable[[Path], ContextAssembler] | None = None,
+    ) -> None:
+        self._roles = roles
+        self._model_factory = model_factory
+        self._store = store
+        self._sandbox = sandbox
+        self._applier_factory = applier_factory
+        self._pause_manager = pause_manager
+        self._ledger = ledger
+        self._limits = limits
+        self._clock = clock or SystemClock()
+        self._context_config = context_config or ContextConfig()
+        self._target_config = target_config or TargetConfig()
+        self._context_budget = ContextBudget.from_config(self._context_config)
+        self._command_timeout = (
+            command_timeout_seconds
+            if command_timeout_seconds is not None
+            else float(SandboxConfig().command_timeout_seconds)
+        )
+        self._context_factory = context_factory
+        self._assembler_factory = assembler_factory
+        self._models: dict[str, BaseChatModel] = {}
+        self._sandbox_started = False
+        self._disposed = False
+
+    # ── Planning ──────────────────────────────────────────────────────────
+
+    async def plan(self, context: RunContext) -> Sequence[CodingTaskSpec]:
+        """Make the one planner call and return the ordered specs.
+
+        The session persists the plan; this method never writes a task row. A
+        quota or cancellation signal is a run-level stop and is re-raised, not
+        converted into a planning failure.
+        """
+
+        self._check_context(context)
+        counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
+        model = self._role_model(self._roles.planner, counter, context.run_id)
+        messages = build_planner_messages(self._roles.planner, context.request).as_list()
+        try:
+            response = await self._invoke(model, messages, counter)
+            return parse_planner_response(_response_text(response))
+        except (PauseRequested, RunCancelled, DeadlineExceeded):
+            raise
+        except PromptParseError as exc:
+            raise PlanningError(f"planner response invalid: {exc.code}: {exc}") from exc
+        except Exception as exc:
+            raise PlanningError(f"planner call failed: {type(exc).__name__}: {exc}") from exc
+
+    # ── Execution ─────────────────────────────────────────────────────────
+
+    async def execute(self, task: RunTask, context: RunContext) -> TaskOutcome:
+        """Run one task to a committed, failed or paused outcome."""
+
+        self._check_context(context)
+        spec_gap = _spec_gap(task)
+        if spec_gap is not None:
+            return await self._pause(
+                task,
+                "spec_gap",
+                spec_gap,
+                kind="command",
+                verdict="fail",
+                proposed=(),
+                applied=(),
+                verifier_runs=(),
+                attempt=0,
+            )
+        try:
+            await self._start_sandbox()
+        except SandboxError as exc:
+            return await self._pause(
+                task,
+                "sandbox_unavailable",
+                f"{type(exc).__name__}: {exc}",
+                kind="command",
+                verdict="fail",
+                proposed=(),
+                applied=(),
+                verifier_runs=(),
+                attempt=0,
+            )
+        counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
+        model = self._role_model(self._roles.implementer, counter, context.run_id)
+        applier = self._applier_factory(context.workspace.root)
+        task_context = await self._task_context(context.workspace.root)
+        applied: list[_AppliedEdit] = []
+        attempt_notes: list[str] = []
+        tool_outputs: tuple[str, ...] = ()
+        failure_counts: Counter[str] = Counter()
+        last_edits: tuple[SymbolEdit, ...] = ()
+        last_verdict: str | None = None
+        last_verifier: tuple[Mapping[str, Any], ...] = ()
+        edit_rounds = 0
+        tool_rounds = 0
+        tokens_used = 0
+
+        for attempt in range(1, self._limits.max_attempts_per_task + 1):
+            self._check_context(context)
+            if tokens_used >= self._limits.max_tokens_per_task:
+                return await self._pause(
+                    task,
+                    "token_ceiling",
+                    f"per-task token ceiling reached: {tokens_used}/{self._limits.max_tokens_per_task}",
+                    kind="command",
+                    verdict=last_verdict,
+                    proposed=last_edits,
+                    applied=tuple(applied),
+                    verifier_runs=last_verifier,
+                    attempt=attempt - 1,
+                )
+            last_edits = ()
+            assembled = task_context.assembler.assemble(
+                task=task,
+                repo_map=task_context.repo_map,
+                attempts=attempt_notes,
+                tool_outputs=tool_outputs,
+            )
+            await self._record_manifest(task, assembled)
+            messages = build_implementer_messages(
+                self._roles.implementer,
+                task=task,
+                context=assembled.text,
+                feedback=context.feedback if attempt == 1 else None,
+            ).as_list()
+            failure: _Failure | None = None
+            try:
+                response = await self._invoke(model, messages, counter)
+            except PauseRequested as exc:
+                point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
+                return await self._pause(
+                    task,
+                    point,
+                    str(exc),
+                    kind="command",
+                    verdict=last_verdict,
+                    proposed=last_edits,
+                    applied=tuple(applied),
+                    verifier_runs=last_verifier,
+                    attempt=attempt,
+                )
+            except (RunCancelled, DeadlineExceeded):
+                raise
+            except Exception as exc:  # noqa: BLE001 - a role transport failure is retried as a class
+                failure = _Failure("model_error", f"{type(exc).__name__}: {exc}")
+            else:
+                tokens_used += _usage_total(response, messages)
+                try:
+                    edits = parse_implementer_response(_response_text(response))
+                except PromptParseError as exc:
+                    failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
+                else:
+                    last_edits = edits
+                    if edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
+                        return await self._pause(
+                            task,
+                            "edit_ceiling",
+                            f"per-task edit ceiling reached: {edit_rounds} + {len(edits)} "
+                            f"> {self._limits.max_edit_rounds_per_task}",
+                            kind="edit",
+                            verdict=last_verdict,
+                            proposed=edits,
+                            applied=tuple(applied),
+                            verifier_runs=last_verifier,
+                            attempt=attempt,
+                        )
+                    failure = await self._apply_edits(task, edits, applier, applied)
+                    edit_rounds += len(edits)
+                    if failure is None:
+                        verification, tool_rounds = await self._verify(task, tool_rounds)
+                        last_verdict = verification.verdict
+                        last_verifier = verification.runs
+                        if verification.failure is None:
+                            return TaskOutcome.committed(
+                                verifier_verdict=verification.verdict,
+                                payload=_outcome_payload(attempt, applied, verification.runs, None),
+                            )
+                        failure = verification.failure
+                        tool_outputs = tuple(_render_run(run) for run in verification.runs[-_MAX_FEEDBACK_RUNS:])
+            if failure is None:
+                raise OrchestratorError("the implementer attempt produced neither an outcome nor a failure")
+            if failure.kind == "spec_gap" or failure.kind in _LIMIT_FAILURES:
+                return await self._pause(
+                    task,
+                    failure.kind,
+                    failure.detail,
+                    kind="command" if failure.kind in {"spec_gap", "tool_ceiling"} else "edit",
+                    verdict=last_verdict,
+                    proposed=last_edits,
+                    applied=tuple(applied),
+                    verifier_runs=last_verifier,
+                    attempt=attempt,
+                )
+            failure_counts[failure.kind] += 1
+            if failure_counts[failure.kind] >= 2:
+                return await self._pause(
+                    task,
+                    "failure_repeated",
+                    f"failure class {failure.kind!r} repeated on attempt {attempt}: {failure.detail}",
+                    kind="edit",
+                    verdict=last_verdict,
+                    proposed=last_edits,
+                    applied=tuple(applied),
+                    verifier_runs=last_verifier,
+                    attempt=attempt,
+                )
+            if attempt >= self._limits.max_attempts_per_task:
+                return await self._pause(
+                    task,
+                    "attempts_exhausted",
+                    f"attempt ceiling reached after {attempt} attempt(s): {failure.detail}",
+                    kind="edit",
+                    verdict=last_verdict,
+                    proposed=last_edits,
+                    applied=tuple(applied),
+                    verifier_runs=last_verifier,
+                    attempt=attempt,
+                )
+            await self._record_rule(
+                task,
+                "verify_retry",
+                {
+                    "attempt": attempt,
+                    "next_attempt": attempt + 1,
+                    "failure_class": failure.kind,
+                    "detail": _clip(failure.detail, _SUMMARY_CHARS),
+                },
+            )
+            attempt_notes.append(f"attempt {attempt}: {failure.kind}: {_clip(failure.detail, _SUMMARY_CHARS)}")
+        raise OrchestratorError("the attempt loop ended without a terminal outcome")
+
+    async def dispose(self) -> None:
+        """Dispose the sandbox once; a second call is a no-op."""
+
+        if self._disposed:
+            return
+        self._disposed = True
+        self._sandbox_started = False
+        await self._sandbox.dispose()
+
+    # ── Implement/apply/verify ────────────────────────────────────────────
+
+    async def _apply_edits(
+        self,
+        task: RunTask,
+        edits: Sequence[SymbolEdit],
+        applier: EditApplier,
+        applied: list[_AppliedEdit],
+    ) -> _Failure | None:
+        for edit in edits:
+            result = applier.apply(edit)
+            if not result.ok:
+                detail = f"{result.error_code or 'invalid_edit'}: {result.error_detail or 'edit rejected'}"
+                return _Failure("invalid_edit", detail)
+            await self._record_edit(task, edit, result)
+            applied.append(_AppliedEdit(edit=edit, result=result))
+        return None
+
+    async def _verify(self, task: RunTask, tool_rounds: int) -> tuple[_Verification, int]:
+        runs: list[Mapping[str, Any]] = []
+        for command in task.acceptance:
+            if tool_rounds >= self._limits.max_tool_rounds_per_task:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure(
+                            "tool_ceiling",
+                            f"per-task tool ceiling reached: {tool_rounds}/{self._limits.max_tool_rounds_per_task}",
+                        ),
+                    ),
+                    tool_rounds,
+                )
+            try:
+                argv = shlex.split(command)
+            except ValueError as exc:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure("spec_gap", f"acceptance command {command!r} cannot be parsed: {exc}"),
+                    ),
+                    tool_rounds,
+                )
+            if not argv:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure("spec_gap", "an acceptance command is empty"),
+                    ),
+                    tool_rounds,
+                )
+            tool_rounds += 1
+            try:
+                result = await self._sandbox.execute(argv, timeout=self._command_timeout)
+            except SandboxCommandNotAllowedError as exc:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure("spec_gap", f"acceptance command {command!r} is not allowed: {exc}"),
+                    ),
+                    tool_rounds,
+                )
+            except SandboxError as exc:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure("sandbox_error", f"{type(exc).__name__}: {exc}"),
+                    ),
+                    tool_rounds,
+                )
+            runs.append(_run_payload(command, argv, result))
+            if result.timed_out:
+                return (
+                    _Verification(
+                        "timeout",
+                        tuple(runs),
+                        _Failure("verifier_timeout", f"acceptance command {command!r} timed out"),
+                    ),
+                    tool_rounds,
+                )
+            if result.exit_code != 0:
+                return (
+                    _Verification(
+                        "fail",
+                        tuple(runs),
+                        _Failure("verifier_failed", f"acceptance command {command!r} exited with {result.exit_code}"),
+                    ),
+                    tool_rounds,
+                )
+        return _Verification("pass", tuple(runs)), tool_rounds
+
+    # ── Pause and journal ─────────────────────────────────────────────────
+
+    async def _pause(
+        self,
+        task: RunTask,
+        point: str,
+        detail: str,
+        *,
+        kind: ApprovalKind,
+        verdict: str | None,
+        proposed: Sequence[SymbolEdit],
+        applied: Sequence[_AppliedEdit],
+        verifier_runs: Sequence[Mapping[str, Any]],
+        attempt: int,
+    ) -> TaskOutcome:
+        await self._record_rule(
+            task,
+            point,
+            {
+                "attempts": attempt,
+                "detail": _clip(detail, _SUMMARY_CHARS),
+            },
+        )
+        effective_detail = detail
+        approval_id: str | None = None
+        if self._pause_manager is not None:
+            run = await self._store.get_run(task.run_id)
+            if run is None:
+                effective_detail = f"{detail}; run {task.run_id} was not found, so no approval was recorded"
+            else:
+                request = CodingApprovalRequest(
+                    run_id=task.run_id,
+                    task_id=task.id,
+                    kind=kind,
+                    summary=_clip(f"task {task.sequence} paused at {point}: {detail}", _SUMMARY_CHARS),
+                    edits=tuple(proposed),
+                    risk="high",
+                    remember_suppressible=False,
+                )
+                try:
+                    outcome = await self._pause_manager.pause(run, request)
+                except Exception as exc:  # noqa: BLE001 - a pause request failure must not become a task failure
+                    effective_detail = f"{detail}; approval request failed: {type(exc).__name__}: {exc}"
+                else:
+                    if outcome.required and outcome.approval is not None:
+                        approval_id = outcome.approval.id
+                    elif outcome.remembered:
+                        effective_detail = f"{detail}; a remembered approval covers this class"
+                    else:
+                        effective_detail = f"{detail}; no approval id was returned"
+        return TaskOutcome.paused(
+            approval_id=approval_id,
+            detail=effective_detail,
+            verifier_verdict=verdict,
+            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed),
+        )
+
+    async def _record_manifest(self, task: RunTask, assembled: AssembledPrompt) -> None:
+        manifest = assembled.manifest
+        await self._store.record_context_manifest(
+            CodingContextManifest(
+                id=uuid.uuid4().hex,
+                run_id=task.run_id,
+                task_id=task.id,
+                created_at=self._iso(self._now()),
+                included=tuple(dict(item) for item in manifest.included),
+                dropped=tuple(dict(item) for item in manifest.dropped),
+                segment_tokens=dict(manifest.segment_tokens),
+            )
+        )
+
+    async def _record_edit(self, task: RunTask, edit: SymbolEdit, result: EditResult) -> None:
+        await self._store.record_edit(
+            CodingEdit(
+                id=uuid.uuid4().hex,
+                run_id=task.run_id,
+                task_id=task.id,
+                path=result.file or edit.anchor.file,
+                anchor=asdict(edit.anchor),
+                op=edit.op,
+                author="agent",
+                applied_at=self._iso(self._now()),
+                before_hash=result.before_sha or None,
+                after_hash=result.after_sha or None,
+                rationale=edit.rationale or None,
+            )
+        )
+
+    async def _record_rule(self, task: RunTask, point: str, payload: Mapping[str, Any]) -> None:
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=task.run_id,
+                task_id=task.id,
+                point=point,
+                provider=_RULE_PROVIDER,
+                outcome=json.dumps(dict(payload), sort_keys=True, default=str),
+                created_at=self._iso(self._now()),
+                latency_ms=0,
+            )
+        )
+
+    # ── Construction seams ────────────────────────────────────────────────
+
+    async def _task_context(self, root: Path) -> TaskContext:
+        if self._context_factory is not None:
+            context = self._context_factory(root)
+            if isawaitable(context):
+                context = await context
+            if not isinstance(context, TaskContext):
+                raise OrchestratorError(f"context_factory returned {type(context).__name__}, expected TaskContext")
+            return context
+        if self._assembler_factory is not None:
+            assembler = self._assembler_factory(root)
+            if not callable(getattr(assembler, "assemble", None)):
+                raise OrchestratorError(f"assembler_factory returned {type(assembler).__name__}, expected an assembler")
+            return TaskContext(assembler=assembler)
+        builder = RepoMapBuilder(
+            root,
+            include=self._target_config.include,
+            exclude=self._target_config.exclude,
+        )
+        cache = SymbolCache(self._store, root, clock=self._clock)
+        repo_map = await builder.build(cache=cache)
+        assembler = ContextAssembler(
+            budget=self._context_budget,
+            body_reader=WorktreeSymbolReader(root),
+        )
+        return TaskContext(assembler=assembler, repo_map=repo_map)
+
+    def _role_model(self, role: CodingRole, counter: TaskCallCounter, run_id: str) -> BaseChatModel:
+        primary = self._model_for(role.model)
+        if self._ledger is None:
+            return primary
+        fallback = self._model_for(role.fallback_model) if role.fallback_model else None
+        return CountingChatModel(
+            delegate=primary,
+            fallback_delegate=fallback,
+            ledger=self._ledger,
+            run_id=run_id,
+            agent=role.agent,
+            role=role.name,
+            primary_model=role.model,
+            fallback_model=role.fallback_model,
+            counter=counter,
+        )
+
+    def _model_for(self, model_id: str) -> BaseChatModel:
+        model = self._models.get(model_id)
+        if model is None:
+            model = self._model_factory(model_id)
+            if not isinstance(model, BaseChatModel):
+                raise OrchestratorError(
+                    f"model_factory({model_id!r}) returned {type(model).__name__}, expected BaseChatModel"
+                )
+            self._models[model_id] = model
+        return model
+
+    async def _invoke(
+        self,
+        model: BaseChatModel,
+        messages: Sequence[BaseMessage],
+        counter: TaskCallCounter,
+    ) -> BaseMessage:
+        if self._ledger is None:
+            # No counting delegate means the ceiling has to be enforced here; the
+            # two paths are mutually exclusive so a call is never counted twice.
+            counter.check()
+            counter.record()
+        return await model.ainvoke(messages)
+
+    async def _start_sandbox(self) -> None:
+        if self._sandbox_started:
+            return
+        if self._disposed:
+            raise OrchestratorError("the orchestrator was disposed; a new instance is needed for another run")
+        await self._sandbox.start()
+        self._sandbox_started = True
+
+    def _check_context(self, context: RunContext) -> None:
+        context.cancellation.check()
+        if self._now() >= context.deadline_at:
+            raise DeadlineExceeded("deadline exceeded")
+
+    def _now(self) -> datetime:
+        now = self._clock.now()
+        if now.tzinfo is None:
+            raise OrchestratorError("the injected clock must return an aware datetime")
+        return now
+
+    def _iso(self, at: datetime) -> str:
+        return at.astimezone(UTC).isoformat()
+
+
+def _spec_gap(task: RunTask) -> str | None:
+    if not task.acceptance:
+        return "the task has no acceptance command; a v0 run cannot verify it"
+    for command in task.acceptance:
+        if not command.strip():
+            return "an acceptance command is blank"
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            return f"acceptance command {command!r} cannot be parsed: {exc}"
+        if not argv:
+            return f"acceptance command {command!r} is empty after parsing"
+    return None
+
+
+def _run_payload(command: str, argv: Sequence[str], result: OrchidSandboxResult) -> Mapping[str, Any]:
+    return {
+        "command": command,
+        "argv": list(argv),
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "duration_ms": result.duration_ms,
+        "truncated": result.truncated,
+        "stdout": _clip(result.stdout, _TRUNCATED_OUTPUT_CHARS),
+        "stderr": _clip(result.stderr, _TRUNCATED_OUTPUT_CHARS),
+    }
+
+
+def _render_run(run: Mapping[str, Any]) -> str:
+    lines = [
+        f"command: {run.get('command', '')}",
+        f"exit_code: {run.get('exit_code')} timed_out: {run.get('timed_out')}",
+    ]
+    stdout = run.get("stdout")
+    if isinstance(stdout, str) and stdout.strip():
+        lines.append("stdout:\n" + _clip(stdout, _FEEDBACK_OUTPUT_CHARS))
+    stderr = run.get("stderr")
+    if isinstance(stderr, str) and stderr.strip():
+        lines.append("stderr:\n" + _clip(stderr, _FEEDBACK_OUTPUT_CHARS))
+    return "\n".join(lines)
+
+
+def _outcome_payload(
+    attempt: int,
+    applied: Sequence[_AppliedEdit],
+    verifier_runs: Sequence[Mapping[str, Any]],
+    failure_class: str | None,
+    *,
+    proposed: Sequence[SymbolEdit] = (),
+) -> dict[str, Any]:
+    return {
+        "attempts": attempt,
+        "failure_class": failure_class,
+        "edits": [
+            {
+                "anchor": asdict(item.edit.anchor),
+                "op": item.edit.op,
+                "new_text": item.edit.new_text,
+                "rationale": item.edit.rationale,
+                "before_hash": item.result.before_sha or None,
+                "after_hash": item.result.after_sha or None,
+                "resolved_by": item.result.resolved_by or None,
+            }
+            for item in applied
+        ],
+        "proposed_edits": [
+            {
+                "anchor": asdict(edit.anchor),
+                "op": edit.op,
+                "new_text": edit.new_text,
+                "rationale": edit.rationale,
+            }
+            for edit in proposed
+        ],
+        "verifier": [dict(run) for run in verifier_runs],
+    }
+
+
+def _usage_total(response: BaseMessage, messages: Sequence[BaseMessage]) -> int:
+    usage = extract_usage(response, messages)
+    return usage.prompt_tokens + usage.completion_tokens
+
+
+def _response_text(response: BaseMessage) -> str:
+    content = getattr(response, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(block, str):
+                parts.append(block)
+        if parts:
+            return "".join(parts)
+    raise PromptParseError("empty_response", f"{type(response).__name__} has no text content")
+
+
+def _pause_point(error: PauseRequested) -> str:
+    if error.approval_id is not None:
+        return "pause_required"
+    return "quota_exhausted"
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [{len(text) - limit} characters clipped] ..."

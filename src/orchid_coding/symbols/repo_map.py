@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from ..config.globs import matches
+from ..config.globs import GlobPatternError, matches
 from ..edit.ir import EditError, SymbolKind
 from ..edit.registry import backend_for
 
@@ -834,11 +834,18 @@ def _path_mentioned(path: str, patterns: Sequence[str]) -> bool:
         candidate = pattern.replace("\\", "/").strip()
         if not candidate:
             continue
-        if any(char in candidate for char in "*?["):
-            if matches(path, candidate):
-                return True
-        elif path == candidate or path.endswith(f"/{candidate}") or candidate.endswith(f"/{path}"):
+        # An exact or component-suffix match wins before glob interpretation: a
+        # literal path that happens to contain '[' or '*' must still rank itself.
+        if path == candidate or path.endswith(f"/{candidate}") or candidate.endswith(f"/{path}"):
             return True
+        if any(char in candidate for char in "*?["):
+            try:
+                if matches(path, candidate):
+                    return True
+            except GlobPatternError:
+                # A task path is advisory ranking input; a malformed glob must not
+                # fail the context render that imports this map.
+                continue
     return False
 
 
