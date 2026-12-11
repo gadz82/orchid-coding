@@ -73,6 +73,15 @@ class HeartbeatManager:
 
         return self._last_error
 
+    def record_error(self, error: BaseException) -> None:
+        """Record a heartbeat failure without raising into the run result."""
+
+        self._last_error = error
+        logger.warning("coding heartbeat lost: %s", error)
+
+    def clear_error(self) -> None:
+        self._last_error = None
+
     @property
     def interval_seconds(self) -> int:
         return self._interval
@@ -115,13 +124,14 @@ class HeartbeatManager:
 
         stop = asyncio.Event()
 
+        self.clear_error()
+
         async def loop() -> None:
             while not stop.is_set():
                 try:
                     await self.beat(run_id)
                 except Exception as exc:  # noqa: BLE001 - a lost heartbeat must not replace the run result
-                    self._last_error = exc
-                    logger.warning("coding heartbeat lost for run %s: %s", run_id, exc)
+                    self.record_error(exc)
                     return
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=self._interval)

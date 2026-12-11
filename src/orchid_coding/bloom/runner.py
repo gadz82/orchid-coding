@@ -121,7 +121,11 @@ class CodingJobRunner(OrchidJobRunner):
     async def _start(self, run: JobRun, coding_input: Mapping[str, Any]) -> None:
         result = await self._starter.start(dict(coding_input))
         await self._bind(run, result.run_id)
-        await self._heartbeat.beat(result.run_id)
+        self._heartbeat.clear_error()
+        try:
+            await self._heartbeat.beat(result.run_id)
+        except Exception as exc:  # noqa: BLE001 - a lost heartbeat must not replace the run result
+            self._heartbeat.record_error(exc)
         self._apply_result(run, result)
 
     async def _resume(self, run: JobRun, run_id: str) -> None:

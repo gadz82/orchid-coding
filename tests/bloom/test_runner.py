@@ -263,6 +263,28 @@ async def test_a_paused_run_with_a_fresh_heartbeat_still_resumes(
     assert job.status is JobStatus.SUCCEEDED
 
 
+async def test_a_lost_start_heartbeat_does_not_replace_a_completed_result(
+    store: OrchidSQLiteCodingStore,
+    monkeypatch: Any,
+) -> None:
+    await _seed_run(store)
+
+    async def failing(heartbeat: Any) -> Any:
+        raise RuntimeError("sqlite is locked")
+
+    monkeypatch.setattr(store, "write_heartbeat", failing)
+    starter = FakeStarter(start=_result())
+    runner, heartbeat, _ = _runner(store, starter)
+    job = _job(_spec(coding_input={"goal": "Add pagination"}))
+
+    await runner.run(job, auth=None)
+
+    assert job.status is JobStatus.SUCCEEDED
+    assert job.result is not None
+    assert job.result["status"] == "completed"
+    assert heartbeat.last_error is not None
+
+
 async def test_a_lost_heartbeat_does_not_replace_a_completed_result(
     store: OrchidSQLiteCodingStore,
     monkeypatch: Any,
