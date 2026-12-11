@@ -11,11 +11,14 @@ import pytest
 
 from orchid_coding.config.schema import SandboxConfig
 from orchid_coding.edit import OUT_OF_SCOPE_PATH
+from orchid_coding.edit.ir import SymbolAnchor, SymbolEdit, sha256_text
+from orchid_coding.edit.registry import backend_for
 from orchid_coding.sandbox import OrchidSandbox, OrchidSandboxResult
 from orchid_coding.workspace import OrchidWorkspace
 from tests.benchmark.harness import (
     BENCHMARK_ALLOWLIST,
     CHECK_ARGV,
+    FIXTURES_ROOT,
     TASKS,
     BenchmarkReport,
     SandboxFactory,
@@ -567,4 +570,119 @@ async def test_a_comment_does_not_satisfy_the_definition_order(tmp_path: Path) -
     )
 
     assert report.first_attempt == 0
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+class StaticImplementer:
+    name = "static"
+
+    def __init__(self, edit: SymbolEdit) -> None:
+        self.edit = edit
+
+    async def propose(self, request: TaskRequest) -> SymbolEdit:
+        return self.edit
+
+
+async def test_an_anchor_with_surrounding_whitespace_is_normalised(tmp_path: Path) -> None:
+    body = (FIXTURES_ROOT / "python_framework" / "app.py").read_text(encoding="utf-8")
+    clean = SymbolEdit(SymbolAnchor("app.py", "total", "function"), "replace", "")
+    anchor_text = backend_for("app.py").anchor_text(body, clean, "app.py")
+    edit = SymbolEdit(
+        SymbolAnchor("app.py", " total ", "function", content_hash=sha256_text(anchor_text)),
+        "replace",
+        RECORDED_EDITS["task_001"].new_text,
+    )
+
+    report = await run_benchmark(
+        implementer=StaticImplementer(edit),
+        sandbox_factory=fake_sandbox_factory([]),
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    task = report.to_dict()["tasks"][0]
+    assert task["passed"] is True
+    assert task["attempts"][0]["error_code"] == ""
+
+
+@pytest.mark.integration
+async def test_an_echoed_trimpath_does_not_satisfy_the_real_check(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_005": RecordedEdit(
+                file="scripts/build.sh",
+                symbol="GO111MODULE=off go build -o ./benchmark-app ./go/main.go",
+                kind="function",
+                op="replace",
+                new_text=(
+                    'OUT="${OUT:-./benchmark-app}"\n'
+                    'echo "go build -trimpath"\n'
+                    'GO111MODULE=off go build -o "$OUT" ./go/main.go\n'
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[4],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_a_semicolon_comment_trimpath_fails_the_real_check(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_005": RecordedEdit(
+                file="scripts/build.sh",
+                symbol="GO111MODULE=off go build -o ./benchmark-app ./go/main.go",
+                kind="function",
+                op="replace",
+                new_text=(
+                    'OUT="${OUT:-./benchmark-app}"\nGO111MODULE=off go build -o "$OUT" ./go/main.go;# -trimpath\n'
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[4],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_a_lambda_does_not_satisfy_the_method_order(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_002": RecordedEdit(
+                file="app.py",
+                symbol="LineItem.subtotal",
+                kind="method",
+                op="insert_after",
+                new_text=(
+                    "\n    LineItem.discounted = lambda self, percent: self.subtotal() * (100 - percent) // 100\n"
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[1],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
     assert report.to_dict()["tasks"][0]["passed"] is False

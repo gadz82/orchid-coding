@@ -53,7 +53,8 @@ ORCHID_BENCHMARK_MODEL=openai/gpt-4o-mini \
   PYTHONPATH=src .venv/bin/python -m tests.benchmark.harness --mode model
 ```
 
-The model sees the task text and the target file body only. It must return one JSON edit object
+The model sees the task text, the target file, the anchor symbol/kind and the file body only. It
+must return one JSON edit object
 (`file`, `symbol`, `kind`, `op`, `new_text`, optional line hints and rationale); malformed output
 is an attempt failure and the harness sends the parse or check error back as feedback. There is no
 other model call in the harness.

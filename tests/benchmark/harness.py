@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -458,6 +458,8 @@ async def _run_task(
                 )
                 continue
 
+            if edit.anchor.symbol != edit.anchor.symbol.strip():
+                edit = replace(edit, anchor=replace(edit.anchor, symbol=edit.anchor.symbol.strip()))
             no_op_recheck = edit.anchor.kind == "module" and edit.new_text == request.file_body
             edit_file = _normalise_target_path(edit.anchor.file)
             if edit_file != task.target_file:
