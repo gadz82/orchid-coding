@@ -1405,3 +1405,32 @@ def test_host_tool_env_placeholders_survive_the_config_layer(tmp_path: Path, mon
             "sha256": digest,
         }
     ]
+
+
+def test_an_env_model_is_validated_against_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "coding.yaml"
+    config = _QUOTA_CONFIG.replace("{store}", str(tmp_path / "quota.db")).replace(
+        '  planner:\n    description: "Plan the task."\n    prompt: "Plan."\n',
+        '  planner:\n    description: "Plan the task."\n    prompt: "Plan."\n    llm: {model: "${PLANNER_MODEL}"}\n',
+    )
+    config_path.write_text(config, encoding="utf-8")
+    monkeypatch.setenv("PLANNER_MODEL", "openai/test")
+
+    loaded = load_coding_config(config_path)
+    agent = OrchidCodingAgent.from_config_path(config_path, store=OrchidSQLiteCodingStore(tmp_path / "facade.db"))
+
+    assert loaded.config.quota.models
+    assert agent.roles.planner.model == "openai/test"
+
+
+def test_an_unset_host_tool_env_is_a_disabled_tool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = Path("/bin/echo")
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    config_path = tmp_path / "coding.yaml"
+    config_path.write_text(_HOST_TOOL_CONFIG.replace("{sha}", digest), encoding="utf-8")
+    monkeypatch.delenv("ECHO_BIN", raising=False)
+
+    rows = CliSurfaces().host_tools(load_coding_config(config_path))
+
+    assert rows[0]["ready"] is False
+    assert rows[0]["code"] == "host_tool_unavailable"

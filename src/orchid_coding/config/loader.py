@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from orchid_ai.config.errors import OrchidConfigError
+from orchid_ai.config.loader import interpolate_env
 from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
@@ -192,6 +194,11 @@ def load_coding_config(
     merged_coding: dict[str, Any] = {}
     for block in reversed(coding_blocks):
         merged_coding = _deep_merge(merged_coding, block)
+
+    try:
+        merged_document = _interpolate_non_coding_document(merged_document)
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
 
     try:
         config = CodingConfig.model_validate(merged_coding)
@@ -426,6 +433,21 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
         else:
             merged[key] = value
     return merged
+
+
+def _interpolate_non_coding_document(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve env placeholders outside ``coding``; host tools own their syntax."""
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return interpolate_env(value)
+        if isinstance(value, Mapping):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
+
+    return {key: (value if key == "coding" else walk(value)) for key, value in document.items()}
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
