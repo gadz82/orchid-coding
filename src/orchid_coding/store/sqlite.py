@@ -27,6 +27,7 @@ from .base import (
     CodingJobBinding,
     CodingRun,
     CodingSession,
+    CodingSymbolCache,
     CodingTask,
     CodingUsage,
     DecisionOutcome,
@@ -209,6 +210,17 @@ def _manifest_from_row(row: Any) -> CodingContextManifest:
         dropped=tuple(_load_json(row["dropped"], [])),
         segment_tokens=_load_json(row["segment_tokens"], {}),
         created_at=row["created_at"],
+    )
+
+
+def _symbol_cache_from_row(row: Any) -> CodingSymbolCache:
+    payload = _load_json(row["symbols"], {})
+    return CodingSymbolCache(
+        repo_root=row["repo_root"],
+        path=row["path"],
+        sha256=row["sha256"],
+        symbols=payload if isinstance(payload, Mapping) else {"value": payload},
+        updated_at=row["updated_at"],
     )
 
 
@@ -775,6 +787,37 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             (run_id,),
         )
         return [_manifest_from_row(row) for row in rows]
+
+    # ── Symbol cache ─────────────────────────────────────────────────────
+
+    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
+        row = await self._fetchone(
+            "SELECT * FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 = ?",
+            (repo_root, path, sha256),
+        )
+        return None if row is None else _symbol_cache_from_row(row)
+
+    async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
+        connection = self._conn()
+        await connection.execute(
+            "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 <> ?",
+            (entry.repo_root, entry.path, entry.sha256),
+        )
+        await connection.execute(
+            """
+            INSERT OR REPLACE INTO coding_symbol_cache (repo_root, path, sha256, symbols, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                entry.repo_root,
+                entry.path,
+                entry.sha256,
+                _dump_json(dict(entry.symbols)),
+                entry.updated_at,
+            ),
+        )
+        await connection.commit()
+        return entry
 
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
         connection = self._conn()
