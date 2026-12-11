@@ -1,0 +1,231 @@
+"""Bloom coding target: one job attempt around one coding run session.
+
+The runner owns no run lifecycle. It delegates to an injected run starter (the
+P-018 facade), binds the job attempt to the coding run, refuses a live duplicate
+through the heartbeat, and maps the coding result onto the unchanged
+``JobStatus`` vocabulary: a paused run is a succeeded attempt, a failure is
+failed, and an abort/cancellation is cancelled. It never emits a signal; the
+host owns the trigger and the resume signal. :meth:`reconcile` is the one
+exception: it calls an injected emitter callback for a decided-but-unannounced
+approval, then marks the approval as announced so a second sweep is a no-op.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from orchid_ai.events.bootstrap import OrchidJobRunner
+from orchid_ai.events.processors.asyncio_pool import JobRun, JobStatus
+
+from ..run.session import CodingRunResult
+from ..store.base import (
+    CodingApproval,
+    CodingDecision,
+    CodingJobBinding,
+    OrchidCodingStore,
+)
+from .heartbeat import HeartbeatManager
+
+__all__ = [
+    "CodingJobRunner",
+    "ResumeEmitter",
+    "RunStarter",
+    "RunnerError",
+]
+
+_RESUMABLE_DECISIONS = frozenset({"approve", "reject", "edit"})
+_ACTIVE_STATUSES = frozenset({"running", "planning"})
+
+
+class RunnerError(RuntimeError):
+    """The runner was constructed or called with an unusable contract."""
+
+    code = "coding_runner_invalid"
+
+
+class RunStarter(Protocol):
+    """The facade slice the runner needs; P-018 implements it."""
+
+    async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult: ...
+
+    async def resume(self, run_id: str, *, feedback: str | None = None) -> CodingRunResult: ...
+
+
+class ResumeEmitter(Protocol):
+    """Emit the host's resume signal for one decided approval."""
+
+    async def __call__(self, approval: CodingApproval) -> None: ...
+
+
+def _now(clock: Any | None) -> datetime:
+    if clock is None:
+        return datetime.now(UTC)
+    if callable(clock):
+        value = clock()
+    else:
+        value = clock.now()
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat()
+
+
+class CodingJobRunner(OrchidJobRunner):
+    """Run one Bloom attempt for a coding signal or an approval resume."""
+
+    def __init__(
+        self,
+        store: OrchidCodingStore,
+        *,
+        run_starter: RunStarter,
+        heartbeat: HeartbeatManager | None = None,
+        resume_emitter: ResumeEmitter | None = None,
+        clock: Any | None = None,
+    ) -> None:
+        self._store = store
+        self._starter = run_starter
+        self._heartbeat = heartbeat or HeartbeatManager(store, heartbeat_seconds=30, clock=clock)
+        self._resume_emitter = resume_emitter
+        self._clock = clock
+
+    async def run(self, run: JobRun, *, auth: Any) -> None:
+        """Execute one attempt; every path leaves the job in a terminal status."""
+
+        spec = run.spec
+        run.started_at = _now(self._clock)
+        run.error = None
+        run.result = None
+        try:
+            if spec.target != "coding":
+                self._fail(run, f"not_a_coding_job: target {spec.target!r}")
+                return
+            if spec.coding_run_id:
+                await self._resume(run, spec.coding_run_id)
+                return
+            if spec.coding_input is None:
+                self._fail(run, "missing_coding_input")
+                return
+            await self._start(run, spec.coding_input)
+        except asyncio.CancelledError:
+            run.status = JobStatus.CANCELLED
+            run.finished_at = _now(self._clock)
+            raise
+        except Exception as exc:  # noqa: BLE001 - the runner contract reports failures on the run
+            self._fail(run, f"{type(exc).__name__}: {exc}")
+
+    async def _start(self, run: JobRun, coding_input: Mapping[str, Any]) -> None:
+        result = await self._starter.start(dict(coding_input))
+        await self._bind(run, result.run_id)
+        await self._heartbeat.beat(result.run_id)
+        self._apply_result(run, result)
+
+    async def _resume(self, run: JobRun, run_id: str) -> None:
+        coding_run = await self._store.get_run(run_id)
+        if coding_run is None:
+            self._fail(run, f"run_not_found: {run_id}")
+            return
+        await self._bind(run, run_id)
+        if coding_run.status in _ACTIVE_STATUSES:
+            latest = await self._heartbeat.latest(run_id)
+            if self._heartbeat.is_live(latest):
+                await self._record_duplicate(run_id)
+                run.status = JobStatus.SUCCEEDED
+                run.result = {
+                    "coding_run_id": run_id,
+                    "status": "duplicate_refused",
+                    "reason": "live_heartbeat",
+                }
+                run.finished_at = _now(self._clock)
+                return
+        await self._heartbeat.take_ownership(run_id)
+        feedback = await self._latest_feedback(run_id)
+        async with self._heartbeat.monitor(run_id):
+            result = await self._starter.resume(run_id, feedback=feedback)
+        self._apply_result(run, result)
+
+    async def _latest_feedback(self, run_id: str) -> str | None:
+        approvals = await self._store.list_approvals(run_id)
+        if not approvals:
+            return None
+        return approvals[-1].feedback or None
+
+    async def _bind(self, run: JobRun, run_id: str) -> None:
+        await self._store.bind_job(
+            CodingJobBinding(
+                run_id=run_id,
+                job_run_id=str(run.run_id),
+                attempt_number=run.attempt_number,
+                trigger_id=run.spec.trigger_id,
+                bound_at=_iso(_now(self._clock)),
+            )
+        )
+
+    async def _record_duplicate(self, run_id: str) -> None:
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                point="job_duplicate",
+                provider="(rule)",
+                outcome="duplicate_refused",
+                created_at=_iso(_now(self._clock)),
+                fallback=False,
+            )
+        )
+
+    def _apply_result(self, run: JobRun, result: CodingRunResult) -> None:
+        run.finished_at = _now(self._clock)
+        if result.status == "completed":
+            run.status = JobStatus.SUCCEEDED
+            run.result = {
+                "coding_run_id": result.run_id,
+                "status": "completed",
+                "branch": result.branch,
+                "head_sha": result.head_sha,
+                "diff_stat": result.diff_stat,
+            }
+            return
+        if result.status == "paused":
+            if result.approval_id is None:
+                self._fail(run, "paused_without_approval")
+                return
+            run.status = JobStatus.SUCCEEDED
+            run.result = {
+                "coding_run_id": result.run_id,
+                "status": "paused",
+                "approval_id": result.approval_id,
+            }
+            return
+        if result.status in {"aborted", "cancelled"}:
+            run.status = JobStatus.CANCELLED
+            return
+        if result.status == "partial":
+            self._fail(run, f"partial: {result.detail or 'run stopped before completion'}")
+            return
+        self._fail(run, f"coding run ended {result.status!r}: {result.detail or ''}".strip())
+
+    def _fail(self, run: JobRun, error: str) -> None:
+        run.status = JobStatus.FAILED
+        run.error = error
+        run.result = None
+        run.finished_at = _now(self._clock)
+
+    async def reconcile(self) -> int:
+        """Emit the missing resume signal for decided approvals, exactly once."""
+
+        if self._resume_emitter is None:
+            raise RunnerError("no resume emitter is configured for reconciliation")
+        approvals = await self._store.find_unresumed_approvals()
+        emitted = 0
+        for approval in approvals:
+            if approval.decision not in _RESUMABLE_DECISIONS:
+                continue
+            await self._resume_emitter(approval)
+            await self._store.mark_resume_requested(approval.id, at=_iso(_now(self._clock)))
+            emitted += 1
+        return emitted
