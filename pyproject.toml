@@ -54,3 +54,9 @@ line-length = 120
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# `integration` was already used by the sandbox tests; `e2e` keeps model and Docker
+# runs out of the default unit selection.
+markers = [
+    "integration: needs Docker or another external service",
+    "e2e: needs ORCHID_BENCHMARK_MODEL (and Docker); measures the live edit-quality gate",
+]
