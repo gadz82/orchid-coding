@@ -1227,7 +1227,7 @@ agents:
   planner:
     description: "Plan the task."
     prompt: "Plan."
-    llm: {model: openai/test}
+    llm: {model: "${PLANNER_MODEL}"}
   implementer:
     description: "Implement the task."
     prompt: "Implement."
@@ -1246,7 +1246,9 @@ coding:
 """
 
 
-def test_a_layered_configuration_keeps_the_user_agent_definitions(tmp_path: Path) -> None:
+def test_a_layered_configuration_keeps_the_user_agent_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -1256,6 +1258,7 @@ def test_a_layered_configuration_keeps_the_user_agent_definitions(tmp_path: Path
     (user_dir / "agents.yaml").write_text(
         _LAYERED_AGENTS.replace("{store}", str(tmp_path / "coding.db")), encoding="utf-8"
     )
+    monkeypatch.setenv("PLANNER_MODEL", "openai/test")
 
     agent = OrchidCodingAgent.from_config_path(
         None,
@@ -1265,6 +1268,7 @@ def test_a_layered_configuration_keeps_the_user_agent_definitions(tmp_path: Path
     )
 
     assert agent.roles.planner.agent == "planner"
+    assert agent.roles.planner.model == "openai/test"
     assert agent.roles.implementer.agent == "implementer"
     assert agent.roles.verifier.agent == "verifier"
 
