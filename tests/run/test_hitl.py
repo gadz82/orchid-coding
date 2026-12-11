@@ -201,6 +201,7 @@ def _request(
     task_id: str = "task-1",
     kind: str = "edit",
     edits: tuple[SymbolEdit, ...] | None = None,
+    remember_suppressible: bool = True,
 ) -> CodingApprovalRequest:
     return CodingApprovalRequest(
         run_id=run_id,
@@ -210,6 +211,7 @@ def _request(
         diff=DIFF,
         edits=(_edit(),) if edits is None and kind == "edit" else tuple(edits or ()),
         risk="medium",
+        remember_suppressible=remember_suppressible,
     )
 
 
@@ -524,6 +526,26 @@ async def test_remember_suppresses_a_later_same_kind_request(store: OrchidSQLite
     assert second.required is False
     assert second.remembered is True
     assert len(await store.list_approvals(run.id)) == 1
+
+
+async def test_a_non_suppressible_request_still_pauses(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    first = await manager.pause(run, _request(kind="command"))
+    assert first.approval is not None
+    await manager.decide(
+        run.id,
+        first.approval.id,
+        CodingApprovalDecision(decision="approve", remember=True),
+    )
+
+    second = await manager.pause(run, _request(kind="command", remember_suppressible=False))
+
+    assert second.required is True
+    assert second.approval is not None
+    assert len(await store.list_approvals(run.id)) == 2
 
 
 # ── Resume guards ─────────────────────────────────────────────────────────

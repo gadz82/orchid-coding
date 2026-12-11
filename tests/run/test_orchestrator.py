@@ -48,6 +48,7 @@ from orchid_coding.run.orchestrator import (
     CodingOrchestrator,
     PlanningError,
     TaskContext,
+    WorktreeSymbolReader,
 )
 from orchid_coding.run.pause import (
     CodingApprovalRequest,
@@ -68,6 +69,7 @@ from orchid_coding.store import (
     OrchidCodingStore,
     UsageWindow,
 )
+from orchid_coding.symbols import SymbolEntry
 from orchid_coding.workspace import OrchidWorkspace
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
@@ -340,7 +342,7 @@ class FakePauseManager:
         self.requests.append((run, request))
         if self.error is not None:
             raise self.error
-        if self.remembered:
+        if self.remembered and request.remember_suppressible:
             return PauseOutcome(required=False, remembered=True)
         approval = CodingApproval(
             id=APPROVAL_ID,
@@ -1044,7 +1046,7 @@ async def test_a_pause_manager_failure_still_returns_a_paused_outcome(tmp_path: 
     assert "approval store down" in (outcome.detail or "")
 
 
-async def test_a_remembered_approval_does_not_fabricate_an_id(tmp_path: Path) -> None:
+async def test_a_remembered_approval_does_not_suppress_an_escalation(tmp_path: Path) -> None:
     store = FakeStore()
     factory = FakeModelFactory({IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json())]})
     pause_manager = FakePauseManager(remembered=True)
@@ -1059,8 +1061,25 @@ async def test_a_remembered_approval_does_not_fabricate_an_id(tmp_path: Path) ->
     outcome = await orchestrator.execute(_task(), _context(tmp_path))
 
     assert outcome.status == "paused"
-    assert outcome.approval_id is None
-    assert "remembered approval" in (outcome.detail or "")
+    assert outcome.approval_id == APPROVAL_ID
+    assert "remembered" not in (outcome.detail or "")
+    assert pause_manager.requests[0][1].remember_suppressible is False
+
+
+def test_the_worktree_reader_refuses_a_stale_end_lineno(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("line1\nline2\n", encoding="utf-8")
+    symbol = SymbolEntry(
+        path="a.py",
+        qualname="f",
+        kind="function",
+        lineno=1,
+        end_lineno=10,
+        signature="def f()",
+        resolved_by="python",
+    )
+
+    with pytest.raises(ValueError, match="outside the file"):
+        WorktreeSymbolReader(tmp_path).read(symbol)
 
 
 async def test_dispose_is_idempotent(tmp_path: Path) -> None:

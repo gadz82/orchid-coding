@@ -129,7 +129,12 @@ class WorktreeSymbolReader:
         if not path.is_file():
             raise OSError(f"symbol path {symbol.path!r} is not a file in the worktree")
         lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-        if symbol.lineno < 1 or symbol.end_lineno < symbol.lineno or symbol.lineno > len(lines):
+        if (
+            symbol.lineno < 1
+            or symbol.end_lineno < symbol.lineno
+            or symbol.lineno > len(lines)
+            or symbol.end_lineno > len(lines)
+        ):
             raise ValueError(
                 f"symbol {symbol.qualname!r} in {symbol.path!r} has lines "
                 f"{symbol.lineno}-{symbol.end_lineno}, outside the file"
@@ -340,7 +345,7 @@ class CodingOrchestrator:
                             "edit_ceiling",
                             f"per-task edit ceiling reached: {edit_rounds} + {len(edits)} "
                             f"> {self._limits.max_edit_rounds_per_task}",
-                            kind="command",
+                            kind="edit",
                             verdict=last_verdict,
                             proposed=edits,
                             applied=tuple(applied),
@@ -553,6 +558,7 @@ class CodingOrchestrator:
                     summary=_clip(f"task {task.sequence} paused at {point}: {detail}", _SUMMARY_CHARS),
                     edits=tuple(proposed),
                     risk="high",
+                    remember_suppressible=False,
                 )
                 try:
                     outcome = await self._pause_manager.pause(run, request)
