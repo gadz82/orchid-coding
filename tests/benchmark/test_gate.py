@@ -715,3 +715,61 @@ async def test_a_dummy_trimpath_build_does_not_satisfy_the_real_check(tmp_path: 
     )
 
     assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_the_last_target_build_must_pass_trimpath(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_005": RecordedEdit(
+                file="scripts/build.sh",
+                symbol="GO111MODULE=off go build -o ./benchmark-app ./go/main.go",
+                kind="function",
+                op="replace",
+                new_text=(
+                    'OUT="${OUT:-./benchmark-app}"\n'
+                    'GO111MODULE=off go build -trimpath -o "$OUT" ./go/main.go\n'
+                    'GO111MODULE=off go build -o "$OUT" ./go/main.go\n'
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[4],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_alternate_trimpath_and_output_flag_forms_pass_the_real_check(
+    tmp_path: Path,
+) -> None:
+    correct = RecordedImplementer(
+        {
+            "task_005": RecordedEdit(
+                file="scripts/build.sh",
+                symbol="GO111MODULE=off go build -o ./benchmark-app ./go/main.go",
+                kind="function",
+                op="replace",
+                new_text=(
+                    'OUT="${OUT:-./benchmark-app}"\nGO111MODULE=off go build -trimpath=true -o="$OUT" ./go/main.go\n'
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=correct,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[4],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.to_dict()["tasks"][0]["passed"] is True

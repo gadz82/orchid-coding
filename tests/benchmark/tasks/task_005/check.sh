@@ -21,16 +21,22 @@ test -x "$out_dir/benchmark-app"
 output="$("$out_dir/benchmark-app")"
 test "$output" = "2500"
 awk -v target="$out_dir/benchmark-app" '
-    BEGIN { RS = "---\n"; FS = "\n"; ok = 0 }
+    BEGIN { RS = "---\n"; FS = "\n"; ok = 0; seen = 0 }
+    function normalise(value) { sub(/^\.\//, "", value); return value }
     {
         has_trim = 0
         out = ""
         for (i = 1; i <= NF; i++) {
-            if ($i == "-trimpath") has_trim = 1
-            if ($i == "-o") out = $(i + 1)
+            arg = $i
+            if (arg == "-trimpath" || arg == "-trimpath=true" || arg == "-trimpath=1") has_trim = 1
+            if (arg == "-o") out = $(i + 1)
+            else if (substr(arg, 1, 3) == "-o=") out = substr(arg, 4)
         }
-        if (has_trim && out == target) ok = 1
+        if (out != "" && normalise(out) == normalise(target)) {
+            seen = 1
+            ok = has_trim
+        }
     }
-    END { exit ok ? 0 : 1 }
+    END { exit (seen && ok) ? 0 : 1 }
 ' "$go_argv"
 rm -rf "$out_dir" "$wrapper_dir"
