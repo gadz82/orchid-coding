@@ -56,6 +56,7 @@ _DEFAULT_EXCLUDE: tuple[str, ...] = (
 )
 _COMMENT_PREFIXES = ("///", "//!", "//", "#", "/*", "*", "*/")
 _ATTRIBUTE_PREFIXES = ("@", "#[", "#!")
+_SHARP_DIRECTIVE = re.compile(r"^#(?:include|ifndef|define|endif|ifdef|pragma|if|else|elif|undef|error|warning)\b")
 _KEYWORDS = frozenset(
     {
         "if",
@@ -119,7 +120,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], SymbolKind], ...] = (
 )
 _GENERIC_FUNCTION = re.compile(
     r"^(?!(?:if|for|while|switch|catch|else|return|do|try|match|when|loop)\b)"
-    r"(?:[\w:<>\[\]\*&,\s]+\s+)([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?[;{]?\s*$"
+    r"(?:[\w:<>\[\]\*&,\s]+\s+)([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:[;{]|\{.*\})?\s*$"
 )
 _PY_FROM = re.compile(r"^from\s+([\w.]+)\s+import\b")
 _JS_FROM = re.compile(r"^import\s+.*?\s+from\s+[`\"]([^`\"]+)[`\"]")
@@ -128,7 +129,7 @@ _GO_IMPORT = re.compile(r"^import\s+[`\"]([^`\"]+)[`\"]")
 _USE_IMPORT = re.compile(r"^use\s+([\w:]+)")
 _REQUIRE_IMPORT = re.compile(r"require\s*\(\s*[`\"]([^`\"]+)[`\"]\s*\)")
 _INCLUDE = re.compile(r"^#include\s*[<\"]([^>\"]+)[>\"]")
-_GROUPED_IMPORT = re.compile(r"^[\"`]([^\"`]+)[\"`]")
+_GROUPED_IMPORT = re.compile(r"^(?:(?:[\w.]+|\_|\.)\s+)?[\"`]([^\"`]+)[\"`]")
 
 
 class SymbolCachePort(Protocol):
@@ -244,14 +245,19 @@ class FileEntry:
             raise TypeError("a cached file entry imports must be a sequence")
         if any(not isinstance(value, str) for value in imports_data):
             raise TypeError("a cached file entry has a non-string import")
-        symbols_data = data.get("symbols", ())
+        if "symbols" not in data:
+            raise ValueError("a cached file entry needs a symbols list")
+        symbols_data = data.get("symbols")
         if isinstance(symbols_data, (str, bytes)) or not isinstance(symbols_data, Sequence):
             raise TypeError("a cached file entry symbols must be a sequence")
         symbols: list[SymbolEntry] = []
         for symbol in symbols_data:
             if not isinstance(symbol, Mapping):
                 raise TypeError("a cached file entry has a non-mapping symbol")
-            symbols.append(SymbolEntry.from_payload(symbol))
+            parsed = SymbolEntry.from_payload(symbol)
+            if parsed.path != path:
+                raise ValueError("a cached symbol path does not match its file entry")
+            symbols.append(parsed)
         return cls(
             path=path,
             module_doc=module_doc,
@@ -607,6 +613,10 @@ def _match_definition(stripped: str) -> tuple[str, SymbolKind] | None:
 
 def _signature_from_line(stripped: str) -> str:
     line = stripped
+    if line.startswith(("def ", "async def ", "class ")):
+        colon = _top_level_colon(line)
+        if colon != -1:
+            return line[: colon + 1].rstrip()
     cut = line.find("{")
     if cut != -1:
         line = line[:cut].rstrip()
@@ -616,10 +626,6 @@ def _signature_from_line(stripped: str) -> str:
     cut = line.find(";")
     if cut != -1:
         line = line[:cut].rstrip()
-    if line.startswith(("def ", "async def ", "class ")):
-        colon = _top_level_colon(line)
-        if colon != -1:
-            return line[: colon + 1].rstrip()
     if line.startswith(("fun ", "def ")):
         equals = _top_level_equals(line)
         if equals != -1:
@@ -628,25 +634,34 @@ def _signature_from_line(stripped: str) -> str:
 
 
 def _top_level_colon(line: str) -> int:
-    depth = 0
-    for index, char in enumerate(line):
-        if char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth = max(0, depth - 1)
-        elif char == ":" and depth == 0:
-            return index
-    return -1
+    return _scan_top_level(line, ":")
 
 
 def _top_level_equals(line: str) -> int:
+    return _scan_top_level(line, "=")
+
+
+def _scan_top_level(line: str, target: str) -> int:
     depth = 0
+    quote: str | None = None
+    escaped = False
     for index, char in enumerate(line):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            continue
         if char in "([{":
             depth += 1
         elif char in ")]}":
             depth = max(0, depth - 1)
-        elif char == "=" and depth == 0:
+        elif char == target and depth == 0:
             return index
     return -1
 
@@ -719,7 +734,7 @@ def _module_doc(lines: Sequence[str]) -> str:
             if comments:
                 break
             continue
-        if stripped.startswith("#include"):
+        if _SHARP_DIRECTIVE.match(stripped):
             if comments:
                 break
             continue
@@ -738,7 +753,7 @@ def _doc_above(lines: Sequence[str], index: int) -> str:
         if not stripped or stripped.startswith(_ATTRIBUTE_PREFIXES):
             cursor -= 1
             continue
-        if stripped.startswith("#include"):
+        if _SHARP_DIRECTIVE.match(stripped):
             break
         if _is_comment(stripped):
             comments.append(_clean_comment(stripped))
@@ -753,11 +768,14 @@ def _is_comment(stripped: str) -> bool:
 
 
 def _clean_comment(stripped: str) -> str:
-    value = stripped
+    value = stripped.strip()
+    if value in {"*/", "/"}:
+        return ""
     for prefix in _COMMENT_PREFIXES:
         if value.startswith(prefix):
             value = value[len(prefix) :]
             break
+    value = value.removesuffix("*/").strip()
     return value.lstrip("*").strip()
 
 

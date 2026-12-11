@@ -212,6 +212,64 @@ async def test_c_block_comments_and_includes_are_parsed(tmp_path: Path) -> None:
     assert entry.symbols[0].doc_first_line == "Adds numbers."
 
 
+async def test_a_one_line_c_definition_is_mapped_without_its_body(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "c/one.c", "int add(int a, int b) { return a + b; }\n")
+
+    entry = _entry(await RepoMapBuilder(root).build(), "c/one.c")
+
+    assert entry.symbols[0].signature == "int add(int a, int b)"
+    assert "return" not in entry.symbols[0].signature
+
+
+async def test_c_header_guards_do_not_pollute_docs(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root,
+        "c/guard.h",
+        "#ifndef GUARD_H\n#define GUARD_H\n/** Adds numbers. */\nint add(int a, int b) { return a + b; }\n#endif\n",
+    )
+
+    entry = _entry(await RepoMapBuilder(root).build(), "c/guard.h")
+
+    assert "ifndef" not in entry.module_doc
+    assert "define" not in entry.module_doc
+    assert entry.symbols[0].doc_first_line == "Adds numbers."
+
+
+async def test_go_grouped_imports_with_aliases_are_parsed(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root,
+        "go/imports.go",
+        'package main\n\nimport (\n    "fmt"\n    _ "embed"\n    alias "os"\n)\n\nfunc Add() {}\n',
+    )
+
+    entry = _entry(await RepoMapBuilder(root).build(), "go/imports.go")
+
+    assert entry.imports == ("embed", "fmt", "os")
+
+
+async def test_python_lexical_fallback_keeps_annotations_and_strings(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(
+        root,
+        "defs.py",
+        "def a(x: dict[str, int] = {}) -> None: pass\n"
+        "def b(x={1: 2}): pass\n"
+        "def c() -> 'a:b': pass\n\n"
+        "def broken(:\n    pass\n",
+    )
+
+    entry = _entry(await RepoMapBuilder(root).build(), "defs.py")
+
+    signatures = {symbol.qualname: symbol.signature for symbol in entry.symbols}
+    assert signatures["a"] == "def a(x: dict[str, int] = {}) -> None:"
+    assert signatures["b"] == "def b(x={1: 2}):"
+    assert signatures["c"] == "def c() -> 'a:b':"
+    assert all("pass" not in signature for signature in signatures.values())
+
+
 async def test_python_definitions_under_control_flow_and_decorators_are_mapped(
     tmp_path: Path,
 ) -> None:
@@ -415,6 +473,19 @@ async def test_a_corrupt_cache_row_is_a_miss_and_rebuilds(tmp_path: Path, store:
         connection.execute(
             "UPDATE coding_symbol_cache SET symbols = ?",
             ('{"path":"src/app.py","symbols":["x"],"resolved_by":"text"}',),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    builder.parsed.clear()
+    await builder.build(cache=cache)
+    assert builder.parsed == ["src/app.py"]
+
+    connection = sqlite3.connect(store.path)
+    try:
+        connection.execute(
+            "UPDATE coding_symbol_cache SET symbols = ?",
+            ('{"path":"src/app.py","resolved_by":"text"}',),
         )
         connection.commit()
     finally:
