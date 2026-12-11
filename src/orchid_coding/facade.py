@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, Self
 
-from orchid_ai.config import load_config
+from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
 from .agents.roles import CodingRoles, resolve_roles
@@ -275,6 +275,7 @@ class OrchidCodingAgent:
         store: OrchidCodingStore | None = None,
         sandbox: OrchidSandbox | None = None,
         signal_emitter: SignalEmitter | None = None,
+        home: str | Path | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -283,16 +284,13 @@ class OrchidCodingAgent:
         """
 
         try:
-            loaded = load_coding_config(path, repository=repository)
+            loaded = load_coding_config(path, repository=repository, home=home)
             if not loaded.config.enabled:
                 raise CodingFacadeError(
                     "config_invalid",
                     "coding.enabled is false; enable the coding block before starting a run",
                 )
-            agents_path = Path(path) if path is not None else loaded.source_path
-            if agents_path is None:
-                raise CodingFacadeError("config_invalid", "no agents configuration was found for the coding roles")
-            agents = load_config(agents_path)
+            agents = OrchidAgentsConfig.model_validate(dict(loaded.merged_document))
             roles = resolve_roles(loaded.config, agents.agents)
             policy = None
             if loaded.config.quota.models:

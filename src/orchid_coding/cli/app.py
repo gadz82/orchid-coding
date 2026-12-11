@@ -27,6 +27,7 @@ from ..config.loader import CodingConfigError, LoadedCodingConfig, load_coding_c
 from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..facade import OrchidCodingAgent, exit_code_for
 from ..host.policy import HostToolPolicy
+from ..quota.ledger import QuotaLedger
 from ..run.pause import CodingApprovalDecision
 from ..run.session import CodingRunResult
 from ..run.task import CodingTaskSpec
@@ -73,29 +74,29 @@ def _quota_rows(loaded: LoadedCodingConfig, window: str) -> list[dict[str, Any]]
         store = OrchidSQLiteCodingStore(config.store.path)
         await store.open()
         try:
-            windows = await store.usage_windows()
+            ledger = QuotaLedger(
+                store,
+                models=config.quota.models,
+                windows=tuple(config.quota.windows),
+                on_exhausted=config.quota.on_exhausted,
+            )
+            usage = await ledger.usage()
         finally:
             await store.close()
-        rows: list[dict[str, Any]] = []
-        for usage in windows:
-            kind, _, _ = usage.window_key.partition(":")
-            if kind != window:
-                continue
-            model_config = config.quota.models.get(usage.model)
-            limit = model_config.limits.get(window) if model_config is not None else None
-            used = usage.prompt_tokens + usage.completion_tokens
-            rows.append(
-                {
-                    "model": usage.model,
-                    "role": usage.role,
-                    "window": kind,
-                    "used_tokens": used,
-                    "limit": limit,
-                    "remaining": max(0, limit - used) if limit is not None else None,
-                    "calls": usage.calls,
-                    "estimated": usage.estimated,
-                }
-            )
+        rows = [
+            {
+                "model": state.model,
+                "role": "all",
+                "window": state.kind,
+                "used_tokens": state.used_tokens,
+                "limit": state.limit,
+                "remaining": state.remaining_tokens,
+                "calls": state.calls,
+                "estimated": state.estimated,
+            }
+            for state in usage
+            if state.kind == window
+        ]
         return sorted(rows, key=lambda row: (row["model"], row["role"]))
 
     return asyncio.run(read())

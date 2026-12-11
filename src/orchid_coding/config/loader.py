@@ -12,7 +12,7 @@ model and optional fallback model must be a key in the model-id-keyed
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,7 @@ class LoadedCodingConfig:
     source_path: Path | None
     layers: tuple[ConfigLayer, ...]
     warnings: tuple[str, ...] = ()
+    merged_document: Mapping[str, Any] = field(default_factory=dict)
 
     def resolution_lines(self) -> tuple[str, ...]:
         lines = ["coding configuration"]
@@ -240,7 +241,11 @@ def load_coding_config(
         for layer in layers
     ]
     return LoadedCodingConfig(
-        config=config, source_path=source_path, layers=tuple(resolved_layers), warnings=tuple(warnings)
+        config=config,
+        source_path=source_path,
+        layers=tuple(resolved_layers),
+        warnings=tuple(warnings),
+        merged_document=dict(merged_document),
     )
 
 

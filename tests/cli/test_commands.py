@@ -8,6 +8,7 @@ is replaced, and the test asserts which instances were created and disposed.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -22,7 +23,7 @@ from typer.testing import CliRunner
 
 import orchid_coding.facade as facade_module
 from orchid_coding.cli.app import CliSurfaces, build_app
-from orchid_coding.config.loader import LoadedCodingConfig
+from orchid_coding.config.loader import LoadedCodingConfig, load_coding_config
 from orchid_coding.config.schema import (
     CodingConfig,
     RoleConfig,
@@ -31,7 +32,7 @@ from orchid_coding.config.schema import (
 )
 from orchid_coding.edit.ir import SymbolEdit
 from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
-from orchid_coding.quota import QuotaBudgetCounter
+from orchid_coding.quota import QuotaBudgetCounter, QuotaLedger
 from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalRequest
 from orchid_coding.run.session import CodingRunResult
 from orchid_coding.run.task import CodingTaskSpec, RunTask, TaskOutcome
@@ -1213,3 +1214,141 @@ async def test_resume_after_a_pause_builds_a_fresh_sandbox_and_orchestrator(
     assert [orchestrator.disposed for orchestrator in FakeOrchestrator.instances] == [1, 1]
     assert FakeGit.instances[0].loaded == [paused.run_id]
     await facade.close()
+
+
+# ── Layered configuration and real quota surface ─────────────────────────
+
+
+_LAYERED_AGENTS = """
+defaults:
+  llm:
+    model: openai/test
+agents:
+  planner:
+    description: "Plan the task."
+    prompt: "Plan."
+    llm: {model: openai/test}
+  implementer:
+    description: "Implement the task."
+    prompt: "Implement."
+    llm: {model: openai/test}
+  verifier:
+    description: "Verify the task."
+    prompt: "Verify."
+    llm: {model: openai/test}
+coding:
+  roles:
+    planner: {agent: planner}
+    implementer: {agent: implementer}
+    verifier: {agent: verifier}
+  store:
+    path: {store}
+"""
+
+
+def test_a_layered_configuration_keeps_the_user_agent_definitions(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / "home"
+    user_dir = home / ".orchid" / "coding"
+    user_dir.mkdir(parents=True)
+    (repo / ".orchid-coding.yaml").write_text("coding:\n  workspace:\n    base_ref: main\n", encoding="utf-8")
+    (user_dir / "agents.yaml").write_text(
+        _LAYERED_AGENTS.replace("{store}", str(tmp_path / "coding.db")), encoding="utf-8"
+    )
+
+    agent = OrchidCodingAgent.from_config_path(
+        None,
+        repository=repo,
+        home=home,
+        store=OrchidSQLiteCodingStore(tmp_path / "facade.db"),
+    )
+
+    assert agent.roles.planner.agent == "planner"
+    assert agent.roles.implementer.agent == "implementer"
+    assert agent.roles.verifier.agent == "verifier"
+
+
+_QUOTA_CONFIG = """
+defaults:
+  llm:
+    model: openai/test
+agents:
+  planner:
+    description: "Plan the task."
+    prompt: "Plan."
+  implementer:
+    description: "Implement the task."
+    prompt: "Implement."
+  verifier:
+    description: "Verify the task."
+    prompt: "Verify."
+coding:
+  roles:
+    planner: {agent: planner}
+    implementer: {agent: implementer}
+    verifier: {agent: verifier}
+  quota:
+    windows: [5h, week, month]
+    models:
+      openai/test:
+        role: bulk
+        limits: {5h: 1000, week: 2000, month: 5000}
+  store:
+    path: {store}
+"""
+
+
+def test_the_quota_surface_aggregates_real_usage_rows(tmp_path: Path) -> None:
+    config_path = tmp_path / "coding.yaml"
+    config_path.write_text(_QUOTA_CONFIG.replace("{store}", str(tmp_path / "quota.db")), encoding="utf-8")
+    loaded = load_coding_config(config_path)
+
+    async def seed() -> None:
+        store = OrchidSQLiteCodingStore(loaded.config.store.path)
+        await store.open()
+        try:
+            stamp = datetime.now(UTC).isoformat()
+            await store.create_run(
+                CodingRun(
+                    id="run-1",
+                    goal="Add pagination",
+                    status="completed",
+                    workspace_path="/tmp/run-1",
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+            )
+            ledger = QuotaLedger(
+                store,
+                models=loaded.config.quota.models,
+                windows=tuple(loaded.config.quota.windows),
+                on_exhausted=loaded.config.quota.on_exhausted,
+            )
+            await ledger.record(
+                run_id="run-1",
+                agent="implementer",
+                role="implementer",
+                model="openai/test",
+                prompt_tokens=100,
+                completion_tokens=50,
+            )
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+
+    rows = CliSurfaces().quota(loaded, "5h")
+
+    assert rows == [
+        {
+            "model": "openai/test",
+            "role": "all",
+            "window": "5h",
+            "used_tokens": 150,
+            "limit": 1000,
+            "remaining": 850,
+            "calls": 1,
+            "estimated": False,
+        }
+    ]
