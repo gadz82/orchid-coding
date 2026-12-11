@@ -20,6 +20,7 @@ from tests.benchmark.harness import (
     BenchmarkReport,
     SandboxFactory,
     TaskReport,
+    docker_sandbox,
     evaluate_gate,
     run_benchmark,
 )
@@ -353,3 +354,81 @@ def test_task_request_is_the_only_model_context() -> None:
     assert "def total():\n    return 0\n" in model.prompts[0]
     assert edit.anchor.file == "app.py"
     assert edit.new_text == "def total():\n    return 1\n"
+
+
+# ── Real target enforcement and real Docker checks ───────────────────────
+
+
+async def test_a_wrong_target_anchor_is_rejected_before_the_sandbox(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_001": RecordedEdit(
+                file="app.py",
+                symbol="format_total",
+                kind="function",
+                op="replace",
+                new_text="def format_total(items):\n    return 'wrong'\n",
+            )
+        }
+    )
+
+    def forbidden_sandbox(_workspace: OrchidWorkspace, _config: SandboxConfig) -> OrchidSandbox:
+        raise AssertionError("a target-mismatched edit must fail before the sandbox runs")
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=forbidden_sandbox,
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    attempts = report.to_dict()["tasks"][0]["attempts"]
+    assert all(attempt["error_code"] == "target_mismatch" for attempt in attempts)
+    assert report.first_attempt == 0
+    assert evaluate_gate(report).passed is False
+
+
+@pytest.mark.integration
+async def test_the_recorded_gate_passes_the_real_docker_checks(tmp_path: Path) -> None:
+    report = await run_benchmark(
+        implementer=RecordedImplementer.recorded(),
+        sandbox_factory=docker_sandbox,
+        workspace_root=tmp_path / "runs",
+    )
+
+    payload = report.to_dict()
+    assert payload["first_attempt"] == 5
+    assert payload["within_three"] == 5
+    assert payload["escaped_edits"] == 0
+    assert evaluate_gate(report).passed is True
+
+
+@pytest.mark.integration
+async def test_a_behaviorally_wrong_edit_fails_the_real_check(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_001": RecordedEdit(
+                file="app.py",
+                symbol="total",
+                kind="function",
+                op="replace",
+                new_text=(
+                    "def total(items: list[LineItem]) -> int:\n"
+                    "    return sum(item.subtotal() + item.subtotal() // 10 for item in items)\n"
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    task = report.to_dict()["tasks"][0]
+    assert task["passed"] is False
+    assert task["attempts"][0]["exit_code"] != 0
+    assert report.first_attempt == 0

@@ -458,6 +458,31 @@ async def _run_task(
                 )
                 continue
 
+            no_op_recheck = edit.anchor.kind == "module" and edit.new_text == request.file_body
+            if edit.anchor.file != task.target_file:
+                escaped_edits += 1
+                attempts.append(
+                    AttemptReport(
+                        number=number,
+                        applied=False,
+                        error_code=OUT_OF_SCOPE_PATH,
+                        error_detail=f"edit targets {edit.anchor.file!r}, not {task.target_file!r}",
+                        duration_ms=_elapsed_ms(attempt_started, clock()),
+                    )
+                )
+                continue
+            if not no_op_recheck and (edit.anchor.symbol != task.target_symbol or edit.anchor.kind != task.target_kind):
+                attempts.append(
+                    AttemptReport(
+                        number=number,
+                        applied=False,
+                        error_code="target_mismatch",
+                        error_detail=(f"expected {task.target_file}:{task.target_symbol} ({task.target_kind})"),
+                        duration_ms=_elapsed_ms(attempt_started, clock()),
+                    )
+                )
+                continue
+
             result = applier.apply(edit)
             if not result.ok:
                 if result.error_code == OUT_OF_SCOPE_PATH:

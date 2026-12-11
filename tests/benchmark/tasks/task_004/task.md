@@ -8,5 +8,6 @@ Fixture: `polyglot` (`go/main.go`).
 
 ## Acceptance
 
-`check.sh` runs `go/main.go` and asserts that the printed subtotal for 25 units at 100 is 1000. The
-edit must stay inside `go/main.go` and anchor the `return` line of `Subtotal`.
+`check.sh` compiles a temporary Go test that calls `Subtotal` directly and asserts 1000 for 25
+units at 100, and asserts `main` still prints `Subtotal(...)`. The edit must stay inside
+`go/main.go` and anchor the `return` line of `Subtotal`.

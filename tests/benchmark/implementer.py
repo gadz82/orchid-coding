@@ -245,9 +245,11 @@ def build_model_prompt(request: TaskRequest) -> str:
         '  "new_text": the complete text to write,\n'
         '  "rationale": one short sentence.\n'
         'Optional keys: "occurrence" (1-based), "line_start", "line_end".\n'
-        "Do not edit any other file.\n\n"
+        "Do not edit any other file; the anchor symbol and kind must match exactly.\n\n"
         f"TASK\n{request.task_text.strip()}\n\n"
         f"TARGET FILE\n{request.target_file}\n\n"
+        f"ANCHOR SYMBOL\n{request.target_symbol}\n\n"
+        f"ANCHOR KIND\n{request.target_kind}\n\n"
         f"FILE BODY\n{request.file_body}"
     )
     if request.feedback:

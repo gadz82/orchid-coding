@@ -9,5 +9,6 @@ rounding down.
 
 ## Acceptance
 
-`check.sh` imports `app` and asserts that two items at 1000 cents each total 2200, and that an empty
-order totals 0. The edit must stay inside `app.py` and anchor the existing `total` function.
+`check.sh` imports `app` and asserts that two 15-cent items total 33 (a per-item fee would
+produce 32, so the fee must be on the summed subtotal), and that an empty order totals 0. The edit
+must stay inside `app.py` and anchor the existing `total` function.

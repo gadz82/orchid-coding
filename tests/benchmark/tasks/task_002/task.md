@@ -10,4 +10,5 @@ percent, rounding down. Keep the method inside `LineItem`, before `subtotal`.
 ## Acceptance
 
 `check.sh` builds `LineItem("a", 1000, 2)` and asserts `discounted(10) == 1800` and
-`discounted(0) == 2000`. The edit must stay inside `app.py`.
+`discounted(0) == 2000`, and asserts the source defines `discounted` before `subtotal`. The edit
+must stay inside `app.py`.

@@ -4,6 +4,7 @@ set -eu
 python - <<'PY'
 from app import LineItem, total
 
-assert total([LineItem("a", 1000, 2)]) == 2200
+# Non-uniform line totals distinguish a fee on the sum from a per-item fee.
+assert total([LineItem("a", 15, 1), LineItem("b", 15, 1)]) == 33
 assert total([]) == 0
 PY
