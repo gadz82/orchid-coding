@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from orchid_coding.store import CodingRun
 from orchid_coding.workspace import (
     OrchidWorkspace,
     WorkspaceDirtyError,
@@ -158,6 +159,86 @@ def test_create_uses_the_configured_branch_prefix(git: WorkspaceGit, worktree_ro
     workspace = manager.create(RUN_ID)
 
     assert workspace.branch == "runs/run-1"
+
+
+def _run_record(workspace: OrchidWorkspace, **overrides: object) -> CodingRun:
+    values: dict[str, object] = {
+        "id": workspace.run_id,
+        "goal": "Add pagination",
+        "status": "paused",
+        "workspace_path": str(workspace.root),
+        "created_at": "2026-12-11T09:00:00+00:00",
+        "updated_at": "2026-12-11T09:00:00+00:00",
+        "base_ref": workspace.base_ref,
+        "base_sha": workspace.base_sha,
+        "branch": workspace.branch,
+    }
+    values.update(overrides)
+    return CodingRun(**values)  # type: ignore[arg-type]
+
+
+def test_load_reattaches_to_the_recorded_worktree(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    (workspace.root / "src" / "app.py").write_text("value = 2\n", encoding="utf-8")
+
+    loaded = git.load(_run_record(workspace))
+
+    assert loaded == workspace
+    assert git.status(loaded)[0].path == "src/app.py"
+    assert git.head_sha(loaded) == _git(loaded.root, "rev-parse", "HEAD").strip()
+
+
+def test_load_refuses_a_missing_worktree(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    shutil.rmtree(workspace.root)
+
+    with pytest.raises(WorkspaceLostError) as caught:
+        git.load(_run_record(workspace))
+
+    assert caught.value.code == "workspace_lost"
+
+
+def test_load_refuses_an_unregistered_directory(git: WorkspaceGit, worktree_root: Path) -> None:
+    workspace = git.create(RUN_ID)
+    unregistered = worktree_root / "run-2"
+    unregistered.mkdir()
+
+    with pytest.raises(WorkspaceLostError) as caught:
+        git.load(_run_record(workspace, id="run-2", workspace_path=str(unregistered), branch="orchid-coding/run-2"))
+
+    assert caught.value.code == "workspace_lost"
+
+
+def test_load_refuses_a_worktree_checked_out_on_another_branch(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    _git(workspace.root, "checkout", "-b", "operator/elsewhere")
+
+    with pytest.raises(WorkspaceLostError) as caught:
+        git.load(_run_record(workspace))
+
+    assert caught.value.code == "workspace_lost"
+    assert "recorded branch" in str(caught.value)
+
+
+def test_head_sha_tracks_commits_in_the_run_worktree(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    assert git.head_sha(workspace) == workspace.base_sha
+
+    (workspace.root / "src" / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _commit_all(workspace.root, "change")
+
+    assert git.head_sha(workspace) == _git(workspace.root, "rev-parse", "HEAD").strip()
+    assert git.head_sha(workspace) != workspace.base_sha
+
+
+def test_head_sha_refuses_a_missing_worktree(git: WorkspaceGit) -> None:
+    workspace = git.create(RUN_ID)
+    shutil.rmtree(workspace.root)
+
+    with pytest.raises(WorkspaceLostError) as caught:
+        git.head_sha(workspace)
+
+    assert caught.value.code == "workspace_lost"
 
 
 def test_create_refuses_an_existing_worktree_or_branch(git: WorkspaceGit, repository: Path) -> None:

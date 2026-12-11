@@ -20,9 +20,12 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from .workspace import OrchidWorkspace
+
+if TYPE_CHECKING:
+    from ..store.base import CodingRun
 
 __all__ = [
     "DEFAULT_BRANCH_PREFIX",
@@ -118,9 +121,10 @@ class WorkspaceLostError(WorkspaceError):
 
     code: ClassVar[str] = "workspace_lost"
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, reason: str | None = None) -> None:
         self.root = Path(root)
-        super().__init__(f"workspace worktree {self.root} is missing or no longer registered")
+        detail = reason or "is missing or no longer registered"
+        super().__init__(f"workspace worktree {self.root} {detail}")
 
 
 class WorkspaceHasChildrenError(WorkspaceError):
@@ -314,6 +318,59 @@ class WorkspaceGit:
                 raise WorkspaceGitError(f"create failed for {root}: {exc}; cleanup failed: {cleanup_error}") from exc
             raise
         return workspace
+
+    def load(self, run: CodingRun) -> OrchidWorkspace:
+        """Re-attach to the worktree a previous attempt recorded.
+
+        The run row is the only trusted description of the worktree: the path
+        must still be registered under this adapter's worktree root, its
+        ``.git`` link must point at the registered admin directory and the
+        recorded branch must still be checked out. A missing or repurposed
+        worktree raises ``workspace_lost``; silently recreating it would run
+        edits against a tree the operator never reviewed.
+        """
+
+        if not run.workspace_path:
+            raise WorkspaceInvalidError(f"run {run.id!r} has no recorded workspace path")
+        root = _absolute(Path(run.workspace_path))
+        try:
+            repository = self._require_repository()
+        except WorkspaceNotGitError as exc:
+            raise WorkspaceLostError(root, reason="is gone together with its target repository") from exc
+        branch = run.branch or self.branch_for(run.id)
+        workspace = OrchidWorkspace(
+            root=root,
+            repository=repository,
+            base_ref=run.base_ref or self.base_ref,
+            base_sha=run.base_sha or "",
+            branch=branch,
+            run_id=run.id,
+        )
+        context = self._prepare_workspace(workspace)
+        self._require_checked_out_branch(context, branch)
+        return workspace
+
+    def head_sha(self, workspace: OrchidWorkspace) -> str:
+        """Return the commit the worktree currently has checked out.
+
+        The read uses the same hardened plumbing as ``status`` and ``diff``:
+        untrusted filters are overridden, hooks and fsmonitor are disabled, and
+        the admin directory comes from the registered worktree metadata rather
+        than from the worktree's own ``.git`` link.
+        """
+
+        context = self._prepare_workspace(workspace)
+        completed = self._run(
+            ("rev-parse", "--verify", "HEAD"),
+            cwd=context.root,
+            overrides=context.filter_overrides,
+            git_dir=context.admin_dir,
+            work_tree=context.root,
+        )
+        value = completed.stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40,64}", value):
+            raise WorkspaceGitError(f"git reported an invalid HEAD for {context.root}: {value!r}")
+        return value
 
     def status(self, workspace: OrchidWorkspace, *, include_ignored: bool = False) -> tuple[WorkspaceStatusEntry, ...]:
         """List changed paths, including untracked files and optionally ignored paths."""
@@ -532,6 +589,21 @@ class WorkspaceGit:
         )
         if completed.returncode != 0:
             raise WorkspaceInvalidError(f"branch {branch!r} is not a valid git branch name")
+
+    def _require_checked_out_branch(self, context: _WorkspaceContext, expected: str) -> None:
+        completed = self._run(
+            ("rev-parse", "--abbrev-ref", "HEAD"),
+            cwd=context.root,
+            overrides=context.filter_overrides,
+            git_dir=context.admin_dir,
+            work_tree=context.root,
+        )
+        actual = completed.stdout.strip()
+        if actual != expected:
+            raise WorkspaceLostError(
+                context.root,
+                reason=f"is checked out on {actual!r}, not the recorded branch {expected!r}",
+            )
 
     def _safe_revision(self, value: str, label: str) -> str:
         if not value or value.startswith("-") or any(character.isspace() or character == "\0" for character in value):
