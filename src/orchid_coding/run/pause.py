@@ -342,10 +342,16 @@ class PauseManager:
                 f"approval {approval.id!r} was already decided {approval.decision!r}, not {decision.decision!r}"
             )
         corrected = tuple(_edit_from_mapping(edit) for edit in approval.edits)
+        stored = CodingApprovalDecision(
+            decision=approval.decision,  # type: ignore[arg-type]
+            feedback=approval.feedback or "",
+            edits=corrected,
+            remember=approval.remember,
+        )
         return DecisionOutcome(
             status="already_decided",
             approval=approval,
-            decision=replace(decision, edits=corrected),
+            decision=stored,
             edits=corrected,
         )
 
@@ -357,7 +363,17 @@ class PauseManager:
         if decision.decision != "edit":
             return ()
         request = _request_from_approval(approval)
-        corrected = tuple(self._resolver.rederive(request, decision))
+        resolved = self._resolver.rederive(request, decision)
+        if resolved is None:
+            raise ApprovalInvalidError("the edit resolver returned no edits")
+        if isinstance(resolved, SymbolEdit):
+            raise ApprovalInvalidError("the edit resolver must return a sequence of SymbolEdit, not a single edit")
+        try:
+            corrected = tuple(resolved)
+        except TypeError as exc:
+            raise ApprovalInvalidError(
+                f"the edit resolver returned {type(resolved).__name__}, expected a sequence"
+            ) from exc
         if not corrected:
             raise ApprovalInvalidError("an edit decision needs at least one corrected edit")
         for edit in corrected:

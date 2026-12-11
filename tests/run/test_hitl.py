@@ -162,6 +162,17 @@ class FakeEditResolver:
         return self.corrected
 
 
+class SingleEditResolver:
+    """A resolver that violates the sequence contract."""
+
+    def rederive(
+        self,
+        request: CodingApprovalRequest,
+        decision: CodingApprovalDecision,
+    ) -> SymbolEdit:
+        return _edit()
+
+
 @pytest_asyncio.fixture
 async def store(tmp_path: Path) -> Any:
     coding_store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
@@ -321,6 +332,52 @@ async def test_approve_is_idempotent_and_resumes_once(store: OrchidSQLiteCodingS
     assert resumer.calls == [None]
 
 
+async def test_the_idempotent_decision_reports_the_stored_decision(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    outcome = await manager.pause(run, _request(kind="command"))
+    assert outcome.approval is not None
+    await manager.decide(
+        run.id,
+        outcome.approval.id,
+        CodingApprovalDecision(decision="reject", feedback="first", remember=True),
+    )
+
+    second = await manager.decide(
+        run.id,
+        outcome.approval.id,
+        CodingApprovalDecision(decision="reject", feedback="second", remember=False),
+    )
+
+    assert second.status == "already_decided"
+    assert second.decision.feedback == "first"
+    assert second.decision.remember is True
+    approvals = await store.list_approvals(run.id)
+    assert approvals[0].feedback == "first"
+    assert approvals[0].remember is True
+
+
+async def test_reject_with_remember_does_not_suppress_the_next_request(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    first = await manager.pause(run, _request(kind="command"))
+    assert first.approval is not None
+    await manager.decide(
+        run.id,
+        first.approval.id,
+        CodingApprovalDecision(decision="reject", remember=True),
+    )
+
+    second = await manager.pause(run, _request(kind="command"))
+
+    assert second.required is True
+    assert len(await store.list_approvals(run.id)) == 2
+
+
 async def test_a_different_second_decision_conflicts(store: OrchidSQLiteCodingStore) -> None:
     run = await _seed_run(store)
     manager = PauseManager(store, clock=FakeClock())
@@ -370,19 +427,77 @@ async def test_an_edit_decision_rederives_and_journals_human_edits(
 
     assert decision.status == "decided"
     assert decision.edits == (corrected,)
-    assert resolver.calls
+    assert len(resolver.calls) == 1
+    called_request, called_decision = resolver.calls[0]
+    assert called_request.summary == "Change the pagination helper"
+    assert called_decision.decision == "edit"
     approvals = await store.list_approvals(run.id)
     assert approvals[0].decision == "edit"
     assert approvals[0].edits[0]["author"] == "human"
     assert approvals[0].edits[0]["new_text"] == corrected.new_text
 
 
+async def test_an_edit_resolver_returning_a_single_edit_is_invalid(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock(), resolver=SingleEditResolver())
+    outcome = await manager.pause(run, _request(kind="edit"))
+    assert outcome.approval is not None
+
+    with pytest.raises(ApprovalInvalidError, match="single edit"):
+        await manager.decide(
+            run.id,
+            outcome.approval.id,
+            CodingApprovalDecision(decision="edit", edits=(_edit(),)),
+        )
+
+
 async def test_an_edit_decision_without_edits_is_rejected(store: OrchidSQLiteCodingStore) -> None:
     run = await _seed_run(store)
     manager = PauseManager(store, clock=FakeClock())
+    outcome = await manager.pause(run, _request(kind="edit"))
+    assert outcome.approval is not None
 
     with pytest.raises(ApprovalInvalidError, match="at least one corrected edit"):
-        await manager.decide(run.id, "missing", CodingApprovalDecision(decision="edit"))
+        await manager.decide(run.id, outcome.approval.id, CodingApprovalDecision(decision="edit"))
+
+
+async def test_a_non_edit_decision_cannot_carry_edits(store: OrchidSQLiteCodingStore) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    outcome = await manager.pause(run, _request(kind="command"))
+    assert outcome.approval is not None
+
+    with pytest.raises(ApprovalInvalidError, match="only an edit decision"):
+        await manager.decide(
+            run.id,
+            outcome.approval.id,
+            CodingApprovalDecision(decision="approve", edits=(_edit(),)),
+        )
+
+
+async def test_a_different_task_of_the_same_kind_conflicts(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    await manager.pause(run, _request(kind="command", task_id="task-1"))
+
+    with pytest.raises(ApprovalConflictError, match="another approval is pending"):
+        await manager.pause(run, _request(kind="command", task_id="task-2"))
+
+
+async def test_a_decision_for_another_run_is_not_found(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    outcome = await manager.pause(run, _request(kind="command"))
+    assert outcome.approval is not None
+
+    with pytest.raises(ApprovalNotFoundError):
+        await manager.decide("other-run", outcome.approval.id, CodingApprovalDecision(decision="approve"))
 
 
 async def test_an_unknown_approval_is_not_found(store: OrchidSQLiteCodingStore) -> None:
