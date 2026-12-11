@@ -1,0 +1,572 @@
+"""``orchid coding`` commands over the in-process facade.
+
+The Typer app is built by :func:`build_app` so tests and embedders can inject a
+fake facade and fake read-only surfaces without Docker, a model or a coding
+database. The host ``orchid-cli`` discovers the module-level ``app`` through the
+``orchid_cli.commands`` entry point; this module imports neither the host CLI nor
+the HTTP API.
+
+Exit codes follow contracts §8: ``0`` success, ``1`` internal, ``2``
+validation/config, ``3`` failed/partial/conflict, ``4`` timeout/deadline, ``5``
+not found. Machine output is written with :func:`typer.echo` and contains no Rich
+markup; ``--json`` is plain JSON.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+
+from ..config.loader import CodingConfigError, LoadedCodingConfig, load_coding_config
+from ..edit.ir import SymbolAnchor, SymbolEdit
+from ..facade import OrchidCodingAgent, exit_code_for
+from ..host.policy import HostToolPolicy
+from ..run.pause import CodingApprovalDecision
+from ..run.session import CodingRunResult
+from ..run.task import CodingTaskSpec
+from ..store.sqlite import OrchidSQLiteCodingStore
+from ..symbols.repo_map import RepoMapBuilder
+
+__all__ = ["app", "build_app"]
+
+FacadeFactory = Callable[[str | None, Path | None], Any]
+
+
+def _load_cli_config(config: str | None, repository: Path | None) -> LoadedCodingConfig:
+    return load_coding_config(config, repository=repository)
+
+
+def _default_facade(config: str | None, repository: Path | None) -> OrchidCodingAgent:
+    return OrchidCodingAgent.from_config_path(config, repository=repository)
+
+
+def _repo_map_text(loaded: LoadedCodingConfig, budget: int | None) -> str:
+    config = loaded.config
+    token_budget = budget or int(config.context.total_tokens * config.context.shares.repo_map)
+    try:
+        builder = RepoMapBuilder(
+            config.workspace.repository,
+            include=config.target.include,
+            exclude=config.target.exclude,
+        )
+    except (OSError, ValueError) as exc:
+        raise CodingConfigError(f"cannot read the repository map: {exc}") from exc
+    try:
+        repo_map = asyncio.run(builder.build(cache=None))
+    except (OSError, ValueError) as exc:
+        raise CodingConfigError(f"cannot read the repository map: {exc}") from exc
+    return repo_map.render(token_budget=token_budget)
+
+
+def _quota_rows(loaded: LoadedCodingConfig, window: str) -> list[dict[str, Any]]:
+    config = loaded.config
+    if not config.quota.models or not config.store.path.exists():
+        return []
+
+    async def read() -> list[dict[str, Any]]:
+        store = OrchidSQLiteCodingStore(config.store.path)
+        await store.open()
+        try:
+            windows = await store.usage_windows()
+        finally:
+            await store.close()
+        rows: list[dict[str, Any]] = []
+        for usage in windows:
+            kind, _, _ = usage.window_key.partition(":")
+            if kind != window:
+                continue
+            model_config = config.quota.models.get(usage.model)
+            limit = model_config.limits.get(window) if model_config is not None else None
+            used = usage.prompt_tokens + usage.completion_tokens
+            rows.append(
+                {
+                    "model": usage.model,
+                    "role": usage.role,
+                    "window": kind,
+                    "used_tokens": used,
+                    "limit": limit,
+                    "remaining": max(0, limit - used) if limit is not None else None,
+                    "calls": usage.calls,
+                    "estimated": usage.estimated,
+                }
+            )
+        return sorted(rows, key=lambda row: (row["model"], row["role"]))
+
+    return asyncio.run(read())
+
+
+def _host_tool_rows(loaded: LoadedCodingConfig) -> list[dict[str, Any]]:
+    policy = HostToolPolicy.from_config(loaded.config)
+    disabled = {item.name: item for item in policy.disabled}
+    rows: list[dict[str, Any]] = []
+    for tool in policy.declared:
+        problem = disabled.get(tool.name)
+        rows.append(
+            {
+                "name": tool.name,
+                "ready": problem is None,
+                "code": problem.code if problem is not None else None,
+                "detail": problem.detail if problem is not None else "",
+                "sha256": tool.executable_sha256,
+            }
+        )
+    return rows
+
+
+@dataclass(frozen=True)
+class CliSurfaces:
+    """Read-only command surfaces; tests replace every entry."""
+
+    load_config: Callable[[str | None, Path | None], LoadedCodingConfig] = _load_cli_config
+    repo_map: Callable[[LoadedCodingConfig, int | None], str] = _repo_map_text
+    quota: Callable[[LoadedCodingConfig, str], list[dict[str, Any]]] = _quota_rows
+    host_tools: Callable[[LoadedCodingConfig], list[dict[str, Any]]] = _host_tool_rows
+
+
+def build_app(
+    facade_factory: FacadeFactory | None = None,
+    *,
+    surfaces: CliSurfaces | None = None,
+) -> typer.Typer:
+    """Build the Typer app; the entry point uses the default factory and surfaces."""
+
+    factory = facade_factory or _default_facade
+    read_only = surfaces or CliSurfaces()
+    app = typer.Typer(
+        name="coding",
+        help="Sandboxed coding runs: execute, inspect, approve and report.",
+        no_args_is_help=True,
+    )
+    host_tools_app = typer.Typer(name="host-tools", help="Inspect declared host tools.")
+    app.add_typer(host_tools_app, name="host-tools")
+
+    @app.command("run")
+    def run_command(
+        config: Annotated[str, typer.Option("--config", help="Path to the coding/agents YAML.")],
+        goal: Annotated[str | None, typer.Option("--goal", "-g", help="The task goal.")] = None,
+        accept: Annotated[list[str] | None, typer.Option("--accept", help="Acceptance command; repeatable.")] = None,
+        target: Annotated[list[str] | None, typer.Option("--target", help="Target path; repeatable.")] = None,
+        constraint: Annotated[list[str] | None, typer.Option("--constraint", help="Constraint; repeatable.")] = None,
+        task_file: Annotated[
+            Path | None, typer.Option("--task-file", help="Read the goal from a markdown file.")
+        ] = None,
+        repository: Annotated[
+            Path | None, typer.Option("--repository", "-r", help="Override the target repository.")
+        ] = None,
+        async_submit: Annotated[bool, typer.Option("--async", help="Commit a signal and return the run id.")] = False,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Start a coding run, or submit it asynchronously."""
+
+        effective_goal = _goal_from_options(goal, task_file, json_output=json_output)
+        spec = _spec_from_options(effective_goal, accept or (), target or (), constraint or (), json_output=json_output)
+
+        async def action(coder: Any) -> None:
+            if async_submit:
+                run_id = await coder.submit(spec)
+                if json_output:
+                    typer.echo(json.dumps({"run_id": run_id, "status": "submitted"}, sort_keys=True))
+                else:
+                    typer.echo(run_id)
+                return
+            result = await coder.run(spec)
+            _print_result(result, json_output=json_output)
+            code = _result_exit_code(result)
+            if code:
+                raise typer.Exit(code=code)
+
+        _execute(factory, config, repository, action, json_output=json_output)
+
+    @app.command("status")
+    def status_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Print the durable run status."""
+
+        async def action(coder: Any) -> None:
+            result = await coder.status(run_id)
+            _print_result(result, json_output=json_output)
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("show")
+    def show_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        diff: Annotated[bool, typer.Option("--diff", help="Print the accumulated diff.")] = False,
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Show a run, optionally with its diff."""
+
+        async def action(coder: Any) -> None:
+            result = await coder.status(run_id)
+            _print_result(result, json_output=json_output, include_diff=diff)
+            if diff and not json_output:
+                typer.echo(result.diff or "(no diff)")
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("approve")
+    def approve_command(
+        run_id: Annotated[str, typer.Argument(help="The paused coding run id.")],
+        decision: Annotated[str, typer.Option("--decision", help="approve or edit.")] = "approve",
+        edits: Annotated[Path | None, typer.Option("--edits", help="JSON file with pre-formed SymbolEdits.")] = None,
+        remember: Annotated[bool, typer.Option("--remember", help="Suppress later requests of the same kind.")] = False,
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Approve a pending request, or apply corrected edits."""
+
+        chosen = decision.strip().lower()
+        if chosen not in {"approve", "edit"}:
+            _fail("config_invalid", "--decision must be 'approve' or 'edit'", json_output=json_output)
+        if chosen == "edit":
+            if edits is None:
+                _fail("config_invalid", "--decision edit needs --edits FILE", json_output=json_output)
+            corrected = _load_edits(edits, json_output=json_output)
+        else:
+            if edits is not None:
+                _fail("config_invalid", "only --decision edit accepts --edits", json_output=json_output)
+            corrected = ()
+        approval = CodingApprovalDecision(decision=chosen, edits=corrected, remember=remember)  # type: ignore[arg-type]
+
+        async def action(coder: Any) -> None:
+            result = await coder.resume(run_id, approval)
+            _print_result(result, json_output=json_output)
+            code = _result_exit_code(result)
+            if code:
+                raise typer.Exit(code=code)
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("reject")
+    def reject_command(
+        run_id: Annotated[str, typer.Argument(help="The paused coding run id.")],
+        feedback: Annotated[str, typer.Option("--feedback", help="What the next attempt must change.")],
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Reject a pending request with feedback for the next attempt."""
+
+        approval = CodingApprovalDecision(decision="reject", feedback=feedback)
+
+        async def action(coder: Any) -> None:
+            result = await coder.resume(run_id, approval)
+            _print_result(result, json_output=json_output)
+            code = _result_exit_code(result)
+            if code:
+                raise typer.Exit(code=code)
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("abort")
+    def abort_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Cancel a run; the branch and its commits are kept."""
+
+        async def action(coder: Any) -> None:
+            await coder.abort(run_id)
+            if json_output:
+                typer.echo(json.dumps({"run_id": run_id, "status": "aborted"}, sort_keys=True))
+            else:
+                typer.echo(f"aborted: {run_id}")
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("report")
+    def report_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        output: Annotated[str, typer.Option("--output", help="md or json.")] = "md",
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+    ) -> None:
+        """Render the run report for review."""
+
+        chosen = output.strip().lower()
+        if chosen not in {"md", "json"}:
+            _fail("config_invalid", "--output must be 'md' or 'json'", json_output=False)
+        json_output = chosen == "json"
+
+        async def action(coder: Any) -> None:
+            result = await coder.status(run_id)
+            if json_output:
+                typer.echo(json.dumps(_result_payload(result, include_diff=True), sort_keys=True))
+            else:
+                typer.echo(_render_report(result))
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @app.command("map")
+    def map_command(
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        budget: Annotated[int | None, typer.Option("--budget", help="Token budget for the rendered map.")] = None,
+    ) -> None:
+        """Print the repository map (signatures only)."""
+
+        loaded = _surface(lambda: read_only.load_config(config, None))
+        if budget is not None and budget <= 0:
+            _fail("config_invalid", "--budget must be positive", json_output=False)
+        typer.echo(_surface(lambda: read_only.repo_map(loaded, budget)))
+
+    @app.command("quota")
+    def quota_command(
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        window: Annotated[str, typer.Option("--window", help="5h, week or month.")] = "5h",
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Print token utilisation for one window."""
+
+        chosen = window.strip().lower()
+        if chosen not in {"5h", "week", "month"}:
+            _fail("config_invalid", "--window must be '5h', 'week' or 'month'", json_output=json_output)
+        loaded = _surface(lambda: read_only.load_config(config, None), json_output=json_output)
+        rows = _surface(lambda: read_only.quota(loaded, chosen), json_output=json_output)
+        if json_output:
+            typer.echo(json.dumps(rows, sort_keys=True))
+            return
+        if not rows:
+            typer.echo(f"no quota usage recorded for window {chosen}")
+            return
+        for row in rows:
+            limit = row.get("limit")
+            remaining = row.get("remaining")
+            typer.echo(
+                f"{row.get('model')} {row.get('role')} {row.get('window')} "
+                f"used={row.get('used_tokens')} limit={limit if limit is not None else 'unbounded'} "
+                f"remaining={remaining if remaining is not None else 'unbounded'} "
+                f"calls={row.get('calls')} estimated={row.get('estimated')}"
+            )
+
+    @host_tools_app.command("list")
+    def host_tools_list_command(
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """List the declared host tools and their hash status."""
+
+        loaded = _surface(lambda: read_only.load_config(config, None), json_output=json_output)
+        rows = _surface(lambda: read_only.host_tools(loaded), json_output=json_output)
+        if json_output:
+            typer.echo(json.dumps(rows, sort_keys=True))
+            return
+        if not rows:
+            typer.echo("no host tools declared")
+            return
+        for row in rows:
+            state = "ready" if row.get("ready") else f"disabled ({row.get('code')}: {row.get('detail')})"
+            typer.echo(f"{row.get('name')}: {state} sha256={str(row.get('sha256'))[:12]}")
+
+    return app
+
+
+def _goal_from_options(goal: str | None, task_file: Path | None, *, json_output: bool) -> str:
+    text = goal
+    if task_file is not None:
+        try:
+            file_text = task_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            _fail("config_invalid", f"cannot read --task-file {task_file}: {exc}", json_output=json_output)
+        if not text or not text.strip():
+            text = file_text
+    if not text or not text.strip():
+        _fail("config_invalid", "run needs --goal or a non-empty --task-file", json_output=json_output)
+    return text
+
+
+def _spec_from_options(
+    goal: str,
+    accept: Sequence[str],
+    target: Sequence[str],
+    constraint: Sequence[str],
+    *,
+    json_output: bool,
+) -> CodingTaskSpec:
+    try:
+        return CodingTaskSpec(
+            goal=goal,
+            acceptance=tuple(accept),
+            target_paths=tuple(target),
+            constraints=tuple(constraint),
+        )
+    except ValueError as exc:
+        _fail("config_invalid", str(exc), json_output=json_output)
+        raise AssertionError("unreachable") from exc
+
+
+def _execute(
+    factory: FacadeFactory,
+    config: str | None,
+    repository: Path | None,
+    action: Callable[[Any], Any],
+    *,
+    json_output: bool,
+) -> Any:
+    try:
+        facade = factory(config, repository)
+        return asyncio.run(_with_facade(facade, action))
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the CLI boundary maps every error to an exit code
+        code = getattr(exc, "code", None)
+        if not isinstance(code, str) or not code:
+            code = "internal_error"
+        _fail(code, str(exc) or type(exc).__name__, json_output=json_output)
+
+
+async def _with_facade(facade: Any, action: Callable[[Any], Any]) -> Any:
+    async with facade as coder:
+        return await action(coder)
+
+
+def _surface(action: Callable[[], Any], *, json_output: bool = False) -> Any:
+    try:
+        return action()
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a read-only surface has the same exit contract
+        code = getattr(exc, "code", None)
+        if not isinstance(code, str) or not code:
+            code = "internal_error"
+        _fail(code, str(exc) or type(exc).__name__, json_output=json_output)
+
+
+def _fail(code: str, message: str, *, json_output: bool) -> None:
+    if json_output:
+        typer.echo(json.dumps({"error": code, "message": message}, sort_keys=True), err=True)
+    else:
+        typer.echo(f"{code}: {message}", err=True)
+    raise typer.Exit(code=exit_code_for(code))
+
+
+def _result_exit_code(result: CodingRunResult) -> int:
+    detail = (result.detail or "").lower()
+    if "deadline" in detail:
+        return 4
+    if result.status in {"failed", "partial"}:
+        return 3
+    return 0
+
+
+def _result_payload(result: CodingRunResult, *, include_diff: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "run_id": result.run_id,
+        "status": result.status,
+        "branch": result.branch,
+        "base_sha": result.base_sha,
+        "head_sha": result.head_sha,
+        "diff_stat": result.diff_stat,
+        "detail": result.detail,
+        "approval_id": result.approval_id,
+        "last_committed_task_id": result.last_committed_task_id,
+        "tasks": [
+            {
+                "id": task.id,
+                "sequence": task.sequence,
+                "goal": task.goal,
+                "status": task.status,
+                "attempts": len(task.attempts),
+                "verifier_verdict": task.verifier_verdict,
+            }
+            for task in result.tasks
+        ],
+    }
+    if include_diff:
+        payload["diff"] = result.diff
+    return payload
+
+
+def _print_result(
+    result: CodingRunResult,
+    *,
+    json_output: bool,
+    include_diff: bool = False,
+) -> None:
+    if json_output:
+        typer.echo(json.dumps(_result_payload(result, include_diff=include_diff), sort_keys=True))
+        return
+    lines = [f"run_id: {result.run_id}", f"status: {result.status}"]
+    if result.branch:
+        lines.append(f"branch: {result.branch}")
+    if result.base_sha:
+        lines.append(f"base_sha: {result.base_sha}")
+    if result.head_sha:
+        lines.append(f"head_sha: {result.head_sha}")
+    if result.diff_stat:
+        lines.append(f"diff_stat: {result.diff_stat}")
+    if result.approval_id:
+        lines.append(f"approval_id: {result.approval_id}")
+    if result.detail:
+        lines.append(f"detail: {result.detail}")
+    typer.echo("\n".join(lines))
+
+
+def _render_report(result: CodingRunResult) -> str:
+    lines = [
+        f"# Coding run {result.run_id}",
+        "",
+        f"- Status: {result.status}",
+        f"- Branch: {result.branch or '(none)'}",
+        f"- Base: {result.base_sha or '(unknown)'}",
+        f"- Head: {result.head_sha or '(unknown)'}",
+        f"- Diff: {result.diff_stat or 'no changes'}",
+    ]
+    if result.detail:
+        lines.append(f"- Detail: {result.detail}")
+    if result.approval_id:
+        lines.append(f"- Pending approval: {result.approval_id}")
+    lines.extend(["", "## Tasks", ""])
+    if not result.tasks:
+        lines.append("(no tasks recorded)")
+    else:
+        for task in result.tasks:
+            verdict = f" ({task.verifier_verdict})" if task.verifier_verdict else ""
+            lines.append(f"- {task.sequence}. {task.goal} — {task.status}{verdict}")
+    lines.extend(["", "## Diff", "", "```diff", result.diff.rstrip(), "```", ""])
+    return "\n".join(lines)
+
+
+def _load_edits(path: Path, *, json_output: bool) -> tuple[SymbolEdit, ...]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _fail("config_invalid", f"cannot read --edits {path}: {exc}", json_output=json_output)
+        raise AssertionError("unreachable") from exc
+    if isinstance(raw, Mapping) and "edits" in raw:
+        raw = raw["edits"]
+    if not isinstance(raw, list) or not raw:
+        _fail("config_invalid", "--edits must be a non-empty JSON list", json_output=json_output)
+    edits: list[SymbolEdit] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            _fail("config_invalid", f"--edits[{index}] must be an object", json_output=json_output)
+        anchor = item.get("anchor")
+        if not isinstance(anchor, Mapping):
+            _fail("config_invalid", f"--edits[{index}] needs an anchor object", json_output=json_output)
+        try:
+            parsed_anchor = SymbolAnchor(**dict(anchor))
+        except TypeError as exc:
+            _fail("config_invalid", f"--edits[{index}] anchor is malformed: {exc}", json_output=json_output)
+        op = item.get("op")
+        new_text = item.get("new_text", "")
+        rationale = item.get("rationale", "")
+        if not isinstance(op, str) or not isinstance(new_text, str) or not isinstance(rationale, str):
+            _fail(
+                "config_invalid",
+                f"--edits[{index}] op, new_text and rationale must be strings",
+                json_output=json_output,
+            )
+        edits.append(SymbolEdit(anchor=parsed_anchor, op=op, new_text=new_text, rationale=rationale))  # type: ignore[arg-type]
+    return tuple(edits)
+
+
+app = build_app()

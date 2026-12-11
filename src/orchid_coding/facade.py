@@ -1,0 +1,737 @@
+"""The in-process coding facade: composition root, lifecycle and error mapping.
+
+``OrchidCodingAgent`` is the package's public entry point. It validates one
+configuration, composes the store, workspace, sandbox, roles, orchestrator and
+pause manager, and owns no run state of its own: every start or resume builds a
+fresh session with a fresh sandbox and lets :class:`OrchidCodingRun` persist the
+lifecycle. A resumed run in a new process therefore re-attaches through
+``WorkspaceGit.load`` and never reuses a disposed sandbox or orchestrator.
+
+The facade writes no chat row, no checkpoint and no agent graph state. It also
+never calls a model on its own: models are built lazily by the orchestrator for
+the role calls a task actually needs. The CLI imports this module; this module
+never imports the CLI or the HTTP API.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar, Protocol, Self
+
+from orchid_ai.config import load_config
+from orchid_ai.llm_factory import build_chat_model
+
+from .agents.roles import CodingRoles, resolve_roles
+from .config.loader import load_coding_config
+from .config.schema import CodingConfig
+from .edit.applier import EditApplier
+from .edit.registry import backend_selector
+from .quota.ledger import QuotaLedger
+from .quota.policy import QuotaPolicy, validate_quota_policy
+from .run.orchestrator import CodingOrchestrator
+from .run.pause import (
+    CodingApprovalDecision,
+    CodingApprovalRequest,
+    PauseManager,
+)
+from .run.session import (
+    BudgetCounter,
+    Clock,
+    CodingRunResult,
+    NullBudgetCounter,
+    OrchidCodingRun,
+    RunContext,
+    SystemClock,
+    TaskExecutor,
+    WorkspacePort,
+    WorkspaceSnapshot,
+)
+from .run.task import CodingTaskSpec, RunTask, TaskOutcome
+from .sandbox.base import OrchidSandbox
+from .sandbox.docker import OrchidDockerSandbox
+from .store.base import CodingRun, OrchidCodingStore
+from .store.sqlite import OrchidSQLiteCodingStore
+from .workspace.git import WorkspaceGit, WorkspaceInvalidError
+from .workspace.workspace import OrchidWorkspace
+
+__all__ = [
+    "EXIT_CODES",
+    "CodingFacadeError",
+    "OrchidCodingAgent",
+    "SignalEmitter",
+    "exit_code_for",
+]
+
+# Contracts §8: the CLI exit code is a property of the stable error code, not of
+# the exception type, so an adapter or a fake can raise the same code and get the
+# same process status.
+EXIT_CODES: dict[str, int] = {
+    "config_invalid": 2,
+    "store_conflict": 2,
+    "workspace_not_git": 2,
+    "workspace_exists": 2,
+    "workspace_invalid": 2,
+    "async_unavailable": 2,
+    "workspace_lost": 3,
+    "workspace_has_children": 3,
+    "workspace_dirty": 3,
+    "anchor_not_found": 3,
+    "stale_anchor": 3,
+    "invalid_edit": 3,
+    "out_of_scope_path": 3,
+    "delete_not_allowed": 3,
+    "approval_conflict": 3,
+    "approval_invalid": 3,
+    "approval_pending": 3,
+    "approval_resume_unavailable": 3,
+    "run_not_resumable": 3,
+    "invalid_run_state": 3,
+    "host_tool_not_declared": 3,
+    "host_tool_prefix_mismatch": 3,
+    "host_tool_hash_mismatch": 3,
+    "command_not_allowed": 3,
+    "deadline_exceeded": 4,
+    "call_ceiling_reached": 4,
+    "sandbox_timeout": 4,
+    "sandbox_unavailable": 4,
+    "run_not_found": 5,
+    "approval_not_found": 5,
+    "internal_error": 1,
+    "run_error": 1,
+    "run_execution_error": 1,
+    "orchestrator_invalid": 1,
+    "planning_failed": 1,
+    "quota_invalid": 1,
+    "sandbox_error": 1,
+    "sandbox_image_missing": 1,
+    "sandbox_invalid": 1,
+    "sandbox_not_started": 1,
+    "sandbox_build_failed": 1,
+    "sandbox_start_failed": 1,
+    "sandbox_execution_failed": 1,
+    "role_invalid": 2,
+    "role_config_invalid": 2,
+    "role_agent_missing": 2,
+    "workspace_git_failed": 1,
+    "coding_runner_invalid": 1,
+}
+
+
+def exit_code_for(code: str | None) -> int:
+    """Map a stable error code to the documented CLI exit status."""
+
+    if code is None:
+        return 1
+    return EXIT_CODES.get(code, 1)
+
+
+class CodingFacadeError(RuntimeError):
+    """A facade failure with a stable machine code.
+
+    The class owns the code-to-exit mapping so the CLI never has to inspect
+    exception types from the run, workspace, store, quota or sandbox layers.
+    """
+
+    code: ClassVar[str] = "internal_error"
+
+    def __init__(self, code: str | None = None, message: str | None = None) -> None:
+        self.code = code or type(self).code
+        self.exit_code = exit_code_for(self.code)
+        super().__init__(message or self.code)
+
+
+class SignalEmitter(Protocol):
+    """The one-method emitter the facade needs; ``DispatcherSignalEmitter`` fits."""
+
+    async def emit(self, envelope: Any) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _CodingSignalEnvelope:
+    """The public signal shape, mirrored so the facade imports no core module.
+
+    ``orchid_ai`` does not re-export ``SignalEnvelope`` outside ``core``, and the
+    package boundary forbids importing ``core``. The dispatcher reads these
+    attributes structurally, so a field-compatible frozen value is accepted by
+    ``DispatcherSignalEmitter`` without sharing a core type.
+    """
+
+    type: str
+    payload: dict[str, Any]
+    source: str
+    occurred_at: datetime
+    tenant_key: str
+    user_id: str | None = None
+    correlation_id: str | None = None
+    dedupe_key: str | None = None
+    identity_claim: dict[str, Any] | None = None
+    chat_binding: dict[str, Any] | None = None
+
+
+class _NullExecutor:
+    """The executor a read-only session carries; it must never be called."""
+
+    async def execute(self, task: RunTask, context: RunContext) -> TaskOutcome:
+        raise CodingFacadeError("internal_error", "a read-only coding session cannot execute a task")
+
+    async def dispose(self) -> None:
+        return None
+
+
+class _GitWorkspacePort:
+    """Adapt :class:`WorkspaceGit` to the run session's workspace port."""
+
+    def __init__(
+        self,
+        git: WorkspaceGit,
+        *,
+        precreated: OrchidWorkspace | None = None,
+        keep_worktree: bool = False,
+    ) -> None:
+        self._git = git
+        self._precreated = precreated
+        self._keep_worktree = keep_worktree
+
+    def create(self, run_id: str) -> OrchidWorkspace:
+        if self._precreated is None:
+            return self._git.create(run_id)
+        handle = self._precreated
+        if handle.run_id != run_id:
+            raise WorkspaceInvalidError(f"pre-created worktree {handle.run_id!r} does not belong to run {run_id!r}")
+        return handle
+
+    def load(self, run: CodingRun) -> OrchidWorkspace:
+        return self._git.load(run)
+
+    def snapshot(self, workspace: OrchidWorkspace) -> WorkspaceSnapshot:
+        return WorkspaceSnapshot(diff=self._git.diff(workspace), head_sha=self._git.head_sha(workspace))
+
+    def dispose(self, workspace: OrchidWorkspace) -> None:
+        if self._keep_worktree:
+            return
+        self._git.dispose(workspace)
+
+
+class _RunResumer:
+    """Build a new session for one resume; the pause manager holds no session."""
+
+    def __init__(self, facade: OrchidCodingAgent, run_id: str) -> None:
+        self._facade = facade
+        self._run_id = run_id
+
+    async def resume(self, *, feedback: str | None = None) -> CodingRunResult:
+        return await self._facade._resume_run(self._run_id, feedback=feedback)
+
+
+class OrchidCodingAgent:
+    """Compose and drive one coding configuration in the current process."""
+
+    def __init__(
+        self,
+        *,
+        config: CodingConfig,
+        roles: CodingRoles,
+        store: OrchidCodingStore,
+        workspace: WorkspaceGit,
+        sandbox: OrchidSandbox | None = None,
+        signal_emitter: SignalEmitter | None = None,
+        clock: Clock | None = None,
+        quota_policy: QuotaPolicy | None = None,
+        warnings: tuple[str, ...] = (),
+    ) -> None:
+        self._config = config
+        self._roles = roles
+        self._store = store
+        self._workspace = workspace
+        self._sandbox = sandbox
+        self._signal_emitter = signal_emitter
+        self._clock = clock or SystemClock()
+        self._quota_policy = quota_policy
+        self._ledger: QuotaLedger | None = quota_policy.ledger(store) if quota_policy is not None else None
+        self._warnings = tuple(warnings)
+        self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
+        self._opened = False
+        self._closed = False
+        self._pause_manager = PauseManager(
+            store,
+            clock=self._clock,
+            resumer_factory=self._resumer_for,
+        )
+
+    # ── Construction ──────────────────────────────────────────────────────
+
+    @classmethod
+    def from_config_path(
+        cls,
+        path: str | Path | None,
+        *,
+        repository: str | Path | None = None,
+        store: OrchidCodingStore | None = None,
+        sandbox: OrchidSandbox | None = None,
+        signal_emitter: SignalEmitter | None = None,
+    ) -> OrchidCodingAgent:
+        """Load one validated configuration and compose the facade.
+
+        ``repository`` overrides the configured target; ``store`` and ``sandbox``
+        are test and embedding seams. Everything else is derived from the file.
+        """
+
+        try:
+            loaded = load_coding_config(path, repository=repository)
+            if not loaded.config.enabled:
+                raise CodingFacadeError(
+                    "config_invalid",
+                    "coding.enabled is false; enable the coding block before starting a run",
+                )
+            agents_path = Path(path) if path is not None else loaded.source_path
+            if agents_path is None:
+                raise CodingFacadeError("config_invalid", "no agents configuration was found for the coding roles")
+            agents = load_config(agents_path)
+            roles = resolve_roles(loaded.config, agents.agents)
+            policy = None
+            if loaded.config.quota.models:
+                policy = validate_quota_policy(loaded.config, roles.role_models())
+            git = WorkspaceGit(
+                repository=loaded.config.workspace.repository,
+                worktree_root=loaded.config.workspace.worktree_root,
+                base_ref=loaded.config.workspace.base_ref,
+            )
+            coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
+        except CodingFacadeError:
+            raise
+        except Exception as exc:
+            raise CodingFacadeError("config_invalid", f"cannot load coding configuration: {exc}") from exc
+        return cls(
+            config=loaded.config,
+            roles=roles,
+            store=coding_store,
+            workspace=git,
+            sandbox=sandbox,
+            signal_emitter=signal_emitter,
+            quota_policy=policy,
+            warnings=loaded.warnings,
+        )
+
+    @property
+    def config(self) -> CodingConfig:
+        return self._config
+
+    @property
+    def roles(self) -> CodingRoles:
+        return self._roles
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return self._warnings
+
+    # ── Lifecycle ─────────────────────────────────────────────────────────
+
+    async def __aenter__(self) -> Self:
+        await self._ensure_open()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the store this facade opened; run sandboxes are session-owned."""
+
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._store.close()
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    # ── Run entry points ──────────────────────────────────────────────────
+
+    async def run(self, spec: CodingTaskSpec) -> CodingRunResult:
+        """Execute one task synchronously in a new run."""
+
+        await self._ensure_open()
+        _require_spec(spec)
+        return await self._start_run(self._new_run_id(), spec, base_ref=None)
+
+    async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult:
+        """The Bloom ``RunStarter``: start the run described by a trigger payload.
+
+        A ``run_id`` in the payload is authoritative, so an async submission's
+        generated id is the id the runner actually uses.
+        """
+
+        await self._ensure_open()
+        spec, run_id, base_ref = _parse_coding_input(coding_input)
+        return await self._start_run(run_id or self._new_run_id(), spec, base_ref=base_ref)
+
+    async def submit(self, spec: CodingTaskSpec) -> str:
+        """Commit ``coding.task.requested`` and return its run id without running."""
+
+        _require_spec(spec)
+        if self._signal_emitter is None:
+            raise CodingFacadeError(
+                "async_unavailable",
+                "async submission needs a signal emitter; pass signal_emitter=... to "
+                "OrchidCodingAgent.from_config_path or use run() instead",
+            )
+        await self._ensure_open()
+        run_id = self._new_run_id()
+        envelope = _CodingSignalEnvelope(
+            type="coding.task.requested",
+            payload={
+                "run_id": run_id,
+                "goal": spec.goal,
+                "acceptance": list(spec.acceptance),
+                "target_paths": list(spec.target_paths),
+                "constraints": list(spec.constraints),
+                "base_ref": self._config.workspace.base_ref,
+            },
+            source="coding",
+            occurred_at=self._now(),
+            tenant_key="default",
+            dedupe_key=f"coding:{run_id}",
+        )
+        try:
+            await self._signal_emitter.emit(envelope)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        return run_id
+
+    # ── Reads and human decisions ─────────────────────────────────────────
+
+    async def status(self, run_id: str) -> CodingRunResult:
+        """Read the durable run state without starting a model or a sandbox."""
+
+        await self._ensure_open()
+        session = self._read_session(run_id)
+        try:
+            return await session.status()
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def pending_approval(self, run_id: str) -> CodingApprovalRequest | None:
+        """Return the pending approval, or ``None`` when the run is not paused."""
+
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            return await self._pause_manager.pending(run_id)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def resume(
+        self,
+        run_id: str,
+        decision: CodingApprovalDecision | None = None,
+        *,
+        feedback: str | None = None,
+    ) -> CodingRunResult:
+        """Record a human decision, or resume an already-decided run.
+
+        ``decision`` is the facade/CLI path: the pending approval is read and
+        decided through the compare-and-set. Omitting it is the P-016
+        ``RunStarter`` path: the approval was decided by an earlier process and
+        the runner only supplies the feedback; the pause manager reattaches to
+        the recorded decision. Both paths rebuild the workspace, sandbox,
+        orchestrator and session, so a disposed instance is never reused.
+
+        An edit decision still needs pre-formed ``SymbolEdit`` values (P-015's
+        real resolver is out of scope); corrected edits are never deleted.
+        """
+
+        await self._ensure_open()
+        if decision is None:
+            try:
+                run = await self._store.get_run(run_id)
+                if run is None:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+                return await self._pause_manager.resume(run_id, feedback=feedback)
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+        if feedback is not None:
+            raise CodingFacadeError(
+                "config_invalid",
+                "pass feedback in the decision or as the runner resume, not both",
+            )
+        if not isinstance(decision, CodingApprovalDecision):
+            raise CodingFacadeError("config_invalid", "resume needs a CodingApprovalDecision")
+        try:
+            pending = await self._store.get_pending_approval(run_id)
+            if pending is None:
+                run = await self._store.get_run(run_id)
+                if run is None:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+                raise CodingFacadeError("approval_not_found", f"coding run {run_id!r} has no pending approval")
+            outcome = await self._pause_manager.decide(run_id, pending.id, decision)
+            if outcome.run_result is not None:
+                return outcome.run_result
+            # The decision was already recorded by an earlier process; resume it
+            # when the run is still paused instead of reporting a finished run.
+            run = await self._store.get_run(run_id)
+            if run is not None and run.status == "paused":
+                return await self._pause_manager.resume(run_id)
+            return await self.status(run_id)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def abort(self, run_id: str) -> None:
+        """Best-effort cancellation; the branch and its commits are kept."""
+
+        await self._ensure_open()
+        session = self._read_session(run_id)
+        try:
+            await session.cancel()
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def proposals(self, run_id: str) -> list[Any]:
+        """Reserved for v1 memory promotion; v0 has no proposals."""
+
+        return []
+
+    # ── Session construction ──────────────────────────────────────────────
+
+    async def _start_run(
+        self,
+        run_id: str,
+        spec: CodingTaskSpec,
+        *,
+        base_ref: str | None,
+    ) -> CodingRunResult:
+        existing = await self._store.get_run(run_id)
+        if existing is not None:
+            raise CodingFacadeError(
+                "invalid_run_state",
+                f"coding run {run_id!r} already exists; resume it instead of starting it again",
+            )
+        git = self._git_for(base_ref)
+        try:
+            workspace = await asyncio.to_thread(git.create, run_id)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        port = _GitWorkspacePort(
+            git,
+            precreated=workspace,
+            keep_worktree=self._config.workspace.keep_worktree,
+        )
+        try:
+            sandbox = self._sandbox_for(workspace)
+            orchestrator = self._build_orchestrator(sandbox)
+            session = self._build_session(
+                run_id=run_id,
+                spec=spec,
+                port=port,
+                executor=orchestrator,
+                planner=orchestrator,
+                budget=self._budget_for(run_id),
+                config_hash=self._config_hash,
+            )
+        except Exception as exc:
+            try:
+                await asyncio.to_thread(port.dispose, workspace)
+            except Exception:  # noqa: BLE001, S110 - the construction failure is the actionable one
+                pass
+            raise _facade_error(exc) from exc
+        try:
+            return await session.start()
+        except Exception as exc:
+            # The session disposes the worktree on most start failures, but a
+            # pre-session refusal happens before it takes ownership; a second
+            # disposal is a harmless workspace_lost.
+            try:
+                await asyncio.to_thread(port.dispose, workspace)
+            except Exception:  # noqa: BLE001, S110 - the start failure is the actionable one
+                pass
+            raise _facade_error(exc) from exc
+
+    async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            workspace = await asyncio.to_thread(self._workspace.load, run)
+            sandbox = self._sandbox_for(workspace)
+            orchestrator = self._build_orchestrator(sandbox)
+            port = _GitWorkspacePort(
+                self._workspace,
+                keep_worktree=self._config.workspace.keep_worktree,
+            )
+            session = self._build_session(
+                run_id=run_id,
+                spec=CodingTaskSpec(goal=run.goal),
+                port=port,
+                executor=orchestrator,
+                planner=None,
+                budget=self._budget_for(run_id),
+                config_hash=self._config_hash,
+            )
+            return await session.resume(workspace=workspace, feedback=feedback)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    def _read_session(self, run_id: str) -> OrchidCodingRun:
+        return self._build_session(
+            run_id=run_id,
+            spec=CodingTaskSpec(goal="read-only coding run"),
+            port=_GitWorkspacePort(
+                self._workspace,
+                keep_worktree=self._config.workspace.keep_worktree,
+            ),
+            executor=_NullExecutor(),
+            planner=None,
+            budget=NullBudgetCounter(),
+        )
+
+    def _build_session(
+        self,
+        *,
+        run_id: str,
+        spec: CodingTaskSpec,
+        port: WorkspacePort,
+        executor: TaskExecutor,
+        planner: Any | None,
+        budget: BudgetCounter,
+        config_hash: str | None = None,
+    ) -> OrchidCodingRun:
+        return OrchidCodingRun(
+            run_id=run_id,
+            spec=spec,
+            store=self._store,
+            workspace=port,
+            executor=executor,
+            clock=self._clock,
+            planner=planner,
+            budget=budget,
+            max_tasks=self._config.limits.max_tasks,
+            deadline_minutes=self._config.limits.deadline_minutes,
+            cancel_poll_seconds=float(self._config.runtime.cancel_poll_seconds),
+            config_hash=config_hash,
+        )
+
+    def _build_orchestrator(self, sandbox: OrchidSandbox) -> CodingOrchestrator:
+        return CodingOrchestrator(
+            roles=self._roles,
+            model_factory=build_chat_model,
+            store=self._store,
+            sandbox=sandbox,
+            applier_factory=self._applier_factory,
+            pause_manager=self._pause_manager,
+            ledger=self._ledger,
+            limits=self._config.limits,
+            clock=self._clock,
+            context_config=self._config.context,
+            target_config=self._config.target,
+            command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
+        )
+
+    def _sandbox_for(self, workspace: OrchidWorkspace) -> OrchidSandbox:
+        if self._sandbox is not None:
+            return self._sandbox
+        return OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+
+    def _applier_factory(self, root: Path) -> EditApplier:
+        return EditApplier(
+            root,
+            include=self._config.target.include,
+            exclude=self._config.target.exclude,
+            allow_delete=self._config.target.allow_delete,
+            backend_selector=backend_selector(root),
+        )
+
+    def _budget_for(self, run_id: str) -> BudgetCounter:
+        if self._ledger is None:
+            return NullBudgetCounter()
+        routes = tuple(self._quota_policy.routes.values()) if self._quota_policy is not None else ()
+        return self._ledger.for_run(run_id, routes=routes)
+
+    def _resumer_for(self, run_id: str) -> _RunResumer:
+        return _RunResumer(self, run_id)
+
+    def _git_for(self, base_ref: str | None) -> WorkspaceGit:
+        if base_ref is None or base_ref == self._workspace.base_ref:
+            return self._workspace
+        return replace(self._workspace, base_ref=base_ref)
+
+    def _new_run_id(self) -> str:
+        return uuid.uuid4().hex
+
+    def _now(self) -> datetime:
+        now = self._clock.now()
+        return now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+
+    async def _ensure_open(self) -> None:
+        if self._closed:
+            raise CodingFacadeError("internal_error", "the coding facade is closed")
+        if self._opened:
+            return
+        try:
+            await self._store.open()
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        self._opened = True
+
+
+def _require_spec(spec: CodingTaskSpec) -> None:
+    if not isinstance(spec, CodingTaskSpec):
+        raise CodingFacadeError("config_invalid", f"run() needs a CodingTaskSpec, not {type(spec).__name__}")
+
+
+def _parse_coding_input(
+    coding_input: Mapping[str, Any],
+) -> tuple[CodingTaskSpec, str | None, str | None]:
+    """Validate one trigger payload without inventing defaults for required fields."""
+
+    if not isinstance(coding_input, Mapping):
+        raise CodingFacadeError("config_invalid", "coding_input must be a mapping")
+    goal = coding_input.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise CodingFacadeError("config_invalid", "coding_input.goal must be a non-empty string")
+    acceptance = _string_tuple(coding_input.get("acceptance"), "acceptance")
+    target_paths = _string_tuple(coding_input.get("target_paths"), "target_paths")
+    constraints = _string_tuple(coding_input.get("constraints"), "constraints")
+    run_id = coding_input.get("run_id")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        raise CodingFacadeError("config_invalid", "coding_input.run_id must be a non-empty string when present")
+    base_ref = coding_input.get("base_ref")
+    if base_ref is not None and (not isinstance(base_ref, str) or not base_ref.strip()):
+        raise CodingFacadeError("config_invalid", "coding_input.base_ref must be a non-empty string when present")
+    try:
+        spec = CodingTaskSpec(
+            goal=goal,
+            acceptance=acceptance,
+            target_paths=target_paths,
+            constraints=constraints,
+        )
+    except ValueError as exc:
+        raise CodingFacadeError("config_invalid", f"coding_input is not a valid task: {exc}") from exc
+    return spec, run_id, base_ref
+
+
+def _string_tuple(value: Any, field: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise CodingFacadeError("config_invalid", f"coding_input.{field} must be a list of strings")
+    if not all(isinstance(item, str) for item in value):
+        raise CodingFacadeError("config_invalid", f"coding_input.{field} must contain only strings")
+    return tuple(value)
+
+
+def _facade_error(exc: Exception) -> CodingFacadeError:
+    """Preserve an underlying stable code; otherwise report an internal error."""
+
+    if isinstance(exc, CodingFacadeError):
+        return exc
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str) or not code.strip():
+        code = "internal_error"
+    return CodingFacadeError(code, str(exc))

@@ -1,0 +1,1215 @@
+"""The coding CLI contracts and the facade read/decision paths.
+
+The CLI tests inject a fake facade and fake read-only surfaces, so no Docker,
+model or coding database is involved. The facade tests use the real SQLite store
+with a fake worktree and a fake orchestrator; every model, sandbox and git edge
+is replaced, and the test asserts which instances were created and disposed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar, Self
+
+import pytest
+from typer.testing import CliRunner
+
+import orchid_coding.facade as facade_module
+from orchid_coding.cli.app import CliSurfaces, build_app
+from orchid_coding.config.loader import LoadedCodingConfig
+from orchid_coding.config.schema import (
+    CodingConfig,
+    RoleConfig,
+    RolesConfig,
+    WorkspaceConfig,
+)
+from orchid_coding.edit.ir import SymbolEdit
+from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
+from orchid_coding.quota import QuotaBudgetCounter
+from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalRequest
+from orchid_coding.run.session import CodingRunResult
+from orchid_coding.run.task import CodingTaskSpec, RunTask, TaskOutcome
+from orchid_coding.store import CodingApproval, CodingRun, CodingTask, OrchidSQLiteCodingStore
+from orchid_coding.workspace import OrchidWorkspace
+
+BASE_SHA = "a" * 40
+HEAD_SHA = "b" * 40
+DIFF = "diff --git a/src/app.py b/src/app.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+
+
+# ── CLI fakes ──────────────────────────────────────────────────
+
+
+def make_result(**overrides: Any) -> CodingRunResult:
+    values: dict[str, Any] = {
+        "run_id": "run-1",
+        "status": "completed",
+        "branch": "orchid-coding/run-1",
+        "base_sha": BASE_SHA,
+        "head_sha": HEAD_SHA,
+        "tasks": (),
+        "diff": "",
+        "diff_stat": "1 file(s) changed, +1 -1",
+    }
+    values.update(overrides)
+    return CodingRunResult(**values)
+
+
+class FakeFacade:
+    """A strict facade stand-in that records every call the CLI makes."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.specs: list[CodingTaskSpec] = []
+        self.decisions: list[CodingApprovalDecision] = []
+        self.run_ids: list[str] = []
+        self.result = make_result()
+        self.status_result = self.result
+        self.resume_result = self.result
+        self.submit_result = "async-run-1"
+        self.run_error: Exception | None = None
+        self.submit_error: Exception | None = None
+        self.status_error: Exception | None = None
+        self.resume_error: Exception | None = None
+        self.abort_error: Exception | None = None
+        self.pending: CodingApprovalRequest | None = None
+        self.entered = 0
+
+    async def __aenter__(self) -> Self:
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    async def run(self, spec: CodingTaskSpec) -> CodingRunResult:
+        self.calls.append("run")
+        self.specs.append(spec)
+        if self.run_error is not None:
+            raise self.run_error
+        return self.result
+
+    async def submit(self, spec: CodingTaskSpec) -> str:
+        self.calls.append("submit")
+        self.specs.append(spec)
+        if self.submit_error is not None:
+            raise self.submit_error
+        return self.submit_result
+
+    async def status(self, run_id: str) -> CodingRunResult:
+        self.calls.append("status")
+        self.run_ids.append(run_id)
+        if self.status_error is not None:
+            raise self.status_error
+        return self.status_result
+
+    async def pending_approval(self, run_id: str) -> CodingApprovalRequest | None:
+        self.calls.append("pending_approval")
+        self.run_ids.append(run_id)
+        return self.pending
+
+    async def resume(self, run_id: str, decision: CodingApprovalDecision) -> CodingRunResult:
+        self.calls.append("resume")
+        self.run_ids.append(run_id)
+        self.decisions.append(decision)
+        if self.resume_error is not None:
+            raise self.resume_error
+        return self.resume_result
+
+    async def abort(self, run_id: str) -> None:
+        self.calls.append("abort")
+        self.run_ids.append(run_id)
+        if self.abort_error is not None:
+            raise self.abort_error
+
+    async def proposals(self, run_id: str) -> list[Any]:
+        self.calls.append("proposals")
+        return []
+
+
+def make_loaded_config(tmp_path: Path) -> LoadedCodingConfig:
+    config = CodingConfig(
+        workspace=WorkspaceConfig(repository=tmp_path / "repository"),
+        roles=RolesConfig(
+            planner=RoleConfig(agent="planner"),
+            implementer=RoleConfig(agent="implementer"),
+            verifier=RoleConfig(agent="verifier"),
+        ),
+    )
+    return LoadedCodingConfig(config=config, source_path=tmp_path / "agents.yaml", layers=())
+
+
+class FakeSurfaces:
+    """Read-only command surfaces with recorded arguments."""
+
+    def __init__(self, loaded: LoadedCodingConfig) -> None:
+        self.loaded = loaded
+        self.loaded_calls: list[tuple[str | None, Path | None]] = []
+        self.repo_map_calls: list[tuple[LoadedCodingConfig, int | None]] = []
+        self.quota_calls: list[tuple[LoadedCodingConfig, str]] = []
+        self.host_tool_calls: list[LoadedCodingConfig] = []
+        self.map_text = "# repo map\nsrc/app.py [python]"
+        self.quota_rows: list[dict[str, Any]] = [
+            {
+                "model": "planner-model",
+                "role": "planner",
+                "window": "5h",
+                "used_tokens": 120,
+                "limit": 1000,
+                "remaining": 880,
+                "calls": 3,
+                "estimated": False,
+            }
+        ]
+        self.host_tool_rows: list[dict[str, Any]] = [
+            {"name": "pytest", "ready": True, "code": None, "detail": "", "sha256": "c" * 64}
+        ]
+
+    def load_config(self, config: str | None, repository: Path | None) -> LoadedCodingConfig:
+        self.loaded_calls.append((config, repository))
+        return self.loaded
+
+    def repo_map(self, loaded: LoadedCodingConfig, budget: int | None) -> str:
+        self.repo_map_calls.append((loaded, budget))
+        return self.map_text
+
+    def quota(self, loaded: LoadedCodingConfig, window: str) -> list[dict[str, Any]]:
+        self.quota_calls.append((loaded, window))
+        # Mirror the real surface's window filter without hiding the plumbing.
+        return [{**row, "window": window} for row in self.quota_rows]
+
+    def host_tools(self, loaded: LoadedCodingConfig) -> list[dict[str, Any]]:
+        self.host_tool_calls.append(loaded)
+        return list(self.host_tool_rows)
+
+    def as_surfaces(self) -> CliSurfaces:
+        return CliSurfaces(
+            load_config=self.load_config,
+            repo_map=self.repo_map,
+            quota=self.quota,
+            host_tools=self.host_tools,
+        )
+
+
+@pytest.fixture
+def runner() -> CliRunner:
+    return CliRunner()
+
+
+@pytest.fixture
+def fake_facade() -> FakeFacade:
+    return FakeFacade()
+
+
+@pytest.fixture
+def fake_surfaces(tmp_path: Path) -> FakeSurfaces:
+    return FakeSurfaces(make_loaded_config(tmp_path))
+
+
+@pytest.fixture
+def cli_app(fake_facade: FakeFacade, fake_surfaces: FakeSurfaces) -> Any:
+    return build_app(lambda config, repository: fake_facade, surfaces=fake_surfaces.as_surfaces())
+
+
+# ── CLI: run and machine output ───────────────────────────────
+
+
+def test_run_prints_the_summary_and_passes_the_spec(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(cli_app, ["run", "--config", "agents.yaml", "--goal", "Fix the parser"])
+
+    assert result.exit_code == 0
+    assert "run_id: run-1" in result.output
+    assert "status: completed" in result.output
+    assert "branch: orchid-coding/run-1" in result.output
+    assert fake_facade.calls == ["run"]
+    assert fake_facade.specs[0].goal == "Fix the parser"
+    assert fake_facade.entered == 1
+
+
+def test_run_collects_repeatable_acceptance_target_and_constraint(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    result = runner.invoke(
+        cli_app,
+        [
+            "run",
+            "--config",
+            "agents.yaml",
+            "--goal",
+            "Add pagination",
+            "--accept",
+            "pytest tests -x",
+            "--accept",
+            "ruff check src",
+            "--target",
+            "src/api/users.py",
+            "--constraint",
+            "no new dependency",
+        ],
+    )
+
+    assert result.exit_code == 0
+    spec = fake_facade.specs[0]
+    assert spec.acceptance == ("pytest tests -x", "ruff check src")
+    assert spec.target_paths == ("src/api/users.py",)
+    assert spec.constraints == ("no new dependency",)
+
+
+def test_run_reads_the_goal_from_a_task_file(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade, tmp_path: Path
+) -> None:
+    task_file = tmp_path / "task.md"
+    task_file.write_text("Fix the parser\n", encoding="utf-8")
+
+    result = runner.invoke(cli_app, ["run", "--config", "agents.yaml", "--task-file", str(task_file)])
+
+    assert result.exit_code == 0
+    assert fake_facade.specs[0].goal == "Fix the parser\n"
+
+
+def test_run_json_output_is_plain_json(runner: CliRunner, cli_app: Any) -> None:
+    result = runner.invoke(
+        cli_app,
+        ["run", "--config", "agents.yaml", "--goal", "Fix", "--json"],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["run_id"] == "run-1"
+    assert payload["status"] == "completed"
+    assert payload["branch"] == "orchid-coding/run-1"
+    assert "tasks" in payload
+
+
+def test_async_returns_the_run_id_before_the_run(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(
+        cli_app,
+        ["run", "--config", "agents.yaml", "--goal", "Fix", "--async"],
+    )
+
+    assert result.exit_code == 0
+    assert result.output.strip() == "async-run-1"
+    assert fake_facade.calls == ["submit"]
+    assert fake_facade.specs[0].goal == "Fix"
+
+
+def test_async_without_an_emitter_fails_without_a_traceback(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    fake_facade.submit_error = CodingFacadeError("async_unavailable", "async submission needs a signal emitter")
+
+    result = runner.invoke(
+        cli_app,
+        ["run", "--config", "agents.yaml", "--goal", "Fix", "--async"],
+    )
+
+    assert result.exit_code == 2
+    assert "async_unavailable" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_async_json_output_is_plain_json(runner: CliRunner, cli_app: Any) -> None:
+    result = runner.invoke(
+        cli_app,
+        ["run", "--config", "agents.yaml", "--goal", "Fix", "--async", "--json"],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload == {"run_id": "async-run-1", "status": "submitted"}
+
+
+def test_config_failure_exits_two(runner: CliRunner, fake_surfaces: FakeSurfaces) -> None:
+    def failing_factory(config: str | None, repository: Path | None) -> Any:
+        raise CodingFacadeError("config_invalid", "invalid coding configuration")
+
+    app = build_app(failing_factory, surfaces=fake_surfaces.as_surfaces())
+    result = runner.invoke(app, ["run", "--config", "agents.yaml", "--goal", "Fix"])
+
+    assert result.exit_code == 2
+    assert "config_invalid" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_missing_goal_is_a_validation_error(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(cli_app, ["run", "--config", "agents.yaml"])
+
+    assert result.exit_code == 2
+    assert "--goal" in result.output
+    assert fake_facade.calls == []
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected"),
+    [
+        ("completed", None, 0),
+        ("paused", "approval required", 0),
+        ("failed", "boom", 3),
+        ("partial", "one task failed", 3),
+        ("aborted", "deadline exceeded", 4),
+    ],
+)
+def test_run_exit_codes_follow_the_terminal_status(
+    runner: CliRunner,
+    cli_app: Any,
+    fake_facade: FakeFacade,
+    status: str,
+    detail: str | None,
+    expected: int,
+) -> None:
+    fake_facade.result = make_result(status=status, detail=detail)
+
+    result = runner.invoke(cli_app, ["run", "--config", "agents.yaml", "--goal", "Fix"])
+
+    assert result.exit_code == expected
+
+
+# ── CLI: reads and decisions ──────────────────────────────────
+
+
+def test_status_not_found_exits_five(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.status_error = CodingFacadeError("run_not_found", "coding run 'missing' was not found")
+
+    result = runner.invoke(cli_app, ["status", "missing"])
+
+    assert result.exit_code == 5
+    assert "run_not_found" in result.output
+
+
+def test_status_json_is_plain_json(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.status_result = make_result(status="paused", detail="approval required", approval_id="ap-1")
+
+    result = runner.invoke(cli_app, ["status", "run-1", "--json"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "paused"
+    assert payload["approval_id"] == "ap-1"
+    assert fake_facade.run_ids == ["run-1"]
+
+
+def test_show_diff_prints_the_accumulated_diff(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.status_result = make_result(diff=DIFF)
+
+    result = runner.invoke(cli_app, ["show", "run-1", "--diff"])
+
+    assert result.exit_code == 0
+    assert "diff --git a/src/app.py b/src/app.py" in result.output
+    assert "+value = 2" in result.output
+
+
+def test_approve_records_the_decision(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(cli_app, ["approve", "run-1", "--decision", "approve", "--remember"])
+
+    assert result.exit_code == 0
+    assert fake_facade.calls == ["resume"]
+    decision = fake_facade.decisions[0]
+    assert decision.decision == "approve"
+    assert decision.remember is True
+    assert decision.edits == ()
+
+
+def test_approve_conflict_exits_three(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.resume_error = CodingFacadeError("approval_conflict", "already decided differently")
+
+    result = runner.invoke(cli_app, ["approve", "run-1"])
+
+    assert result.exit_code == 3
+    assert "approval_conflict" in result.output
+
+
+def test_approve_edit_without_edits_is_a_validation_error(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    result = runner.invoke(cli_app, ["approve", "run-1", "--decision", "edit"])
+
+    assert result.exit_code == 2
+    assert "--edits" in result.output
+    assert fake_facade.calls == []
+
+
+def test_approve_edit_loads_preformed_symbol_edits(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade, tmp_path: Path
+) -> None:
+    edits_file = tmp_path / "edits.json"
+    edits_file.write_text(
+        json.dumps(
+            [
+                {
+                    "anchor": {"file": "src/app.py", "symbol": "main", "kind": "function"},
+                    "op": "replace",
+                    "new_text": "def main():\n    return 2\n",
+                    "rationale": "keep the helper",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(cli_app, ["approve", "run-1", "--decision", "edit", "--edits", str(edits_file)])
+
+    assert result.exit_code == 0
+    decision = fake_facade.decisions[0]
+    assert decision.decision == "edit"
+    assert len(decision.edits) == 1
+    assert isinstance(decision.edits[0], SymbolEdit)
+    assert decision.edits[0].anchor.file == "src/app.py"
+    assert decision.edits[0].new_text.startswith("def main")
+
+
+def test_reject_passes_feedback(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(cli_app, ["reject", "run-1", "--feedback", "use the existing helper"])
+
+    assert result.exit_code == 0
+    decision = fake_facade.decisions[0]
+    assert decision.decision == "reject"
+    assert decision.feedback == "use the existing helper"
+
+
+def test_abort_keeps_the_command_successful(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    result = runner.invoke(cli_app, ["abort", "run-1"])
+
+    assert result.exit_code == 0
+    assert "aborted: run-1" in result.output
+    assert fake_facade.calls == ["abort"]
+
+
+def test_internal_error_exits_one(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.run_error = RuntimeError("unexpected boom")
+
+    result = runner.invoke(cli_app, ["run", "--config", "agents.yaml", "--goal", "Fix"])
+
+    assert result.exit_code == 1
+    assert "internal_error" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_report_markdown_and_json(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
+    fake_facade.status_result = make_result(detail="two tasks committed", diff=DIFF)
+
+    markdown = runner.invoke(cli_app, ["report", "run-1"])
+    assert markdown.exit_code == 0
+    assert "# Coding run run-1" in markdown.output
+    assert "## Tasks" in markdown.output
+    assert "## Diff" in markdown.output
+
+    machine = runner.invoke(cli_app, ["report", "run-1", "--output", "json"])
+    assert machine.exit_code == 0
+    payload = json.loads(machine.output)
+    assert payload["run_id"] == "run-1"
+    assert payload["diff"] == DIFF
+
+
+# ── CLI: read-only surfaces ───────────────────────────────────
+
+
+def test_map_prints_the_rendered_map(runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces) -> None:
+    result = runner.invoke(cli_app, ["map", "--budget", "4000"])
+
+    assert result.exit_code == 0
+    assert result.output.strip() == fake_surfaces.map_text
+    loaded, budget = fake_surfaces.repo_map_calls[0]
+    assert budget == 4000
+    assert loaded is fake_surfaces.loaded
+
+
+def test_map_rejects_a_non_positive_budget(runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces) -> None:
+    result = runner.invoke(cli_app, ["map", "--budget", "0"])
+
+    assert result.exit_code == 2
+    assert "--budget" in result.output
+    assert fake_surfaces.repo_map_calls == []
+
+
+def test_quota_plain_and_json(runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces) -> None:
+    plain = runner.invoke(cli_app, ["quota", "--window", "week"])
+    assert plain.exit_code == 0
+    assert "planner-model planner week" in plain.output
+    assert "used=120" in plain.output
+    assert fake_surfaces.quota_calls[-1][1] == "week"
+
+    machine = runner.invoke(cli_app, ["quota", "--json"])
+    assert machine.exit_code == 0
+    payload = json.loads(machine.output)
+    assert payload[0]["model"] == "planner-model"
+    assert payload[0]["remaining"] == 880
+
+
+def test_quota_rejects_an_unknown_window(runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces) -> None:
+    result = runner.invoke(cli_app, ["quota", "--window", "day"])
+
+    assert result.exit_code == 2
+    assert "--window" in result.output
+    assert fake_surfaces.quota_calls == []
+
+
+def test_host_tools_list_plain_and_json(runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces) -> None:
+    plain = runner.invoke(cli_app, ["host-tools", "list"])
+    assert plain.exit_code == 0
+    assert "pytest: ready" in plain.output
+    assert "sha256=cccccccccccc" in plain.output
+
+    machine = runner.invoke(cli_app, ["host-tools", "list", "--json"])
+    assert machine.exit_code == 0
+    payload = json.loads(machine.output)
+    assert payload[0]["name"] == "pytest"
+    assert payload[0]["ready"] is True
+
+
+# ── CLI: packaging and boundaries ─────────────────────────────
+
+
+def test_entry_point_is_declared_in_pyproject() -> None:
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    import tomllib
+
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    commands = data["project"]["entry-points"]["orchid_cli.commands"]
+
+    assert commands["coding"] == "orchid_coding.cli.app:app"
+
+
+def test_importing_the_cli_does_not_import_the_host_cli_or_the_api(tmp_path: Path) -> None:
+    package_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(package_root / "src")
+    code = (
+        "import sys\n"
+        "import orchid_coding.cli.app\n"
+        "assert 'orchid_cli' not in sys.modules, 'orchid_cli leaked into the plugin'\n"
+        "assert 'orchid_api' not in sys.modules, 'orchid_api leaked into the plugin'\n"
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_map_uses_the_real_config_loader_and_surfaces(tmp_path: Path) -> None:
+    config = _write_config(tmp_path)
+    app = build_app()
+    runner = CliRunner()
+
+    mapped = runner.invoke(app, ["map", "--config", str(config)])
+    assert mapped.exit_code == 0, mapped.output
+    assert "repo map" in mapped.output
+
+    quota = runner.invoke(app, ["quota", "--config", str(config)])
+    assert quota.exit_code == 0, quota.output
+    assert "no quota usage recorded" in quota.output
+
+    host_tools = runner.invoke(app, ["host-tools", "list", "--config", str(config)])
+    assert host_tools.exit_code == 0, host_tools.output
+    assert "no host tools declared" in host_tools.output
+
+
+# ── Facade fakes ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class FakeGit:
+    """A Worktree adapter that never touches a repository."""
+
+    repository: Path
+    worktree_root: Path
+    base_ref: str = "main"
+    instances: ClassVar[list[FakeGit]] = []
+    created: list[str] = field(default_factory=list, compare=False)
+    loaded: list[str] = field(default_factory=list, compare=False)
+    disposed: list[OrchidWorkspace] = field(default_factory=list, compare=False)
+
+    def __post_init__(self) -> None:
+        FakeGit.instances.append(self)
+
+    def create(self, run_id: str) -> OrchidWorkspace:
+        self.created.append(run_id)
+        return self._handle(run_id)
+
+    def load(self, run: CodingRun) -> OrchidWorkspace:
+        self.loaded.append(run.id)
+        return self._handle(run.id, run)
+
+    def diff(self, workspace: OrchidWorkspace) -> str:
+        return DIFF
+
+    def head_sha(self, workspace: OrchidWorkspace) -> str:
+        return HEAD_SHA
+
+    def dispose(self, workspace: OrchidWorkspace) -> None:
+        self.disposed.append(workspace)
+
+    @staticmethod
+    def _handle(run_id: str, run: CodingRun | None = None) -> OrchidWorkspace:
+        return OrchidWorkspace(
+            root=Path(f"/fake/worktrees/{run_id}"),
+            repository=Path("/fake/repository"),
+            base_ref=(run.base_ref if run and run.base_ref else "main"),
+            base_sha=(run.base_sha if run and run.base_sha else BASE_SHA),
+            branch=(run.branch if run and run.branch else f"orchid-coding/{run_id}"),
+            run_id=run_id,
+        )
+
+
+class FakeSandbox:
+    def __init__(self) -> None:
+        self.started = 0
+        self.disposed = 0
+
+    async def start(self) -> None:
+        self.started += 1
+
+    async def execute(self, argv: Any, *, timeout: float | None = None) -> Any:
+        raise AssertionError("the fake facade tests never execute a sandbox command")
+
+    async def read_text(self, path: str) -> str:
+        raise AssertionError("the fake facade tests never read a sandbox file")
+
+    async def write_text(self, path: str, content: str) -> None:
+        raise AssertionError("the fake facade tests never write a sandbox file")
+
+    async def dispose(self) -> None:
+        self.disposed += 1
+
+
+class RecordingSandbox(FakeSandbox):
+    instances: ClassVar[list[RecordingSandbox]] = []
+
+    def __init__(self, *, workspace: OrchidWorkspace, config: Any) -> None:
+        super().__init__()
+        self.workspace = workspace
+        self.config = config
+        RecordingSandbox.instances.append(self)
+
+
+class FakeOrchestrator:
+    """Planner and executor in one; every instance records its construction."""
+
+    instances: ClassVar[list[FakeOrchestrator]] = []
+    mode: ClassVar[str] = "commit"
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.executed = 0
+        self.disposed = 0
+        self.feedbacks: list[str | None] = []
+        FakeOrchestrator.instances.append(self)
+
+    async def plan(self, context: Any) -> list[CodingTaskSpec]:
+        return [context.request]
+
+    async def execute(self, task: RunTask, context: Any) -> TaskOutcome:
+        self.executed += 1
+        self.feedbacks.append(context.feedback)
+        if FakeOrchestrator.mode == "pause":
+            store = self.kwargs["store"]
+            manager = self.kwargs["pause_manager"]
+            run = await store.get_run(task.run_id)
+            assert run is not None
+            outcome = await manager.pause(
+                run,
+                CodingApprovalRequest(
+                    run_id=run.id,
+                    task_id=task.id,
+                    kind="command",
+                    summary="the acceptance command needs approval",
+                ),
+            )
+            assert outcome.approval is not None
+            FakeOrchestrator.mode = "commit"
+            return TaskOutcome.paused(approval_id=outcome.approval.id, detail="approval required")
+        return TaskOutcome.committed(verifier_verdict="pass")
+
+    async def dispose(self) -> None:
+        self.disposed += 1
+        sandbox = self.kwargs.get("sandbox")
+        if sandbox is not None:
+            await sandbox.dispose()
+
+
+class RecordingEmitter:
+    def __init__(self) -> None:
+        self.envelopes: list[Any] = []
+
+    async def emit(self, envelope: Any) -> Any:
+        self.envelopes.append(envelope)
+        return envelope
+
+
+@pytest.fixture(autouse=True)
+def _reset_facade_fakes() -> None:
+    FakeGit.instances.clear()
+    RecordingSandbox.instances.clear()
+    FakeOrchestrator.instances.clear()
+    FakeOrchestrator.mode = "commit"
+
+
+_OPEN_FACADES: list[OrchidCodingAgent] = []
+
+
+@pytest.fixture(autouse=True)
+async def _close_open_facades() -> Any:
+    yield
+    for facade in _OPEN_FACADES:
+        try:
+            await facade.close()
+        except Exception:  # noqa: BLE001, S110 - a failing test must not hang on an open store
+            pass
+    _OPEN_FACADES.clear()
+
+
+def _write_config(tmp_path: Path) -> Path:
+    repository = tmp_path / "repository"
+    repository.mkdir(exist_ok=True)
+    (repository / "README.md").write_text("initial\n", encoding="utf-8")
+    config = tmp_path / "agents.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                "agents:",
+                "  planner:",
+                "    description: Planner",
+                "    prompt: Plan the task.",
+                "  implementer:",
+                "    description: Implementer",
+                "    prompt: Implement the task.",
+                "  verifier:",
+                "    description: Verifier",
+                "    prompt: Verify the task.",
+                "coding:",
+                "  workspace:",
+                f"    repository: {repository}",
+                f"    worktree_root: {tmp_path / 'worktrees'}",
+                "    base_ref: main",
+                "  roles:",
+                "    planner: {agent: planner}",
+                "    implementer: {agent: implementer}",
+                "    verifier: {agent: verifier}",
+                "  store:",
+                f"    path: {tmp_path / 'coding.db'}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+def _make_facade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: OrchidSQLiteCodingStore | None = None,
+    sandbox: Any | None = None,
+    signal_emitter: Any | None = None,
+) -> OrchidCodingAgent:
+    config = _write_config(tmp_path)
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    monkeypatch.setattr(facade_module, "CodingOrchestrator", FakeOrchestrator)
+    facade = OrchidCodingAgent.from_config_path(
+        config,
+        store=store,
+        sandbox=sandbox,
+        signal_emitter=signal_emitter,
+    )
+    _OPEN_FACADES.append(facade)
+    return facade
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+async def _seed_run(
+    store: OrchidSQLiteCodingStore,
+    run_id: str,
+    *,
+    status: str = "paused",
+    with_task: bool = False,
+    with_approval: bool = False,
+) -> tuple[CodingRun, CodingTask | None, CodingApproval | None]:
+    run = await store.create_run(
+        CodingRun(
+            id=run_id,
+            goal="Fix the parser",
+            status=status,
+            workspace_path=f"/fake/worktrees/{run_id}",
+            created_at=_now(),
+            updated_at=_now(),
+            base_ref="main",
+            base_sha=BASE_SHA,
+            branch=f"orchid-coding/{run_id}",
+            started_at=_now(),
+        )
+    )
+    task = None
+    approval = None
+    if with_task:
+        spec = CodingTaskSpec(goal=run.goal, acceptance=("pytest tests -x",))
+        task = await store.create_task(
+            CodingTask(
+                id=f"{run_id}-task-001",
+                run_id=run_id,
+                sequence=1,
+                goal=spec.goal,
+                status="pending",
+                created_at=_now(),
+                updated_at=_now(),
+                acceptance=spec.acceptance,
+                payload={"request": spec.as_dict()},
+            )
+        )
+    if with_approval and task is not None:
+        approval = await store.create_approval(
+            CodingApproval(
+                id=f"{run_id}-approval",
+                run_id=run_id,
+                task_id=task.id,
+                kind="command",
+                created_at=_now(),
+                request={
+                    "kind": "command",
+                    "task_id": task.id,
+                    "summary": "the acceptance command needs approval",
+                    "diff": "",
+                    "edits": [],
+                    "risk": "high",
+                },
+            )
+        )
+    return run, task, approval
+
+
+# ── Facade: construction and async submission ─────────────────
+
+
+def test_facade_loads_config_and_roles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox())
+
+    assert facade.roles.planner.agent == "planner"
+    assert facade.config.workspace.repository == tmp_path / "repository"
+    assert facade.warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_submit_emits_the_run_id_for_the_async_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    emitter = RecordingEmitter()
+    facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox(), signal_emitter=emitter)
+    spec = CodingTaskSpec(goal="Fix", acceptance=("pytest",), target_paths=("src/app.py",), constraints=("no deps",))
+
+    run_id = await facade.submit(spec)
+
+    envelope = emitter.envelopes[0]
+    assert envelope.type == "coding.task.requested"
+    assert envelope.payload["run_id"] == run_id
+    assert envelope.payload["goal"] == "Fix"
+    assert envelope.payload["acceptance"] == ["pytest"]
+    assert envelope.payload["target_paths"] == ["src/app.py"]
+    assert envelope.payload["constraints"] == ["no deps"]
+    assert envelope.payload["base_ref"] == "main"
+    assert envelope.source == "coding"
+    assert envelope.tenant_key == "default"
+    assert envelope.dedupe_key == f"coding:{run_id}"
+    assert envelope.occurred_at.tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_submit_without_an_emitter_is_async_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox())
+
+    with pytest.raises(CodingFacadeError) as caught:
+        await facade.submit(CodingTaskSpec(goal="Fix"))
+
+    assert caught.value.code == "async_unavailable"
+    assert caught.value.exit_code == 2
+
+
+# ── Facade: start, status, pending, resume, abort ─────────────
+
+
+@pytest.mark.asyncio
+async def test_start_uses_the_run_id_from_the_coding_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    result = await facade.start(
+        {
+            "run_id": "run-from-signal",
+            "goal": "Fix the parser",
+            "acceptance": ["pytest tests -x"],
+            "target_paths": ["src/parser.py"],
+            "constraints": ["no new dependency"],
+            "base_ref": "main",
+        }
+    )
+
+    assert result.run_id == "run-from-signal"
+    assert result.status == "completed"
+    assert FakeGit.instances[0].created == ["run-from-signal"]
+    orchestrator = FakeOrchestrator.instances[0]
+    assert orchestrator.executed == 1
+    assert orchestrator.disposed == 1
+    assert orchestrator.kwargs["roles"] is facade.roles
+    assert orchestrator.kwargs["store"] is store
+    assert orchestrator.kwargs["sandbox"] is facade._sandbox
+    assert orchestrator.kwargs["ledger"] is None
+    assert orchestrator.kwargs["limits"] == facade.config.limits
+    assert orchestrator.kwargs["target_config"] == facade.config.target
+    assert orchestrator.kwargs["context_config"] == facade.config.context
+    assert orchestrator.kwargs["pause_manager"] is facade._pause_manager
+    worktree = tmp_path / "worked"
+    worktree.mkdir()
+    (worktree / "app.py").write_text("value = 1\n", encoding="utf-8")
+    assert orchestrator.kwargs["applier_factory"](worktree) is not None
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_start_refuses_an_existing_run_before_creating_a_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="completed")
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    with pytest.raises(CodingFacadeError) as caught:
+        await facade.start({"run_id": "run-1", "goal": "Fix"})
+
+    assert caught.value.code == "invalid_run_state"
+    assert FakeGit.instances[0].created == []
+    await facade.close()
+
+
+def test_facade_builds_a_quota_ledger_when_models_are_declared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    (repository / "README.md").write_text("initial\n", encoding="utf-8")
+    config = tmp_path / "quota.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                "agents:",
+                "  planner:",
+                "    description: Planner",
+                "    prompt: Plan the task.",
+                "    llm: {model: test/bulk}",
+                "  implementer:",
+                "    description: Implementer",
+                "    prompt: Implement the task.",
+                "    llm: {model: test/bulk}",
+                "  verifier:",
+                "    description: Verifier",
+                "    prompt: Verify the task.",
+                "    llm: {model: test/review}",
+                "coding:",
+                "  workspace:",
+                f"    repository: {repository}",
+                f"    worktree_root: {tmp_path / 'worktrees'}",
+                "  roles:",
+                "    planner: {agent: planner}",
+                "    implementer: {agent: implementer}",
+                "    verifier: {agent: verifier}",
+                "  quota:",
+                "    models:",
+                "      test/bulk: {role: bulk, limits: {5h: 1000, week: 10000}}",
+                "      test/review: {role: review, limits: {5h: 500, week: 5000}}",
+                "  store:",
+                f"    path: {tmp_path / 'coding.db'}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    facade = OrchidCodingAgent.from_config_path(config, sandbox=FakeSandbox())
+    _OPEN_FACADES.append(facade)
+
+    assert facade._ledger is not None
+    assert isinstance(facade._budget_for("run-1"), QuotaBudgetCounter)
+
+
+@pytest.mark.asyncio
+async def test_start_rejects_invalid_coding_input_before_creating_a_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox())
+
+    with pytest.raises(CodingFacadeError) as caught:
+        await facade.start({"acceptance": ["pytest"]})
+
+    assert caught.value.code == "config_invalid"
+    assert FakeGit.instances[0].created == []
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_status_reads_the_store_without_building_a_sandbox_or_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="running")
+    monkeypatch.setattr(
+        facade_module,
+        "OrchidDockerSandbox",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("status must not build a sandbox")),
+    )
+    facade = _make_facade(tmp_path, monkeypatch, store=store)
+
+    result = await facade.status("run-1")
+
+    assert result.run_id == "run-1"
+    assert result.status == "running"
+    assert FakeOrchestrator.instances == []
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_status_for_an_unknown_run_is_run_not_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox())
+
+    with pytest.raises(CodingFacadeError) as caught:
+        await facade.status("missing")
+
+    assert caught.value.code == "run_not_found"
+    assert caught.value.exit_code == 5
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_approval_returns_the_rich_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="paused", with_task=True, with_approval=True)
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    pending = await facade.pending_approval("run-1")
+
+    assert pending is not None
+    assert pending.run_id == "run-1"
+    assert pending.kind == "command"
+    assert pending.risk == "high"
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_loads_the_workspace_and_builds_a_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="paused", with_task=True, with_approval=True)
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    result = await facade.resume("run-1", CodingApprovalDecision(decision="approve"))
+
+    assert result.status == "completed"
+    assert FakeGit.instances[0].loaded == ["run-1"]
+    assert len(FakeOrchestrator.instances) == 1
+    assert FakeOrchestrator.instances[0].executed == 1
+    assert FakeOrchestrator.instances[0].disposed == 1
+    stored = await store.get_run("run-1")
+    assert stored is not None
+    assert stored.status == "completed"
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_resume_uses_the_recorded_decision_and_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    _, _, approval = await _seed_run(store, "run-1", status="paused", with_task=True, with_approval=True)
+    assert approval is not None
+    await store.decide_approval(
+        approval.id,
+        "reject",
+        at=_now(),
+        feedback="use the existing helper",
+    )
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    result = await facade.resume("run-1", feedback="use the existing helper")
+
+    assert result.status == "completed"
+    assert FakeGit.instances[0].loaded == ["run-1"]
+    assert FakeOrchestrator.instances[0].feedbacks == ["use the existing helper"]
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_without_a_pending_approval_is_approval_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="paused", with_task=True)
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    with pytest.raises(CodingFacadeError) as caught:
+        await facade.resume("run-1", CodingApprovalDecision(decision="approve"))
+
+    assert caught.value.code == "approval_not_found"
+    assert caught.value.exit_code == 5
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_loads_the_workspace_snapshots_and_keeps_the_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await _seed_run(store, "run-1", status="running", with_task=True)
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+
+    await facade.abort("run-1")
+
+    stored = await store.get_run("run-1")
+    assert stored is not None
+    assert stored.status == "aborted"
+    assert stored.branch == "orchid-coding/run-1"
+    assert FakeGit.instances[0].loaded == ["run-1"]
+    assert FakeOrchestrator.instances == []
+    await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_after_a_pause_builds_a_fresh_sandbox_and_orchestrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=None)
+    # The facade imports the Docker class lazily at sandbox construction; patch
+    # the module name so the test observes one instance per attempt.
+    monkeypatch.setattr(facade_module, "OrchidDockerSandbox", RecordingSandbox)
+    FakeOrchestrator.mode = "pause"
+
+    paused = await facade.run(CodingTaskSpec(goal="Fix", acceptance=("pytest",)))
+    assert paused.status == "paused"
+    pending = await facade.pending_approval(paused.run_id)
+    assert pending is not None
+
+    completed = await facade.resume(paused.run_id, CodingApprovalDecision(decision="approve"))
+
+    assert completed.status == "completed"
+    assert len(RecordingSandbox.instances) == 2
+    assert [sandbox.disposed for sandbox in RecordingSandbox.instances] == [1, 1]
+    assert len(FakeOrchestrator.instances) == 2
+    assert [orchestrator.disposed for orchestrator in FakeOrchestrator.instances] == [1, 1]
+    assert FakeGit.instances[0].loaded == [paused.run_id]
+    await facade.close()
