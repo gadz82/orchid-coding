@@ -20,7 +20,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from orchid_coding.config.schema import SandboxConfig
@@ -459,7 +459,8 @@ async def _run_task(
                 continue
 
             no_op_recheck = edit.anchor.kind == "module" and edit.new_text == request.file_body
-            if edit.anchor.file != task.target_file:
+            edit_file = _normalise_target_path(edit.anchor.file)
+            if edit_file != task.target_file:
                 escaped_edits += 1
                 attempts.append(
                     AttemptReport(
@@ -471,7 +472,9 @@ async def _run_task(
                     )
                 )
                 continue
-            if not no_op_recheck and (edit.anchor.symbol != task.target_symbol or edit.anchor.kind != task.target_kind):
+            if not no_op_recheck and (
+                edit.anchor.symbol.strip() != task.target_symbol.strip() or edit.anchor.kind != task.target_kind
+            ):
                 attempts.append(
                     AttemptReport(
                         number=number,
@@ -628,6 +631,13 @@ def _feedback_from(attempt: AttemptReport) -> str:
 def _combined_output(stdout: str, stderr: str) -> str:
     parts = [part.strip() for part in (stdout, stderr) if part and part.strip()]
     return "\n".join(parts)[:MAX_REPORT_OUTPUT]
+
+
+def _normalise_target_path(value: str) -> str:
+    pure = PurePosixPath(value)
+    if pure.is_absolute() or ".." in pure.parts:
+        return value
+    return pure.as_posix()
 
 
 def _elapsed_ms(started: float, finished: float) -> float:

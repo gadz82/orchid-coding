@@ -8,6 +8,7 @@ OUT="$out_dir/benchmark-app" ./scripts/build.sh
 test -x "$out_dir/benchmark-app"
 output="$("$out_dir/benchmark-app")"
 test "$output" = "2500"
-grep -v '^[[:space:]]*#' scripts/build.sh | grep -q -- '-trimpath'
-grep -v '^[[:space:]]*#' scripts/build.sh | grep -q -- 'go build'
+build_line="$(grep -v '^[[:space:]]*#' scripts/build.sh | grep -E 'go[[:space:]]+build' | head -n 1 | sed 's/[[:space:]]#.*$//')"
+test -n "$build_line"
+printf '%s\n' "$build_line" | grep -q -- '-trimpath'
 rm -rf "$out_dir"

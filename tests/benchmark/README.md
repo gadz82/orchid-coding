@@ -27,13 +27,14 @@ stripping, Go 1.23.
 
 The recorded implementer returns one pre-written `SymbolEdit` per task. The harness applies it
 through the real `EditApplier`, retries up to three attempts with feedback, then calls the sandbox
-port. Unit tests replace the sandbox at its port with a fake and never require Docker:
+port. Unit cases replace the sandbox at its port with a fake; the integration cases run the real
+Docker checks (P-011), so the default non-e2e gate requires Docker:
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m pytest tests/benchmark/test_gate.py -m 'not e2e' -x --no-cov
 ```
 
-With Docker available, the same recorded set can be measured against the real checks:
+The same recorded set can be measured standalone against the real checks:
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m tests.benchmark.harness --mode recorded
@@ -97,5 +98,6 @@ monotonic elapsed times, always non-negative.
 - The default Docker policy has network `none`, a read-only root, and an allowlist that includes
   `./check.sh`, Python, Node, Go, grep and cat. The image is resolved from the fixture's
   `Dockerfile.coding`.
-- The recorded unit gate injects a fake sandbox at the port and asserts the exact argv, so
-  `pytest -m 'not e2e'` needs neither Docker nor a model provider.
+- The fast unit cases inject a fake sandbox at the port and assert the exact argv; the
+  integration cases run the real Docker checks. `pytest -m 'not e2e'` therefore needs Docker but
+  never a model provider.

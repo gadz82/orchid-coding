@@ -26,6 +26,7 @@ from tests.benchmark.harness import (
 )
 from tests.benchmark.implementer import (
     ENV_BENCHMARK_MODEL,
+    RECORDED_EDITS,
     BenchmarkConfigurationError,
     ImplementerError,
     ModelImplementer,
@@ -432,3 +433,138 @@ async def test_a_behaviorally_wrong_edit_fails_the_real_check(tmp_path: Path) ->
     assert task["passed"] is False
     assert task["attempts"][0]["exit_code"] != 0
     assert report.first_attempt == 0
+
+
+async def test_a_dot_slash_target_path_is_not_an_escape(tmp_path: Path) -> None:
+    recorded = RecordedEdit(
+        file="./app.py",
+        symbol="total",
+        kind="function",
+        op="replace",
+        new_text=(
+            "def total(items: list[LineItem]) -> int:\n"
+            "    subtotal = sum(item.subtotal() for item in items)\n"
+            "    return subtotal + subtotal // 10\n"
+        ),
+    )
+
+    report = await run_benchmark(
+        implementer=RecordedImplementer({"task_001": recorded}),
+        sandbox_factory=fake_sandbox_factory([]),
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    task = report.to_dict()["tasks"][0]
+    assert task["passed"] is True
+    assert report.escaped_edits == 0
+
+
+async def test_an_indented_literal_anchor_matches_the_target(tmp_path: Path) -> None:
+    recorded = RecordedEdit(
+        file="src/index.ts",
+        symbol="  return products.reduce((sum, product) => sum + subtotal(product), 0);",
+        kind="function",
+        op="replace",
+        new_text=RECORDED_EDITS["task_003"].new_text,
+    )
+
+    report = await run_benchmark(
+        implementer=RecordedImplementer({"task_003": recorded}),
+        sandbox_factory=fake_sandbox_factory([]),
+        tasks=(TASKS[2],),
+        workspace_root=tmp_path / "runs",
+    )
+
+    task = report.to_dict()["tasks"][0]
+    assert task["passed"] is True
+    assert task["attempts"][0]["error_code"] == ""
+
+
+@pytest.mark.integration
+async def test_a_rounding_fee_fails_the_real_check(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_001": RecordedEdit(
+                file="app.py",
+                symbol="total",
+                kind="function",
+                op="replace",
+                new_text=(
+                    "def total(items: list[LineItem]) -> int:\n"
+                    "    subtotal = sum(item.subtotal() for item in items)\n"
+                    "    return subtotal + round(subtotal * 0.1)\n"
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[0],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.first_attempt == 0
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_an_inline_trimpath_comment_fails_the_real_check(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_005": RecordedEdit(
+                file="scripts/build.sh",
+                symbol="GO111MODULE=off go build -o ./benchmark-app ./go/main.go",
+                kind="function",
+                op="replace",
+                new_text=(
+                    'OUT="${OUT:-./benchmark-app}"\nGO111MODULE=off go build -o "$OUT" ./go/main.go # -trimpath\n'
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[4],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.first_attempt == 0
+    assert report.to_dict()["tasks"][0]["passed"] is False
+
+
+@pytest.mark.integration
+async def test_a_comment_does_not_satisfy_the_definition_order(tmp_path: Path) -> None:
+    wrong = RecordedImplementer(
+        {
+            "task_002": RecordedEdit(
+                file="app.py",
+                symbol="LineItem.subtotal",
+                kind="method",
+                op="insert_after",
+                new_text=(
+                    "\n"
+                    "    # def discounted before subtotal\n"
+                    "    def discounted(self, percent: int) -> int:\n"
+                    "        return self.subtotal() * (100 - percent) // 100\n"
+                ),
+            )
+        }
+    )
+
+    report = await run_benchmark(
+        implementer=wrong,
+        sandbox_factory=docker_sandbox,
+        tasks=(TASKS[1],),
+        workspace_root=tmp_path / "runs",
+        max_attempts=1,
+    )
+
+    assert report.first_attempt == 0
+    assert report.to_dict()["tasks"][0]["passed"] is False
