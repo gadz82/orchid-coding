@@ -21,6 +21,7 @@ from orchid_coding.quota import (
     QuotaExhausted,
     QuotaLedger,
     QuotaPolicyError,
+    QuotaRoute,
     TaskCallCounter,
     active_window_keys,
     assert_independent,
@@ -126,6 +127,17 @@ class ScriptedChatModel(BaseChatModel):
 class StreamingChatModel(ScriptedChatModel):
     """A scripted model that streams two chunks."""
 
+    def _stream(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        self._calls.append(messages)
+        yield ChatGenerationChunk(message=AIMessageChunk(content="ab"))
+        yield ChatGenerationChunk(message=AIMessageChunk(content="cd"))
+
     async def _astream(
         self,
         messages: Any,
@@ -136,6 +148,47 @@ class StreamingChatModel(ScriptedChatModel):
         self._calls.append(messages)
         yield ChatGenerationChunk(message=AIMessageChunk(content="ab"))
         yield ChatGenerationChunk(message=AIMessageChunk(content="cd"))
+
+
+class UsageStreamingChatModel(StreamingChatModel):
+    """A stream whose final chunk carries provider usage metadata."""
+
+    async def _astream(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        self._calls.append(messages)
+        yield ChatGenerationChunk(message=AIMessageChunk(content="ab"))
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="",
+                usage_metadata={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            )
+        )
+
+
+class FailingChatModel(ScriptedChatModel):
+    """A provider that fails after consuming the request."""
+
+    async def _agenerate(
+        self,
+        messages: Any,
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        self._calls.append(messages)
+        raise RuntimeError("provider exploded")
+
+
+class FixedClock:
+    """The run session's Clock shape, not a callable."""
+
+    def now(self) -> datetime:
+        return NOW
 
 
 def _models(
@@ -219,6 +272,30 @@ def test_window_keys_reject_an_unknown_horizon() -> None:
         window_keys(NOW, ("day",))  # type: ignore[arg-type]
 
 
+def test_active_window_keys_reject_an_unknown_horizon() -> None:
+    with pytest.raises(QuotaError, match="unknown quota window"):
+        active_window_keys(NOW, "day")  # type: ignore[arg-type]
+
+
+def test_the_iso_week_keeps_the_iso_year_at_the_boundary() -> None:
+    # 2026 starts on a Thursday, so 2027-01-01 belongs to ISO 2026-W53.
+    moment = datetime(2027, 1, 1, 12, tzinfo=UTC)
+
+    assert window_keys(moment)["week"] == "week:2026-W53"
+
+
+async def test_the_five_hour_boundary_includes_the_oldest_active_hour_and_excludes_five_hours_ago() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(store)
+    await _seed(ledger, prompt_tokens=10, at=NOW - timedelta(hours=5))
+    await _seed(ledger, prompt_tokens=20, at=NOW - timedelta(hours=4))
+
+    usage = await ledger.usage(at=NOW)
+    five_hour = next(state for state in usage if state.kind == "5h")
+
+    assert five_hour.prompt_tokens == 20
+
+
 async def test_record_writes_one_row_per_window_and_keeps_tokens_separate() -> None:
     store = FakeUsageStore()
     ledger = _ledger(store)
@@ -287,6 +364,26 @@ async def test_usage_excludes_rows_outside_the_rolling_five_hour_window() -> Non
 
     assert five_hour.used_tokens == 0
     assert month.used_tokens == 40
+
+
+async def test_the_ledger_accepts_the_run_session_clock_protocol() -> None:
+    store = FakeUsageStore()
+    ledger = QuotaLedger(
+        store,  # type: ignore[arg-type]
+        models=_models(),
+        clock=FixedClock(),
+    )
+
+    rows = await ledger.record(
+        run_id="run-1",
+        agent="implementer-agent",
+        role="implementer",
+        model="primary/model",
+        prompt_tokens=1,
+        completion_tokens=0,
+    )
+
+    assert rows[0].window_key == "5h:2026-12-10T14"
 
 
 async def test_missing_usage_metadata_is_marked_estimated() -> None:
@@ -435,6 +532,52 @@ async def test_a_fallback_that_is_also_exhausted_leaves_no_usable_model() -> Non
     assert len(selection.exhausted_windows) == 2
 
 
+async def test_snapshot_with_routes_uses_the_fallback_and_does_not_write_a_decision() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(store)
+    await _seed(ledger, prompt_tokens=110)
+    route = QuotaRoute(role="implementer", primary="primary/model", fallback="fallback/model")
+
+    snapshot = await ledger.snapshot("run-1", routes=(route,), at=NOW)
+
+    assert snapshot.calls == 1
+    assert snapshot.exhausted is False
+    assert store.decisions == []
+
+
+async def test_snapshot_with_routes_reports_exhaustion_when_the_fallback_is_also_exhausted() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(
+        store,
+        models=_models(
+            primary_limits={"5h": 100, "week": 10_000, "month": 10_000},
+            fallback_limits={"5h": 100, "week": 10_000, "month": 10_000},
+        ),
+    )
+    await _seed(ledger, prompt_tokens=110)
+    await _seed(ledger, model="fallback/model", prompt_tokens=110)
+    route = QuotaRoute(role="implementer", primary="primary/model", fallback="fallback/model")
+
+    snapshot = await ledger.snapshot("run-1", routes=(route,), at=NOW)
+
+    assert snapshot.exhausted is True
+
+
+async def test_for_run_binds_the_routes_for_the_session_budget_port() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(store)
+    await _seed(ledger, prompt_tokens=10)
+    counter = ledger.for_run(
+        "run-1",
+        routes=(QuotaRoute(role="implementer", primary="primary/model", fallback="fallback/model"),),
+    )
+
+    snapshot = await counter.snapshot()
+
+    assert snapshot.calls == 1
+    assert snapshot.exhausted is False
+
+
 async def test_an_unknown_model_is_rejected() -> None:
     store = FakeUsageStore()
     ledger = _ledger(store)
@@ -542,6 +685,151 @@ async def test_the_counting_delegate_reads_response_metadata_token_usage() -> No
     assert store.rows[0].estimated is False
 
 
+async def test_tool_call_arguments_are_estimated_as_completion_text() -> None:
+    message = AIMessage(
+        content="",
+        tool_calls=[{"name": "edit", "args": {"patch": "x" * 400}, "id": "call_1"}],
+        usage_metadata={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+    )
+
+    usage = extract_usage(message, [HumanMessage(content="do it")])
+
+    assert usage.prompt_tokens == 10
+    assert usage.completion_tokens >= 90
+    assert usage.estimated is True
+
+
+async def test_the_counting_delegate_records_tool_call_tokens_when_usage_omits_them() -> None:
+    store = FakeUsageStore()
+    response = AIMessage(
+        content="",
+        tool_calls=[{"name": "edit", "args": {"patch": "x" * 400}, "id": "call_1"}],
+        usage_metadata={"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+    )
+    model, _, _, _ = _counting(store, response=response)
+
+    await model.ainvoke([HumanMessage(content="do it")])
+
+    assert store.rows[0].completion_tokens > 0
+    assert store.rows[0].estimated is True
+
+
+def test_anthropic_style_tool_use_blocks_are_not_counted_twice() -> None:
+    content = [{"type": "tool_use", "id": "call_1", "name": "edit", "input": {"patch": "x" * 400}}]
+    with_blocks = AIMessage(content=content)
+    with_both = AIMessage(
+        content=content,
+        tool_calls=[{"name": "edit", "args": {"patch": "x" * 400}, "id": "call_1"}],
+    )
+
+    assert extract_usage(with_both, []).completion_tokens == extract_usage(with_blocks, []).completion_tokens
+
+
+def test_streamed_tool_call_chunks_are_estimated_as_completion_text() -> None:
+    chunk = AIMessageChunk(
+        content="",
+        tool_call_chunks=[
+            {
+                "name": "edit",
+                "args": '{"patch":"' + "x" * 400 + '"}',
+                "id": "call_1",
+                "index": 0,
+            }
+        ],
+    )
+
+    usage = extract_usage(chunk, [HumanMessage(content="do it")])
+
+    assert usage.completion_tokens > 0
+    assert usage.estimated is True
+
+
+async def test_a_provider_failure_still_consumes_the_call_ceiling() -> None:
+    store = FakeUsageStore()
+    counter = TaskCallCounter(limit=2)
+    model = CountingChatModel(
+        delegate=FailingChatModel(AIMessage(content="unused")),
+        ledger=_ledger(store),
+        run_id="run-1",
+        agent="implementer-agent",
+        role="implementer",
+        primary_model="primary/model",
+        counter=counter,
+    )
+
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        await model.ainvoke([HumanMessage(content="hello")])
+
+    assert counter.used == 1
+    assert store.rows == []
+
+
+async def test_a_stream_at_the_ceiling_raises_the_call_ceiling_before_quota_selection() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(store, on_exhausted="stop")
+    await _seed(ledger, prompt_tokens=110)
+    counter = TaskCallCounter(limit=1)
+    counter.used = 1
+    model = CountingChatModel(
+        delegate=StreamingChatModel(AIMessage(content="unused")),
+        ledger=ledger,
+        run_id="run-1",
+        agent="implementer-agent",
+        role="implementer",
+        primary_model="primary/model",
+        counter=counter,
+    )
+
+    with pytest.raises(CallCeilingReached):
+        list(model.stream([HumanMessage(content="hello")]))
+
+    assert store.decisions == []
+
+
+async def test_a_streamed_usage_chunk_wins_over_the_estimate() -> None:
+    store = FakeUsageStore()
+    delegate = UsageStreamingChatModel(AIMessage(content="unused"))
+    counter = TaskCallCounter(limit=10)
+    model = CountingChatModel(
+        delegate=delegate,
+        ledger=_ledger(store),
+        run_id="run-1",
+        agent="implementer-agent",
+        role="implementer",
+        primary_model="primary/model",
+        counter=counter,
+    )
+
+    async for _ in model.astream([HumanMessage(content="hello")]):
+        pass
+
+    assert counter.used == 1
+    assert store.rows[0].prompt_tokens == 5
+    assert store.rows[0].completion_tokens == 2
+    assert store.rows[0].estimated is False
+
+
+def test_a_sync_stream_records_one_call() -> None:
+    store = FakeUsageStore()
+    delegate = StreamingChatModel(AIMessage(content="unused"))
+    counter = TaskCallCounter(limit=10)
+    model = CountingChatModel(
+        delegate=delegate,
+        ledger=_ledger(store),
+        run_id="run-1",
+        agent="implementer-agent",
+        role="implementer",
+        primary_model="primary/model",
+        counter=counter,
+    )
+
+    chunks = list(model.stream([HumanMessage(content="hello")]))
+
+    assert len(chunks) >= 2
+    assert counter.used == 1
+    assert len(store.rows) == 3
+
+
 async def test_the_counting_delegate_raises_the_ceiling_before_the_next_call() -> None:
     store = FakeUsageStore()
     counter = TaskCallCounter(limit=1)
@@ -590,6 +878,33 @@ async def test_the_counting_delegate_pauses_when_no_model_has_budget() -> None:
     assert delegate.calls == []
     assert counter.used == 0
     assert len(store.rows) == 3  # only the seeded usage rows
+
+
+async def test_the_counting_delegate_pauses_when_the_fallback_is_also_exhausted() -> None:
+    store = FakeUsageStore()
+    ledger = _ledger(
+        store,
+        models=_models(
+            primary_limits={"5h": 100, "week": 10_000, "month": 10_000},
+            fallback_limits={"5h": 100, "week": 10_000, "month": 10_000},
+        ),
+    )
+    await _seed(ledger, prompt_tokens=110)
+    await _seed(ledger, model="fallback/model", prompt_tokens=110)
+    model, delegate, fallback, counter = _counting(
+        store,
+        ledger=ledger,
+        response=AIMessage(content="primary"),
+        fallback_response=AIMessage(content="fallback"),
+    )
+
+    with pytest.raises(QuotaExhausted) as raised:
+        await model.ainvoke([HumanMessage(content="hello")])
+
+    assert len(raised.value.windows) == 2
+    assert delegate.calls == []
+    assert fallback is not None and fallback.calls == []
+    assert counter.used == 0
 
 
 async def test_the_counting_delegate_binds_tools_through_the_instrumented_path() -> None:
@@ -815,6 +1130,8 @@ def test_normalise_model_strips_the_provider_alias() -> None:
     assert normalise_model("OpenAI/GPT-4o") == "gpt-4o"
     assert normalise_model("gpt-4o") == "gpt-4o"
     assert normalise_model("anthropic/claude-3") == "claude-3"
+    assert normalise_model("vertex_ai/gemini-2.5") == "gemini-2.5"
+    assert normalise_model("together_ai/qwen3.7") == "qwen3.7"
 
 
 def test_assert_independent_rejects_aliases_of_the_same_model() -> None:

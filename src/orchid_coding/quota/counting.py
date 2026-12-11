@@ -73,6 +73,30 @@ class UsageTokens:
     estimated: bool
 
 
+_TOOL_CONTENT_TYPES: frozenset[str] = frozenset({"tool_use", "function_call", "tool_call"})
+
+
+def _has_tool_use_blocks(content: Any) -> bool:
+    """Whether content blocks already carry the tool payload (Anthropic-style)."""
+
+    if not isinstance(content, (list, tuple)):
+        return False
+    return any(isinstance(block, Mapping) and block.get("type") in _TOOL_CONTENT_TYPES for block in content)
+
+
+def _tool_payload(value: BaseMessage) -> str:
+    """The generated arguments of tool calls, which are completion text."""
+
+    parts: list[str] = []
+    tool_calls = getattr(value, "tool_calls", None)
+    if tool_calls:
+        parts.append(json.dumps(tool_calls, sort_keys=True, default=str))
+    tool_call_chunks = getattr(value, "tool_call_chunks", None)
+    if tool_call_chunks:
+        parts.append(json.dumps(tool_call_chunks, sort_keys=True, default=str))
+    return "".join(parts)
+
+
 def _content_text(value: Any) -> str:
     """Flatten the text a message, a chunk or a structured-output payload carries."""
 
@@ -81,7 +105,11 @@ def _content_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, BaseMessage):
-        return _content_text(value.content)
+        content = _content_text(value.content)
+        payload = _tool_payload(value)
+        if payload and not _has_tool_use_blocks(value.content):
+            return content + payload
+        return content
     if isinstance(value, Mapping):
         if "raw" in value:
             return _content_text(value["raw"])
@@ -376,15 +404,15 @@ class CountingChatModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
-        model, model_name = self._run_sync(lambda: self._selection())
         self._counter.check()
+        model, model_name = self._run_sync(lambda: self._selection())
+        self._counter.record()
         chunks: list[Any] = []
         try:
             for chunk in model.stream(messages, stop=stop, **kwargs):
                 chunks.append(chunk)
                 yield ChatGenerationChunk(message=chunk)
         finally:
-            self._counter.record()
             self._run_sync(lambda: self._record_stream(model_name, chunks, messages))
 
     async def _astream(
@@ -394,15 +422,15 @@ class CountingChatModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        model, model_name = await self._selection()
         self._counter.check()
+        model, model_name = await self._selection()
+        self._counter.record()
         chunks: list[Any] = []
         try:
             async for chunk in model.astream(messages, stop=stop, **kwargs):
                 chunks.append(chunk)
                 yield ChatGenerationChunk(message=chunk)
         finally:
-            self._counter.record()
             await self._record_stream(model_name, chunks, messages)
 
     async def _record_stream(self, model_name: str, chunks: Sequence[Any], messages: Any) -> None:

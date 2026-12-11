@@ -50,6 +50,17 @@ class QuotaError(RuntimeError):
     code = "quota_invalid"
 
 
+def _clock_now(clock: Any) -> datetime:
+    """Accept the ledger's callable and the run session's ``.now()`` protocol."""
+
+    if callable(clock):
+        return clock()
+    now = getattr(clock, "now", None)
+    if callable(now):
+        return now()
+    raise QuotaError("the quota clock must be callable or expose now()")
+
+
 def _utc(at: datetime) -> datetime:
     if at.tzinfo is None:
         return at.replace(tzinfo=UTC)
@@ -94,9 +105,12 @@ def active_window_keys(
     """Return every bucket key that contributes to ``kind`` at ``at``.
 
     Only the 5-hour horizon spans several stored buckets; the weekly and
-    monthly horizons are a single bucket.
+    monthly horizons are a single bucket. A known horizon that the ledger did
+    not declare contributes nothing.
     """
 
+    if kind not in _KNOWN_WINDOWS:
+        raise QuotaError(f"unknown quota window {kind!r}; accepted: {', '.join(sorted(_KNOWN_WINDOWS))}")
     if kind not in windows:
         return frozenset()
     moment = _utc(at)
@@ -268,7 +282,7 @@ class QuotaLedger:
         return model in self._models
 
     def _now(self, at: datetime | None) -> datetime:
-        return _utc(at or self._clock())
+        return _utc(at) if at is not None else _utc(_clock_now(self._clock))
 
     async def record(
         self,
