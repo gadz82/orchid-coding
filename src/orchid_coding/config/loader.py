@@ -12,11 +12,13 @@ model and optional fallback model must be a key in the model-id-keyed
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+from orchid_ai.config.errors import OrchidConfigError
+from orchid_ai.config.loader import interpolate_env
 from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
@@ -73,6 +75,7 @@ class LoadedCodingConfig:
     source_path: Path | None
     layers: tuple[ConfigLayer, ...]
     warnings: tuple[str, ...] = ()
+    merged_document: Mapping[str, Any] = field(default_factory=dict)
 
     def resolution_lines(self) -> tuple[str, ...]:
         lines = ["coding configuration"]
@@ -193,6 +196,11 @@ def load_coding_config(
         merged_coding = _deep_merge(merged_coding, block)
 
     try:
+        merged_document = _interpolate_non_coding_document(merged_document)
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
+
+    try:
         config = CodingConfig.model_validate(merged_coding)
     except ValidationError as exc:
         raise CodingConfigError(f"invalid coding configuration: {_format_validation_error(exc)}") from exc
@@ -240,7 +248,11 @@ def load_coding_config(
         for layer in layers
     ]
     return LoadedCodingConfig(
-        config=config, source_path=source_path, layers=tuple(resolved_layers), warnings=tuple(warnings)
+        config=config,
+        source_path=source_path,
+        layers=tuple(resolved_layers),
+        warnings=tuple(warnings),
+        merged_document=dict(merged_document),
     )
 
 
@@ -421,6 +433,21 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
         else:
             merged[key] = value
     return merged
+
+
+def _interpolate_non_coding_document(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve env placeholders outside ``coding``; host tools own their syntax."""
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return interpolate_env(value)
+        if isinstance(value, Mapping):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
+
+    return {key: (value if key == "coding" else walk(value)) for key, value in document.items()}
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
