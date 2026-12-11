@@ -540,3 +540,20 @@ async def test_a_cold_rebuild_of_one_thousand_files_stays_under_two_seconds(
     assert len(first.files) == 1_000
     assert first.files == second.files
     assert first.render(token_budget=10_000) == second.render(token_budget=10_000)
+
+
+async def test_task_paths_match_literals_before_globs_and_ignore_broken_globs(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/[draft].py", "def draft() -> None:\n    pass\n")
+    _write(root, "src/other.py", "def other() -> None:\n    pass\n")
+    repo_map = await RepoMapBuilder(root).build()
+
+    rendered = repo_map.render(
+        token_budget=10_000,
+        task_paths=("src/[draft].py", "src/[broken"),
+    )
+    headers = [line for line in rendered.splitlines() if line.startswith("src/")]
+
+    assert headers[0] == "src/[draft].py [python]"
