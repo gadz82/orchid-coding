@@ -26,6 +26,7 @@ __all__ = [
     "CodingJobBinding",
     "CodingRun",
     "CodingSession",
+    "CodingSymbolCache",
     "CodingTask",
     "CodingUsage",
     "DecisionOutcome",
@@ -149,6 +150,17 @@ class UsageWindow:
     calls: int
     estimated_tokens: int
     estimated_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class CodingSymbolCache:
+    """One parsed file entry, keyed by repository root, path and content hash."""
+
+    repo_root: str
+    path: str
+    sha256: str
+    symbols: Mapping[str, Any]
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +359,14 @@ class OrchidCodingStore(ABC):
     @abstractmethod
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         """List a run's context manifests in creation order."""
+
+    @abstractmethod
+    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
+        """Return the parsed entry for one exact file content, or ``None``."""
+
+    @abstractmethod
+    async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
+        """Store one parsed file entry and drop older content hashes for that path."""
 
     @abstractmethod
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
