@@ -17,8 +17,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from orchid_ai.config.errors import OrchidConfigError
-from orchid_ai.config.loader import interpolate_env
 from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
@@ -432,10 +430,7 @@ def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str
 
 def _read_yaml(path: Path) -> dict[str, Any]:
     try:
-        text = path.read_text(encoding="utf-8")
-        raw = yaml.safe_load(interpolate_env(text))
-    except OrchidConfigError as exc:
-        raise CodingConfigError(f"invalid environment reference in {path}: {exc}") from exc
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise CodingConfigError(f"invalid YAML in {path}: {exc}") from exc
     except OSError as exc:

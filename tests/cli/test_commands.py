@@ -9,6 +9,7 @@ is replaced, and the test asserts which instances were created and disposed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -1354,5 +1355,53 @@ def test_the_quota_surface_aggregates_real_usage_rows(tmp_path: Path) -> None:
             "remaining": 850,
             "calls": 1,
             "estimated": False,
+        }
+    ]
+
+
+_HOST_TOOL_CONFIG = """
+defaults:
+  llm:
+    model: openai/test
+agents:
+  planner:
+    description: "Plan the task."
+    prompt: "Plan."
+  implementer:
+    description: "Implement the task."
+    prompt: "Implement."
+  verifier:
+    description: "Verify the task."
+    prompt: "Verify."
+coding:
+  roles:
+    planner: {agent: planner}
+    implementer: {agent: implementer}
+    verifier: {agent: verifier}
+  host_tools:
+    - name: echo
+      argv_prefix: ["${ECHO_BIN}"]
+      executable_sha256: "{sha}"
+      requires_approval: false
+"""
+
+
+def test_host_tool_env_placeholders_survive_the_config_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    executable = Path("/bin/echo")
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    config_path = tmp_path / "coding.yaml"
+    config_path.write_text(_HOST_TOOL_CONFIG.replace("{sha}", digest), encoding="utf-8")
+    monkeypatch.setenv("ECHO_BIN", str(executable))
+
+    loaded = load_coding_config(config_path)
+    rows = CliSurfaces().host_tools(loaded)
+
+    assert rows == [
+        {
+            "name": "echo",
+            "ready": True,
+            "code": None,
+            "detail": "",
+            "sha256": digest,
         }
     ]

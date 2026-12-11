@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Protocol, Self
 
 from orchid_ai.config import OrchidAgentsConfig
+from orchid_ai.config.loader import interpolate_env
 from orchid_ai.llm_factory import build_chat_model
 
 from .agents.roles import CodingRoles, resolve_roles
@@ -121,6 +122,21 @@ EXIT_CODES: dict[str, int] = {
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
 }
+
+
+def _interpolate_agent_document(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Interpolate agents/defaults; the coding block owns its own env syntax."""
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return interpolate_env(value)
+        if isinstance(value, Mapping):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
+
+    return {key: walk(value) for key, value in document.items() if key != "coding"}
 
 
 def exit_code_for(code: str | None) -> int:
@@ -290,7 +306,7 @@ class OrchidCodingAgent:
                     "config_invalid",
                     "coding.enabled is false; enable the coding block before starting a run",
                 )
-            agents = OrchidAgentsConfig.model_validate(dict(loaded.merged_document))
+            agents = OrchidAgentsConfig.model_validate(_interpolate_agent_document(loaded.merged_document))
             roles = resolve_roles(loaded.config, agents.agents)
             policy = None
             if loaded.config.quota.models:
