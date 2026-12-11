@@ -101,7 +101,29 @@ def elide_middle(
     tail = _suffix_within(text, tail_budget, counter)
     if len(head) + len(tail) > len(text):
         head = head[: max(0, len(text) - len(tail))]
-    return f"{head}{marker}{tail}", True
+    head_limit, tail_limit = len(head), len(tail)
+    result = f"{head}{marker}{tail}"
+    if counter(result) > max_tokens:
+        # A tokenizer need not be additive: the independently fitted head and
+        # tail can still exceed the cap together. Find the largest combined
+        # prefix/suffix that the counter accepts.
+        low, high = 0, head_limit + tail_limit
+        while low < high:
+            middle = (low + high + 1) // 2
+            candidate = _split_elision(text, marker, middle, head_limit, tail_limit)
+            if counter(candidate) <= max_tokens:
+                low = middle
+            else:
+                high = middle - 1
+        result = _split_elision(text, marker, low, head_limit, tail_limit)
+    return result, True
+
+
+def _split_elision(text: str, marker: str, keep: int, head_limit: int, tail_limit: int) -> str:
+    head_len = min(head_limit, keep // 2)
+    tail_len = min(tail_limit, keep - head_len)
+    tail = text[len(text) - tail_len :] if tail_len else ""
+    return f"{text[:head_len]}{marker}{tail}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,11 +151,15 @@ class ContextBudget:
         missing = [name for name in SEGMENTS if name not in self.shares]
         if missing:
             raise ValueError(f"context.shares is missing segment(s): {', '.join(missing)}")
+        unknown = sorted(set(self.shares) - set(SEGMENTS))
+        if unknown:
+            raise ValueError(f"context.shares has unknown segment(s): {', '.join(unknown)}")
         for name in SEGMENTS:
             if self.shares[name] < 0:
                 raise ValueError(f"context.shares.{name} must not be negative")
-        if sum(self.shares[name] for name in SEGMENTS) > 1.0 + 1e-9:
-            raise ValueError("context.shares must not sum to more than 1.0")
+        total = sum(self.shares[name] for name in SEGMENTS)
+        if abs(total - 1.0) > 1e-9:
+            raise ValueError(f"context.shares must sum to 1.0 (got {total:.6f})")
 
     @classmethod
     def from_config(cls, config: ContextConfig) -> ContextBudget:

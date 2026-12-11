@@ -7,13 +7,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from orchid_coding.config.schema import ContextConfig
 from orchid_coding.context import (
+    SEGMENTS,
     ContextAssembler,
     ContextBudget,
     ContextManifest,
     elide_middle,
 )
+from orchid_coding.edit.ir import EditError
 from orchid_coding.symbols import FileEntry, RepoMap, SymbolEntry
 
 
@@ -76,7 +80,7 @@ def _assembler(
 
 SMALL_BODY = "def small():\n    return 1\n"
 OTHER_BODY = "def other():\n    return 2\n"
-BIG_BODY = "BIG-BODY-START\n" + "x" * 600 + "\nBIG-BODY-END"
+BIG_BODY = "BIG-BODY-START\n" + "x" * 300 + "\nBIG-MIDDLE\n" + "x" * 300 + "\nBIG-BODY-END"
 
 
 # ── Budget primitives ─────────────────────────────────────────────────────
@@ -101,6 +105,25 @@ def test_elide_middle_leaves_a_fitting_text_alone() -> None:
     assert truncated is False
 
 
+def test_elide_middle_handles_empty_and_marker_too_large() -> None:
+    assert elide_middle("", max_tokens=10, counter=len) == ("", False)
+    assert elide_middle("x" * 100, max_tokens=0, counter=len) == ("", True)
+    fitted, truncated = elide_middle("x" * 100, max_tokens=5, counter=len)
+
+    assert fitted == ""
+    assert truncated is True
+
+
+def test_elide_middle_respects_a_non_additive_floor_counter() -> None:
+    counter = lambda value: len(value) // 4
+
+    fitted, truncated = elide_middle("x" * 1000, max_tokens=86, counter=counter)
+
+    assert truncated is True
+    assert counter(fitted) <= 86
+    assert "[middle elided]" in fitted
+
+
 def test_the_budget_allocates_each_share() -> None:
     budget = ContextBudget.from_config(ContextConfig(total_tokens=1000))
 
@@ -110,6 +133,17 @@ def test_the_budget_allocates_each_share() -> None:
     assert budget.limit("symbols") == 450
     assert budget.limit("attempts") == 150
     assert budget.limit("tool_output") == 100
+
+
+def test_the_budget_rejects_invalid_shares() -> None:
+    shares = ContextConfig(total_tokens=10).shares.model_dump()
+
+    with pytest.raises(ValueError):
+        ContextBudget(total_tokens=10, shares={name: shares[name] * 0.9 for name in SEGMENTS})
+    with pytest.raises(ValueError):
+        ContextBudget(total_tokens=10, shares={**shares, "extra": 0.0})
+    with pytest.raises(ValueError):
+        ContextBudget(total_tokens=10, shares={**shares, "symbols": 1.0})
 
 
 # ── Assembler ─────────────────────────────────────────────────────────────
@@ -155,14 +189,29 @@ def test_an_oversized_symbol_is_omitted_whole_and_recorded() -> None:
     assembled = assembler.assemble(task=task, repo_map=repo_map, symbols=repo_map.symbols)
 
     assert "BIG-BODY-START" not in assembled.text
+    assert "BIG-MIDDLE" not in assembled.text
     assert "BIG-BODY-END" not in assembled.text
     assert SMALL_BODY in assembled.text
     assert "CONTEXT IS PARTIAL" in assembled.text
     assert assembled.manifest.partial is True
     included = {item["qualname"] for item in assembled.manifest.included}
-    dropped = {item["qualname"]: item["reason"] for item in assembled.manifest.dropped}
+    dropped = {item["qualname"]: item["reason"] for item in assembled.manifest.dropped if item.get("kind") == "symbol"}
     assert included == {"small"}
     assert dropped["big"] == "budget"
+
+
+def test_three_symbol_separators_do_not_overrun_the_symbol_share() -> None:
+    names = ("a", "b", "c")
+    bodies = {name: "x" * 53 for name in names}
+    symbols = [_symbol(f"src/{name}.py", name) for name in names]
+    repo_map = _map(*(_file(symbol.path, symbol) for symbol in symbols))
+    assembler = _assembler(reader=FakeReader(bodies))
+
+    assembled = assembler.assemble(task=Task(goal="Use a b c"), repo_map=repo_map, symbols=symbols)
+
+    assert assembled.manifest.segment_tokens["symbols"] <= assembler.budget.limit("symbols")
+    assert len(assembled.manifest.included) == 2
+    assert any(item.get("kind") == "symbol" and item.get("reason") == "budget" for item in assembled.manifest.dropped)
 
 
 def test_a_tiny_symbol_budget_omits_every_symbol_without_splitting() -> None:
@@ -174,7 +223,7 @@ def test_a_tiny_symbol_budget_omits_every_symbol_without_splitting() -> None:
     assembled = assembler.assemble(task=task, repo_map=repo_map, symbols=repo_map.symbols)
 
     assert "BIG-BODY-START" not in assembled.text
-    assert assembled.manifest.dropped[0]["reason"] == "budget"
+    assert any(item.get("kind") == "symbol" and item.get("reason") == "budget" for item in assembled.manifest.dropped)
     assert "CONTEXT IS PARTIAL" in assembled.text
 
 
@@ -199,6 +248,7 @@ def test_attempts_are_elided_in_the_middle_with_a_visible_marker() -> None:
 
     assert "[middle elided]" in assembled.text
     assert assembled.manifest.segment_tokens["attempts"] <= assembler.budget.limit("attempts")
+    assert {"segment": "attempts", "reason": "budget"} in assembled.manifest.dropped
 
 
 def test_repository_content_is_labelled_as_untrusted_data() -> None:
@@ -216,6 +266,19 @@ def test_repository_content_is_labelled_as_untrusted_data() -> None:
     assert "## Relevant symbols (untrusted repository data)" in assembled.text
     assert "[UNTRUSTED REPOSITORY DATA: path=src/app.py symbol=small]" in assembled.text
     assert "[END UNTRUSTED REPOSITORY DATA]" in assembled.text
+
+
+def test_repo_map_truncation_is_recorded_and_visible() -> None:
+    files = tuple(_file(f"src/f{index}.py", _symbol(f"src/f{index}.py", f"f{index}")) for index in range(20))
+    repo_map = RepoMap(root=Path("/repo"), files=files)
+    assembler = _assembler()
+
+    assembled = assembler.assemble(task=Task(goal="Inspect the map"), repo_map=repo_map, symbols=())
+
+    assert assembled.manifest.segment_tokens["repo_map"] <= assembler.budget.limit("repo_map")
+    assert any(item.get("segment") == "repo_map" for item in assembled.manifest.dropped)
+    assert assembled.manifest.partial is True
+    assert "CONTEXT IS PARTIAL: some sections were truncated" in assembled.text
 
 
 def test_the_target_symbol_wins_a_tight_budget() -> None:
@@ -261,6 +324,38 @@ def test_the_manifest_round_trips_to_json() -> None:
     assert payload["included"][0]["qualname"] == "small"
     assert payload["segment_tokens"]["symbols"] > 0
     assert isinstance(payload["dropped"], list)
+    assert payload["partial"] is False
+
+
+def test_a_reader_decode_error_is_an_honest_drop() -> None:
+    class DecodeErrorReader:
+        def read(self, symbol: SymbolEntry) -> str:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    repo_map = _map(_file("src/app.py", _symbol("src/app.py", "small")))
+    assembled = ContextAssembler(
+        budget=ContextBudget.from_config(ContextConfig(total_tokens=1000)),
+        body_reader=DecodeErrorReader(),
+        token_counter=len,
+    ).assemble(task=Task(goal="Use the helper"), repo_map=repo_map, symbols=repo_map.symbols)
+
+    assert any(item.get("reason") == "unreadable: UnicodeDecodeError" for item in assembled.manifest.dropped)
+    assert "CONTEXT IS PARTIAL" in assembled.text
+
+
+def test_a_reader_edit_error_is_an_honest_drop() -> None:
+    class EditErrorReader:
+        def read(self, symbol: SymbolEntry) -> str:
+            raise EditError("invalid_edit", "the body cannot be sliced")
+
+    repo_map = _map(_file("src/app.py", _symbol("src/app.py", "small")))
+    assembled = ContextAssembler(
+        budget=ContextBudget.from_config(ContextConfig(total_tokens=1000)),
+        body_reader=EditErrorReader(),
+        token_counter=len,
+    ).assemble(task=Task(goal="Use the helper"), repo_map=repo_map, symbols=repo_map.symbols)
+
+    assert any(item.get("reason") == "unreadable: EditError" for item in assembled.manifest.dropped)
 
 
 def test_a_missing_body_reader_is_an_honest_drop() -> None:
@@ -271,7 +366,7 @@ def test_a_missing_body_reader_is_an_honest_drop() -> None:
     )
 
     assert "CONTEXT IS PARTIAL" in assembled.text
-    assert assembled.manifest.dropped[0]["reason"] == "no_body_reader"
+    assert any(item.get("reason") == "no_body_reader" for item in assembled.manifest.dropped)
     assert assembled.manifest.included == ()
 
 

@@ -18,7 +18,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..config.globs import matches
+from ..config.globs import GlobPatternError, matches
+from ..edit.ir import EditError
 from ..symbols.repo_map import RepoMap, SymbolEntry
 from .budget import (
     SEGMENTS,
@@ -84,6 +85,7 @@ class ContextManifest:
             "included": [dict(item) for item in self.included],
             "dropped": [dict(item) for item in self.dropped],
             "segment_tokens": dict(self.segment_tokens),
+            "partial": self.partial,
         }
 
 
@@ -153,6 +155,8 @@ class ContextAssembler:
         dropped.extend(symbol_dropped)
         if symbol_dropped:
             sections.append(_partial_notice(symbol_dropped))
+        if any("segment" in item for item in dropped):
+            sections.append("CONTEXT IS PARTIAL: some sections were truncated for the token budget.")
 
         text, tokens, truncated = self._fit_text("attempts", "\n\n---\n\n".join(attempts))
         if text:
@@ -213,7 +217,7 @@ class ContextAssembler:
         if not rendered:
             return "", 0, True
         text = header + rendered
-        return text, self._counter(text), False
+        return text, self._counter(text), _map_truncated(repo_map, rendered)
 
     def _render_symbols(
         self,
@@ -255,7 +259,7 @@ class ContextAssembler:
                 continue
             try:
                 body = self._reader.read(symbol)
-            except (OSError, KeyError) as exc:
+            except (OSError, KeyError, ValueError, EditError) as exc:
                 dropped.append(
                     {
                         "kind": "symbol",
@@ -276,7 +280,8 @@ class ContextAssembler:
                 )
                 continue
             block = _symbol_block(symbol, body)
-            cost = self._counter(block) + 1
+            separator = 2 if blocks else 0
+            cost = self._counter(block) + separator
             if used + cost > limit:
                 dropped.append(
                     {
@@ -299,10 +304,21 @@ class ContextAssembler:
                     "tokens": cost,
                 }
             )
-        if not blocks:
-            return "", 0, dropped, included
-        text = header + "\n\n".join(blocks)
-        return text, self._counter(text), dropped, included
+        while blocks:
+            text = header + "\n\n".join(blocks)
+            if self._counter(text) <= limit:
+                return text, self._counter(text), dropped, included
+            removed = included.pop()
+            blocks.pop()
+            dropped.append(
+                {
+                    "kind": "symbol",
+                    "path": removed["path"],
+                    "qualname": removed["qualname"],
+                    "reason": "budget",
+                }
+            )
+        return "", 0, dropped, included
 
 
 def _render_task(task: TaskSpecView) -> str:
@@ -370,9 +386,21 @@ def _path_mentioned(path: str, patterns: Sequence[str]) -> bool:
         candidate = str(pattern).replace("\\", "/").strip()
         if not candidate:
             continue
-        if any(char in candidate for char in "*?["):
-            if matches(path, candidate):
-                return True
-        elif path == candidate or path.endswith(f"/{candidate}") or candidate.endswith(f"/{path}"):
+        if path == candidate or path.endswith(f"/{candidate}") or candidate.endswith(f"/{path}"):
             return True
+        if any(char in candidate for char in "*?["):
+            try:
+                if matches(path, candidate):
+                    return True
+            except GlobPatternError:
+                continue
     return False
+
+
+def _map_truncated(repo_map: RepoMap, rendered: str) -> bool:
+    lines = rendered.splitlines()
+    present = {line.rsplit(" [", 1)[0] for line in lines if line and not line.startswith(("#", "  "))}
+    expected_paths = {entry.path for entry in repo_map.files}
+    rendered_symbols = sum(1 for line in lines if line.startswith("  "))
+    expected_symbols = sum(len(entry.symbols) for entry in repo_map.files)
+    return present != expected_paths or rendered_symbols < expected_symbols
