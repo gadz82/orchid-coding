@@ -37,6 +37,7 @@ from ..symbols.repo_map import RepoMapBuilder
 __all__ = ["app", "build_app"]
 
 FacadeFactory = Callable[[str | None, Path | None], Any]
+ReplFactory = Callable[[Path], Any]
 
 
 def _load_cli_config(config: str | None, repository: Path | None) -> LoadedCodingConfig:
@@ -45,6 +46,12 @@ def _load_cli_config(config: str | None, repository: Path | None) -> LoadedCodin
 
 def _default_facade(config: str | None, repository: Path | None) -> OrchidCodingAgent:
     return OrchidCodingAgent.from_config_path(config, repository=repository)
+
+
+def _default_repl(workspace: Path) -> Any:
+    from .repl import CodingRepl
+
+    return CodingRepl(workspace)
 
 
 def _repo_map_text(loaded: LoadedCodingConfig, budget: int | None) -> str:
@@ -134,18 +141,60 @@ def build_app(
     facade_factory: FacadeFactory | None = None,
     *,
     surfaces: CliSurfaces | None = None,
+    repl_factory: ReplFactory | None = None,
 ) -> typer.Typer:
-    """Build the Typer app; the entry point uses the default factory and surfaces."""
+    """Build the Typer app; the entry point uses the default factories and surfaces."""
 
     factory = facade_factory or _default_facade
+    start_repl = repl_factory or _default_repl
     read_only = surfaces or CliSurfaces()
+    # No arguments is the documented interactive entry point, not help output;
+    # the callback runs only when no subcommand was named.
     app = typer.Typer(
         name="coding",
         help="Sandboxed coding runs: execute, inspect, approve and report.",
-        no_args_is_help=True,
+        no_args_is_help=False,
     )
     host_tools_app = typer.Typer(name="host-tools", help="Inspect declared host tools.")
     app.add_typer(host_tools_app, name="host-tools")
+
+    def launch_repl(workspace: Path | None) -> None:
+        target = Path(workspace).expanduser() if workspace is not None else Path.cwd()
+        code = 0
+        try:
+            repl = start_repl(target)
+            code = repl.run()
+        except typer.Exit:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the CLI boundary maps every error to an exit code
+            code = getattr(exc, "code", None)
+            if not isinstance(code, str) or not code:
+                code = "internal_error"
+            _fail(code, str(exc) or type(exc).__name__, json_output=False)
+        if code:
+            raise typer.Exit(code=int(code))
+
+    @app.callback(invoke_without_command=True)
+    def coding_command(
+        ctx: typer.Context,
+        workspace: Annotated[
+            Path | None, typer.Option("--workspace", "-w", help="Start the session on this directory.")
+        ] = None,
+    ) -> None:
+        """Start the interactive session when no subcommand is given."""
+
+        if ctx.invoked_subcommand is None:
+            launch_repl(workspace)
+
+    @app.command("interactive")
+    def interactive_command(
+        workspace: Annotated[
+            Path | None, typer.Option("--workspace", "-w", help="Start the session on this directory.")
+        ] = None,
+    ) -> None:
+        """Start the interactive session explicitly."""
+
+        launch_repl(workspace)
 
     @app.command("run")
     def run_command(
