@@ -56,6 +56,7 @@ FacadeFactory = Callable[[], Any]
 EditorRunner = Callable[[tuple[str, ...], Path], int]
 ApplierFactory = Callable[[Path], Any]
 
+_TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
 KNOWN_COMMANDS: tuple[str, ...] = (
     "/task",
     "/status",
@@ -611,6 +612,16 @@ class CodingRepl:
         await self._switch_lane(chosen)
         await self._update_session(current_run_id=result.run_id, branch=result.branch)
         self._print_result(result)
+        await self._release_terminal_active(result)
+
+    async def _release_terminal_active(self, result: CodingRunResult) -> None:
+        if self._active_run_id is None or result.run_id != self._active_run_id:
+            return
+        if result.status not in _TERMINAL_STATUSES:
+            return
+        self._active_run_id = None
+        await self._switch_lane("ask")
+        self._output(f"run {result.run_id} is {result.status}; the task lane is free")
 
     def _print_result(self, result: CodingRunResult) -> None:
         lines = [f"run {result.run_id}: {result.status}"]
@@ -640,6 +651,7 @@ class CodingRepl:
             self._output(f"status failed ({code}): {exc}")
             return
         self._print_result(result)
+        await self._release_terminal_active(result)
         if result.status == "paused":
             self._output("the run is paused; /approvals renders the pending decision")
 
@@ -657,6 +669,7 @@ class CodingRepl:
             self._output(f"diff failed ({code}): {exc}")
             return
         self._output(result.diff.rstrip() if result.diff.strip() else "(no diff)")
+        await self._release_terminal_active(result)
 
     async def _cmd_approvals(self) -> None:
         if self._current_run_id is None:
@@ -737,6 +750,7 @@ class CodingRepl:
                 return
             terminal = {"completed", "partial", "failed", "aborted", "cancelled"}
             if result.status in terminal:
+                await self._release_terminal_active(result)
                 self._output(f"run {target} is {result.status}; there is nothing to resume")
                 return
         self._current_run_id = target

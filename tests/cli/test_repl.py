@@ -201,6 +201,19 @@ class MissingRunFacade(FakeFacade):
         raise CodingFacadeError("run_not_found", f"run {run_id} was not found")
 
 
+class TransitionFacade(FakeFacade):
+    def __init__(self, statuses: list[CodingRunResult]) -> None:
+        super().__init__()
+        self.statuses = list(statuses)
+
+    async def status(self, run_id: str) -> CodingRunResult:
+        self.calls.append("status")
+        self.run_ids.append(run_id)
+        if len(self.statuses) > 1:
+            return self.statuses.pop(0)
+        return self.statuses[0]
+
+
 class FeedbackFacade(FakeFacade):
     async def send_feedback(self, run_id: str, text: str) -> None:
         self.calls.append("send_feedback")
@@ -920,3 +933,30 @@ def test_quit_discard_keeps_the_row_and_clears_the_run(tmp_path: Path) -> None:
     assert session.lane == "discarded"
     assert session.current_run_id is None
     assert harness.store.sessions
+
+
+def test_status_releases_an_externally_completed_run(tmp_path: Path) -> None:
+    facade = TransitionFacade([make_result(status="running"), make_result(status="completed")])
+    harness = _harness(
+        tmp_path,
+        ["/resume run-1", "/status", "/task Second", "y", "/quit", "k"],
+        facade=facade,
+    )
+
+    assert harness.run() == 0
+    assert "task lane is free" in harness.io.text
+    assert "run" in facade.calls
+    assert [spec.goal for spec in facade.specs] == ["Second"]
+
+
+def test_resume_a_completed_run_releases_the_active_state(tmp_path: Path) -> None:
+    facade = TransitionFacade([make_result(status="running"), make_result(status="completed")])
+    harness = _harness(
+        tmp_path,
+        ["/resume run-1", "/resume run-1", "/task Second", "y", "/quit", "k"],
+        facade=facade,
+    )
+
+    assert harness.run() == 0
+    assert "task lane is free" in harness.io.text
+    assert [spec.goal for spec in facade.specs] == ["Second"]
