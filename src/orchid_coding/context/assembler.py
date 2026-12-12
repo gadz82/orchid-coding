@@ -106,6 +106,7 @@ class AssembledPrompt:
     manifest: ContextManifest
 
 
+# ORCHID-MEM: 01a26996-0295-78b0-b83f-e37aa6ec7cb6 — Budgeted context assembly with untrusted delimiters and an honest manifest.
 class ContextAssembler:
     """Render one task prompt from a budget, a map and whole symbol bodies."""
 

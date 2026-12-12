@@ -39,6 +39,7 @@ from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalReques
 from orchid_coding.run.session import CodingRunResult
 from orchid_coding.run.task import CodingTaskSpec, RunTask, TaskOutcome
 from orchid_coding.store import CodingApproval, CodingRun, CodingTask, OrchidSQLiteCodingStore
+from orchid_coding.store.redacting import RedactingCodingStore
 from orchid_coding.workspace import OrchidWorkspace
 
 BASE_SHA = "a" * 40
@@ -944,6 +945,24 @@ def test_facade_loads_config_and_roles(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
+async def test_the_facade_redacts_a_goal_before_the_store_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    facade = _make_facade(tmp_path, monkeypatch, store=store, sandbox=FakeSandbox())
+    secret = "sk-" + "a" * 24
+
+    result = await facade.run(CodingTaskSpec(goal=f"rotate {secret}", acceptance=("pytest",)))
+
+    assert result.status == "completed"
+    stored = await store.get_run(result.run_id)
+    assert stored is not None
+    assert secret not in stored.goal
+    assert "[REDACTED:" in stored.goal
+    await facade.close()
+
+
+@pytest.mark.asyncio
 async def test_submit_emits_the_run_id_for_the_async_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     emitter = RecordingEmitter()
     facade = _make_facade(tmp_path, monkeypatch, sandbox=FakeSandbox(), signal_emitter=emitter)
@@ -1008,7 +1027,8 @@ async def test_start_uses_the_run_id_from_the_coding_input(tmp_path: Path, monke
     assert orchestrator.executed == 1
     assert orchestrator.disposed == 1
     assert orchestrator.kwargs["roles"] is facade.roles
-    assert orchestrator.kwargs["store"] is store
+    assert orchestrator.kwargs["store"] is facade.store
+    assert isinstance(facade.store, RedactingCodingStore)
     assert orchestrator.kwargs["sandbox"] is facade._sandbox
     assert orchestrator.kwargs["ledger"] is None
     assert orchestrator.kwargs["limits"] == facade.config.limits

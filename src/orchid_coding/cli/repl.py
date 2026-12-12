@@ -167,6 +167,7 @@ class RepositoryAskResponder:
 _UNCHANGED = object()
 
 
+# ORCHID-MEM: 01a26996-01af-7d36-90b6-59009d7b6399 — Interactive REPL: ask/task lanes, launch-directory config, approvals and quit.
 class CodingRepl:
     """One interactive session on one launch directory."""
 

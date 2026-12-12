@@ -220,6 +220,7 @@ class _Accumulator:
         self.estimated_calls += row.estimated_calls
 
 
+# ORCHID-MEM: 01a26995-ff94-7bb4-8970-7429fec78b96 — Window ledger: usage rows, estimated counts, fallback selection and the call ceiling.
 class QuotaLedger:
     """Record calls and answer which model may be used next.
 

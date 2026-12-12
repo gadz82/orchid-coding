@@ -242,6 +242,7 @@ class HostToolInvocation:
     approver: str | None = None
 
 
+# ORCHID-MEM: 01a26995-fead-7ebe-996d-0c1b83fc6591 — Store port; the run session reads and writes coding records only.
 class OrchidCodingStore(ABC):
     """Port: the run session reads and writes coding records only."""
 

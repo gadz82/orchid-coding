@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..security.redaction import RedactionPattern, redact_secrets, redaction_markers
 from ..store.base import (
     CodingApproval,
     CodingContextManifest,
@@ -48,52 +49,6 @@ __all__ = [
 
 DEFAULT_MAX_DIFF_CHARS = 200_000
 _TRUNCATED_DIFF = "\n... [diff truncated] ...\n"
-_REDACTED = "[REDACTED:{kind}]"
-
-RedactionPattern = tuple[str, re.Pattern[str], str | Callable[[re.Match[str]], str]]
-
-
-def _redacted(kind: str) -> str:
-    return _REDACTED.format(kind=kind)
-
-
-def _redact_credential(match: re.Match[str]) -> str:
-    return f"{match.group(1)}=[REDACTED:credential]"
-
-
-_CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(?i)(password|passwd|secret|token|api[_-]?key)['\"]?\s*[:=]\s*['\"]?(?!\[REDACTED:)([^\s'\"]{8,})"
-)
-_SECRET_PATTERNS: tuple[RedactionPattern, ...] = (
-    (
-        "private-key",
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
-        _redacted("private-key"),
-    ),
-    ("openai-key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), _redacted("openai-key")),
-    ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), _redacted("github-token")),
-    ("github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), _redacted("github-pat")),
-    ("aws-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), _redacted("aws-key")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), _redacted("slack-token")),
-    ("bearer", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"), _redacted("bearer")),
-    ("credential", _CREDENTIAL_ASSIGNMENT, _redact_credential),
-)
-
-
-def redact_secrets(
-    text: str,
-    *,
-    extra_patterns: Sequence[RedactionPattern] = (),
-) -> tuple[str, int]:
-    """Return ``text`` with detected secrets replaced and the replacement count."""
-
-    if not isinstance(text, str):
-        text = str(text)
-    total = 0
-    for _kind, pattern, replacement in (*_SECRET_PATTERNS, *extra_patterns):
-        text, count = pattern.subn(replacement, text)
-        total += count
-    return text, total
 
 
 class _Redactor:
@@ -184,6 +139,7 @@ class _ReportData:
     heartbeat: CodingHeartbeat | None
 
 
+# ORCHID-MEM: 01a26996-0247-7302-b2a1-8e868441de24 — Deterministic audit report, JSON summary, secret redaction and run counters.
 class ReportBuilder:
     """Read one run and render a deterministic report; no model, no environment."""
 
@@ -278,7 +234,11 @@ def _render(
         generated_at=generated_at,
         redact=redact,
     )
-    redactions = redact.count
+    markers = max(
+        sum(redaction_markers(line) for line in lines),
+        redaction_markers(json.dumps(summary, sort_keys=True, default=str)),
+    )
+    redactions = max(redact.count, markers)
     summary["redactions"] = redactions
     lines.extend(["", "## Redaction", ""])
     if redactions:

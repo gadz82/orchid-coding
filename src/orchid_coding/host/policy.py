@@ -180,6 +180,7 @@ class HostToolCommand:
     timeout_seconds: float
 
 
+# ORCHID-MEM: 01a26996-0113-7885-b60c-690d328db6a2 — Trusted host CLI policy: empty default, argv prefix, SHA-256 pin and env allowlist.
 class HostToolPolicy:
     """The declared host surface: resolve, verify and match, never spawn.
 

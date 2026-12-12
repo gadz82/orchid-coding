@@ -85,6 +85,7 @@ def render_request(request: CodingApprovalRequest) -> str:
     return "\n".join(lines)
 
 
+# ORCHID-MEM: 01a26996-01f8-7feb-bfbe-4c0514351422 — Inline approval renderer and editor correction through the real applier.
 class InlineApprovals:
     """Ask one deterministic decision and record it through the facade."""
 

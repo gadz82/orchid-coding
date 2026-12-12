@@ -332,6 +332,7 @@ class _StoredRunState:
         )
 
 
+# ORCHID-MEM: 01a26995-ffe0-79b2-959e-a41b77b3282b — Run session: planning, task ordering, persistence, deadline, cancellation and terminal status.
 class OrchidCodingRun:
     """Own one coding run from workspace creation to a terminal status."""
 

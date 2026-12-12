@@ -149,6 +149,7 @@ def _sanitize_repository(run_id: str) -> str:
     return value
 
 
+# ORCHID-MEM: 01a26995-fe5e-7689-b06a-82867d19094b — Docker adapter: one locked-down container per run, exec-form commands only.
 class OrchidDockerSandbox(OrchidSandbox):
     """Runs one worktree in one detached container for the life of a run.
 
