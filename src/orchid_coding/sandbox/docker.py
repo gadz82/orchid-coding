@@ -220,8 +220,10 @@ class OrchidDockerSandbox(OrchidSandbox):
     def resolve_image(self) -> str:
         """Resolve the configured image or the ``Dockerfile.coding`` build tag.
 
-        The facade calls this at load time so a repository with neither an image
-        nor a Dockerfile fails before a worktree or a container exists.
+        The sandbox calls this at start, before creating the container. A
+        repository with neither an image nor a Dockerfile fails the start; the
+        facade then disposes the worktree it created for the run, unless
+        ``workspace.keep_worktree`` keeps it.
         """
 
         if self._config.image:

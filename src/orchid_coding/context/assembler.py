@@ -34,6 +34,7 @@ __all__ = [
     "AssembledPrompt",
     "ContextAssembler",
     "ContextManifest",
+    "InstructionsProvider",
     "SymbolBodyReader",
     "TaskSpecView",
 ]
@@ -64,6 +65,16 @@ class SymbolBodyReader(Protocol):
     """Fetch one whole symbol body from the worktree; P-014 wires the applier."""
 
     def read(self, symbol: SymbolEntry) -> str: ...
+
+
+class InstructionsProvider(Protocol):
+    """Render the instructions segment for one task.
+
+    v1 skills and ``AGENTS.md`` plug in here; the assembler only knows the
+    contract, so the loader can change without touching the segment logic.
+    """
+
+    def __call__(self, task: TaskSpecView, repo_map: RepoMap | None) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,10 +115,12 @@ class ContextAssembler:
         budget: ContextBudget,
         body_reader: SymbolBodyReader | None = None,
         token_counter: TokenCounter | None = None,
+        instructions_provider: InstructionsProvider | None = None,
     ) -> None:
         self._budget = budget
         self._reader = body_reader
         self._counter = token_counter or estimate_tokens
+        self._instructions_provider = instructions_provider
 
     @property
     def budget(self) -> ContextBudget:
@@ -126,6 +139,12 @@ class ContextAssembler:
         sections: list[str] = []
         dropped: list[Mapping[str, Any]] = []
         segment_tokens: dict[str, int] = {name: 0 for name in SEGMENTS}
+
+        if not instructions and self._instructions_provider is not None:
+            provided = self._instructions_provider(task, repo_map)
+            if not isinstance(provided, str):
+                raise TypeError("instructions_provider must return a string")
+            instructions = provided
 
         text, tokens, truncated = self._fit_text("instructions", instructions)
         if text:
