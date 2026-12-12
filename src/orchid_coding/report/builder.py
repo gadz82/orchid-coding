@@ -61,7 +61,9 @@ def _redact_credential(match: re.Match[str]) -> str:
     return f"{match.group(1)}=[REDACTED:credential]"
 
 
-_CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*['\"]?([^\s'\"]{8,})")
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?i)(password|passwd|secret|token|api[_-]?key)['\"]?\s*[:=]\s*['\"]?(?!\[REDACTED:)([^\s'\"]{8,})"
+)
 _SECRET_PATTERNS: tuple[RedactionPattern, ...] = (
     (
         "private-key",
@@ -251,6 +253,7 @@ def _render(
     diff, diff_stat, state_head, detail = _extract_run_state(data)
     redacted_diff = redact(diff)
     capped_diff, truncated = _cap_diff(redacted_diff, max_diff_chars)
+    redacted_stat = _clip(redact(diff_stat), max_diff_chars)
     head_sha = data.run.head_sha or state_head
 
     summary = _summary(
@@ -259,7 +262,7 @@ def _render(
         head_sha=head_sha,
         detail=detail,
         diff=capped_diff,
-        diff_stat=diff_stat,
+        diff_stat=redacted_stat,
         truncated=truncated,
         redact=redact,
     )
@@ -268,7 +271,7 @@ def _render(
         counters=counters,
         head_sha=head_sha,
         detail=detail,
-        diff_stat=diff_stat,
+        diff_stat=redacted_stat,
         diff=capped_diff,
         truncated=truncated,
         max_diff_chars=max_diff_chars,
@@ -691,34 +694,85 @@ def _window_kind(window_key: str) -> str:
     return window_key.split(":", 1)[0]
 
 
+_EDIT_ERROR_CODES = ("stale_anchor", "invalid_edit", "anchor_not_found", "out_of_scope_path", "delete_not_allowed")
+_ATTEMPT_CEILING = re.compile(r"attempt ceiling reached after \d+ attempt\(s\): (.+)", re.DOTALL)
+_REPEATED_FAILURE = re.compile(r"failure class '([^']+)' repeated on attempt \d+: (.+)", re.DOTALL)
+
+
 def _edit_failure_counts(
     tasks: Sequence[CodingTask],
     decisions: Sequence[CodingDecision],
 ) -> tuple[int, int]:
     stale = 0
     invalid = 0
-    seen: set[tuple[str | None, str, str]] = set()
+    classified_tasks: set[str | None] = set()
     for decision in decisions:
         payload = _json_mapping(decision.outcome)
-        if payload is None or payload.get("failure_class") != "invalid_edit":
+        if payload is None:
             continue
-        detail = str(payload.get("detail") or "")
-        seen.add((decision.task_id, "invalid_edit", detail))
-        if "stale_anchor" in detail:
+        kind = _edit_failure_kind(decision.point, payload)
+        if kind is None:
+            continue
+        classified_tasks.add(decision.task_id)
+        if kind == "stale":
             stale += 1
         else:
             invalid += 1
+    # The orchestrator records a decision for every pause and retry, so this
+    # fallback only covers a payload from an older/fake store that has no
+    # classification for the task.
     for task in tasks:
-        if task.payload.get("failure_class") != "invalid_edit":
+        if task.id in classified_tasks:
             continue
-        detail = str(task.payload.get("detail") or "")
-        if (task.id, "invalid_edit", detail) in seen:
+        attempts = task.payload.get("attempts")
+        if not isinstance(attempts, list):
             continue
-        if "stale_anchor" in detail:
-            stale += 1
-        else:
-            invalid += 1
+        for attempt in attempts:
+            if not isinstance(attempt, Mapping):
+                continue
+            kind = _classify_any_detail(str(attempt.get("detail") or ""))
+            if kind == "stale":
+                stale += 1
+            elif kind == "invalid":
+                invalid += 1
     return stale, invalid
+
+
+def _edit_failure_kind(point: str, payload: Mapping[str, Any]) -> str | None:
+    if payload.get("failure_class") == "invalid_edit":
+        return _classify_edit_detail(str(payload.get("detail") or ""))
+    detail = str(payload.get("detail") or "")
+    if point == "attempts_exhausted":
+        match = _ATTEMPT_CEILING.match(detail)
+        if match:
+            return _classify_edit_detail(match.group(1))
+    if point == "failure_repeated":
+        match = _REPEATED_FAILURE.match(detail)
+        if match and match.group(1) == "invalid_edit":
+            return _classify_edit_detail(match.group(2))
+    return None
+
+
+def _classify_any_detail(detail: str) -> str | None:
+    kind = _classify_edit_detail(detail)
+    if kind is not None:
+        return kind
+    repeated = _REPEATED_FAILURE.match(detail)
+    if repeated and repeated.group(1) == "invalid_edit":
+        return _classify_edit_detail(repeated.group(2))
+    ceiling = _ATTEMPT_CEILING.match(detail)
+    if ceiling:
+        return _classify_edit_detail(ceiling.group(1))
+    return None
+
+
+def _classify_edit_detail(detail: str) -> str | None:
+    text = detail.lstrip()
+    if text.startswith("stale_anchor:"):
+        return "stale"
+    if any(text.startswith(f"{code}:") for code in _EDIT_ERROR_CODES):
+        return "invalid"
+    return None
 
 
 def _sandbox_measurements(tasks: Sequence[CodingTask]) -> tuple[int, int]:

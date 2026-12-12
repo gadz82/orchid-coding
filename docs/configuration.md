@@ -67,11 +67,15 @@ file stays in scope.
 |---|---|---|---|
 | `roles.planner.agent` | string | required | An agent declared in the `agents:` section. |
 | `roles.implementer.agent` | string | required | The agent that emits edits. |
-| `roles.verifier.agent` | string | required | The agent that verifies acceptance. |
+| `roles.verifier.agent` | string | required | Required and quota-validated; the verifier model is not called in v0. |
 
 The agent supplies its prompt, model, fallback model, temperature and retry policy. A missing
 agent, an empty prompt or an unresolved model fails at load time. The quota matrix must contain
 every resolved primary and fallback model.
+
+In v0 the verifier step is the acceptance command executed in the sandbox; the verifier agent
+binding is reserved for the v1 model-verifier/reviewer path. It is still required so a future
+version can enable the role without a configuration migration.
 
 ## `limits`
 
@@ -91,7 +95,7 @@ every resolved primary and fallback model.
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `backend` | `"docker"` | `"docker"` | The only v0 backend. |
-| `image` | string or null | `null` | If omitted, `<repository>/Dockerfile.coding` is built. |
+| `image` | string or null | `null` | If omitted, `<repository>/Dockerfile.coding` is built when the sandbox starts. |
 | `network` | `"none"` or `"bridge"` | `"none"` | Keep `none` unless the tests need a network. |
 | `memory` | string | `"4g"` | Docker memory limit (`512m`, `4g`, `1.5g`). |
 | `cpus` | float > 0 | `2.0` | Nano-CPU limit. |
@@ -122,6 +126,10 @@ Each `quota.models.<model-id>` entry:
 Every role agent's resolved primary and fallback model must be a key in `models`. A downgrade is
 recorded as a `quota_downgrade` decision and appears in the report.
 
+An empty `models` map is valid and disables the ledger: the facade runs without quota enforcement
+and no `coding_llm_usage` rows are written, so the report's usage section stays empty. Configure the
+matrix when the cost audit matters.
+
 ## `context`
 
 | Key | Type | Default | Notes |
@@ -151,7 +159,7 @@ additive row shape.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"auto"`, `"sync"` or `"async"` | `"auto"` | Accepted and printed; v0 chooses explicitly with `run` or `--async`. |
+| `mode` | `"auto"`, `"sync"` or `"async"` | `"auto"` | Accepted; v0 chooses explicitly with `run` or `--async`. |
 | `sync_threshold_minutes` | int > 0 | `10` | Reserved for the auto-selection policy. |
 | `heartbeat_seconds` | int > 0 | `30` | The host should pass this to `HeartbeatManager`; the runner's default is 30. |
 | `cancel_poll_seconds` | int > 0 | `2` | How often the run polls its cancellation token. |

@@ -11,7 +11,7 @@ surface are adapters outside the package.
 |---|---|---|
 | Facade | `facade.py` | `OrchidCodingAgent`: compose one validated configuration, own the lifecycle, map errors to stable codes, write the report. |
 | Run session | `run/session.py` | `OrchidCodingRun`: planning, task ordering, persistence, deadline, cancellation, terminal outcome. |
-| Orchestrator | `run/orchestrator.py` | Planner, implementer, edit application, verifier loop and pause requests. |
+| Orchestrator | `run/orchestrator.py` | Planner, implementer, edit application, sandbox verifier loop and pause requests. |
 | Scheduler | `run/scheduler.py` | Deterministic dependency order and cycle/ceiling validation. |
 | Task values | `run/task.py` | `CodingTaskSpec`, `RunTask`, attempts and outcomes. |
 | Pause manager | `run/pause.py` | Persist an approval, resume exactly once, remember suppressible decisions. |
@@ -38,16 +38,18 @@ surface are adapters outside the package.
 ## One run
 
 1. `OrchidCodingAgent.from_config_path` loads and validates the configuration, resolves the roles,
-   validates the quota matrix, and composes the store and workspace. The Docker image is resolved
-   before a worktree exists, so a missing image is a configuration failure.
-2. `run(spec)` builds a session with a fresh sandbox and orchestrator. The session creates the
-   worktree and records the base SHA.
+   validates the quota matrix, and composes the store and workspace.
+2. `run(spec)` creates the worktree from the base ref, builds a session with a fresh sandbox and
+   orchestrator, and records the base SHA. The Docker image is resolved when the sandbox starts;
+   a missing image or `Dockerfile.coding` fails the start, the run aborts, and the facade disposes
+   the created worktree.
 3. The planner receives the run request and returns the ordered task list. The session validates
    dependencies and the task ceiling, persists every task, and only then moves the run from
    `planning` to `running`.
 4. For each task the orchestrator assembles a budgeted prompt, calls the implementer, applies every
    edit through the applier, and runs the acceptance commands in the sandbox. A failed verification
-   feeds the failure back into the next attempt.
+   feeds the failure back into the next attempt. The verifier step is the acceptance command, not a
+   model call; the `roles.verifier` binding is required for the v1 path but is not invoked in v0.
 5. A task commits, fails or pauses. A pause writes an approval, stores the partial diff and stops
    the run without disposing the branch. The facade writes a report for the paused state.
 6. A resume re-attaches to the stored worktree, rebuilds the sandbox and orchestrator, and starts

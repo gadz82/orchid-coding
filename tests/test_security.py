@@ -167,3 +167,56 @@ def test_a_new_privilege_escalation_option_is_not_silently_dropped(tmp_path: Pat
 
     assert "cap_add" not in options
     assert options["network_mode"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_a_secret_in_the_diff_stat_is_redacted_and_recorded() -> None:
+    secret = "sk-" + "a" * 24
+    store = FakeStore(
+        run=make_run(),
+        tasks=(
+            make_task(
+                payload={
+                    "run": {
+                        "diff": "+value = 2\n",
+                        "diff_stat": f" src/{secret}.py | 2 +-",
+                        "head_sha": "b" * 40,
+                    },
+                    "attempts": [],
+                }
+            ),
+        ),
+    )
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert secret not in report.markdown
+    assert secret not in report.to_json()
+    assert "[REDACTED:" in report.summary["diff"]["stat"]
+    assert report.redactions > 0
+
+
+@pytest.mark.asyncio
+async def test_a_json_credential_is_redacted() -> None:
+    secret = "hunter2secret"
+    store = FakeStore(
+        run=make_run(),
+        tasks=(
+            make_task(
+                payload={
+                    "run": {
+                        "diff": '{"password": "hunter2secret"}\n',
+                        "diff_stat": "",
+                        "head_sha": "b" * 40,
+                    },
+                    "attempts": [],
+                }
+            ),
+        ),
+    )
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert secret not in report.markdown
+    assert secret not in report.to_json()
+    assert report.redactions > 0

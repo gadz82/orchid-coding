@@ -17,7 +17,8 @@ while the v0 iteration is open.
 - Runs acceptance commands in a Docker sandbox with no host control.
 - Pauses for approvals (command, edit, spec gap, repeated failure, ceilings) and resumes from the
   first uncommitted task.
-- Journals every applied edit, model call, approval, context manifest and host tool invocation.
+- Journals every applied edit, approval, context manifest and host tool invocation; model calls
+  are counted per quota window when `coding.quota.models` is configured.
 - Writes a deterministic Markdown report and a JSON summary with edit, call, latency, sandbox and
   host counters.
 - Offers a scriptable Typer CLI and an interactive ask/task REPL.
@@ -68,6 +69,15 @@ coding:
     planner: {agent: planner}
     implementer: {agent: implementer}
     verifier: {agent: verifier}
+  quota:
+    on_exhausted: fallback
+    models:
+      gpt-4.1:
+        role: complex
+        limits: {5h: 200000, week: 2000000, month: 8000000}
+      gpt-4.1-mini:
+        role: bulk
+        limits: {5h: 400000, week: 4000000, month: 16000000}
   sandbox:
     image: python:3.12-slim
   store:
@@ -75,8 +85,14 @@ coding:
 ```
 
 The `agents:` section is the normal Orchid agent configuration; each role agent needs a prompt and
-a model. `coding.sandbox.image` is optional: without it, the sandbox builds
-`<repository>/Dockerfile.coding`, and without that file the run fails before a worktree exists.
+a model. In v0 the verifier agent is required by the schema and the quota validation but is not
+called: the verifier step is the acceptance command run in the sandbox. `coding.sandbox.image` is
+optional: without it, the sandbox builds `<repository>/Dockerfile.coding` when it starts; if neither
+an image nor that file exists, the sandbox start fails and the facade disposes the created worktree.
+
+`coding.quota.models` is optional. Without it the facade composes no quota ledger, so no
+`coding_llm_usage` rows are written and the report's usage section is empty. The example above
+enables the cost audit for the two models the roles resolve.
 
 The full key reference is in [`docs/configuration.md`](docs/configuration.md).
 
@@ -164,8 +180,12 @@ builder from one validated configuration. It never imports the HTTP API or the C
 | 1 | Internal error. |
 | 2 | Validation, configuration or an unavailable async emitter. |
 | 3 | Failed/partial run or an approval/workspace conflict. |
-| 4 | Deadline, call ceiling or sandbox timeout. |
+| 4 | Deadline exceeded. |
 | 5 | Run or approval not found. |
+
+A paused run (approval, call ceiling, sandbox or verifier timeout, spec gap) exits `0` because it is
+resumable; `status` and `report` name the pause point. Exit `3` is a terminal failed/partial run or
+an approval/workspace conflict.
 
 ## Security model
 

@@ -273,3 +273,110 @@ async def test_a_malformed_usage_duration_does_not_break_the_report() -> None:
 
     assert report.counters.sandbox_duration_ms == 0
     assert report.counters.sandbox_timeouts == 0
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_shapes_are_counted_without_double_counting() -> None:
+    task = make_task(
+        payload={
+            "failure_class": "failure_repeated",
+            "attempts": [
+                {"number": 1, "status": "paused", "detail": "stale_anchor: moved"},
+                {
+                    "number": 2,
+                    "status": "paused",
+                    "detail": "failure class 'invalid_edit' repeated on attempt 2: stale_anchor: moved",
+                },
+            ],
+            "verifier": [],
+        }
+    )
+    store = FakeStore(
+        run=make_run(),
+        tasks=(task,),
+        decisions=(
+            _decision(
+                "decision-1",
+                outcome=json.dumps({"failure_class": "invalid_edit", "detail": "stale_anchor: moved"}),
+            ),
+            _decision(
+                "decision-2",
+                point="failure_repeated",
+                outcome=json.dumps(
+                    {
+                        "attempts": 2,
+                        "detail": "failure class 'invalid_edit' repeated on attempt 2: stale_anchor: moved",
+                    }
+                ),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_stale == 2
+    assert report.counters.edits_invalid == 0
+
+
+@pytest.mark.asyncio
+async def test_attempts_exhausted_counts_the_first_invalid_edit() -> None:
+    store = FakeStore(
+        run=make_run(),
+        decisions=(
+            _decision(
+                "decision-1",
+                point="attempts_exhausted",
+                outcome=json.dumps(
+                    {
+                        "attempts": 1,
+                        "detail": "attempt ceiling reached after 1 attempt(s): invalid_edit: syntax",
+                    }
+                ),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_invalid == 1
+    assert report.counters.edits_stale == 0
+
+
+@pytest.mark.asyncio
+async def test_a_non_edit_terminal_failure_is_not_counted_as_an_edit() -> None:
+    store = FakeStore(
+        run=make_run(),
+        decisions=(
+            _decision(
+                "decision-1",
+                point="attempts_exhausted",
+                outcome=json.dumps(
+                    {
+                        "attempts": 1,
+                        "detail": "attempt ceiling reached after 1 attempt(s): acceptance command 'pytest' exited with 1",
+                    }
+                ),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_invalid == 0
+    assert report.counters.edits_stale == 0
+
+
+@pytest.mark.asyncio
+async def test_a_task_only_failure_payload_is_a_fallback() -> None:
+    task = make_task(
+        payload={
+            "failure_class": "failure_repeated",
+            "attempts": [{"number": 1, "status": "paused", "detail": "stale_anchor: moved"}],
+            "verifier": [],
+        }
+    )
+
+    report = await ReportBuilder().build(FakeStore(run=make_run(), tasks=(task,)), RUN_ID)
+
+    assert report.counters.edits_stale == 1
+    assert report.counters.edits_invalid == 0
