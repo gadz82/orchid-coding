@@ -67,7 +67,7 @@ file stays in scope.
 |---|---|---|---|
 | `roles.planner.agent` | string | required | An agent declared in the `agents:` section. |
 | `roles.implementer.agent` | string | required | The agent that emits edits. |
-| `roles.verifier.agent` | string | required | Required and quota-validated; the verifier model is not called in v0. |
+| `roles.verifier.agent` | string | required | Required; quota-validated when `quota.models` is configured; the verifier model is not called in v0. |
 
 The agent supplies its prompt, model, fallback model, temperature and retry policy. A missing
 agent, an empty prompt or an unresolved model fails at load time. The quota matrix must contain

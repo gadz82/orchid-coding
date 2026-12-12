@@ -85,10 +85,12 @@ coding:
 ```
 
 The `agents:` section is the normal Orchid agent configuration; each role agent needs a prompt and
-a model. In v0 the verifier agent is required by the schema and the quota validation but is not
+a model. In v0 the verifier agent is required by the schema and, when a quota matrix is configured,
+quota-validated, but it is not
 called: the verifier step is the acceptance command run in the sandbox. `coding.sandbox.image` is
 optional: without it, the sandbox builds `<repository>/Dockerfile.coding` when it starts; if neither
-an image nor that file exists, the sandbox start fails and the facade disposes the created worktree.
+an image nor that file exists, the sandbox start fails and the facade disposes the created worktree
+unless `workspace.keep_worktree` keeps it.
 
 `coding.quota.models` is optional. Without it the facade composes no quota ledger, so no
 `coding_llm_usage` rows are written and the report's usage section is empty. The example above

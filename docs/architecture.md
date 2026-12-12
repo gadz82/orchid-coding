@@ -42,7 +42,7 @@ surface are adapters outside the package.
 2. `run(spec)` creates the worktree from the base ref, builds a session with a fresh sandbox and
    orchestrator, and records the base SHA. The Docker image is resolved when the sandbox starts;
    a missing image or `Dockerfile.coding` fails the start, the run aborts, and the facade disposes
-   the created worktree.
+   the created worktree unless `workspace.keep_worktree` keeps it.
 3. The planner receives the run request and returns the ordered task list. The session validates
    dependencies and the task ceiling, persists every task, and only then moves the run from
    `planning` to `running`.

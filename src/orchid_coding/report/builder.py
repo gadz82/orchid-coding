@@ -694,7 +694,23 @@ def _window_kind(window_key: str) -> str:
     return window_key.split(":", 1)[0]
 
 
-_EDIT_ERROR_CODES = ("stale_anchor", "invalid_edit", "anchor_not_found", "out_of_scope_path", "delete_not_allowed")
+_EDIT_ERROR_CODES = (
+    "stale_anchor",
+    "invalid_edit",
+    "anchor_not_found",
+    "out_of_scope_path",
+    "delete_not_allowed",
+    "unsupported_file_type",
+    "unsupported_encoding",
+    "invalid_json",
+    "not_an_object",
+    "missing_edits",
+    "invalid_edits",
+    "empty_edits",
+    "invalid_anchor",
+    "invalid_value",
+    "invalid_op",
+)
 _ATTEMPT_CEILING = re.compile(r"attempt ceiling reached after \d+ attempt\(s\): (.+)", re.DOTALL)
 _REPEATED_FAILURE = re.compile(r"failure class '([^']+)' repeated on attempt \d+: (.+)", re.DOTALL)
 
@@ -739,9 +755,12 @@ def _edit_failure_counts(
 
 
 def _edit_failure_kind(point: str, payload: Mapping[str, Any]) -> str | None:
-    if payload.get("failure_class") == "invalid_edit":
-        return _classify_edit_detail(str(payload.get("detail") or ""))
     detail = str(payload.get("detail") or "")
+    if payload.get("failure_class") == "invalid_edit":
+        # The failure class is authoritative: every rejected edit, including a
+        # parse error such as ``invalid_json`` or ``empty_edits``, is counted as
+        # invalid unless the detail names the stale-anchor subtype.
+        return "stale" if detail.lstrip().startswith("stale_anchor:") else "invalid"
     if point == "attempts_exhausted":
         match = _ATTEMPT_CEILING.match(detail)
         if match:
@@ -749,7 +768,7 @@ def _edit_failure_kind(point: str, payload: Mapping[str, Any]) -> str | None:
     if point == "failure_repeated":
         match = _REPEATED_FAILURE.match(detail)
         if match and match.group(1) == "invalid_edit":
-            return _classify_edit_detail(match.group(2))
+            return "stale" if match.group(2).lstrip().startswith("stale_anchor:") else "invalid"
     return None
 
 

@@ -380,3 +380,98 @@ async def test_a_task_only_failure_payload_is_a_fallback() -> None:
 
     assert report.counters.edits_stale == 1
     assert report.counters.edits_invalid == 0
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "invalid_json",
+        "not_an_object",
+        "missing_edits",
+        "invalid_edits",
+        "empty_edits",
+        "invalid_anchor",
+        "invalid_value",
+        "invalid_op",
+        "unsupported_file_type",
+        "unsupported_encoding",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_parsed_edit_error_is_counted_as_invalid(code: str) -> None:
+    store = FakeStore(
+        run=make_run(),
+        decisions=(
+            _decision(
+                "decision-1",
+                outcome=json.dumps({"failure_class": "invalid_edit", "detail": f"{code}: detail"}),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_invalid == 1
+    assert report.counters.edits_stale == 0
+
+
+@pytest.mark.asyncio
+async def test_terminal_parse_errors_are_counted_once_each() -> None:
+    store = FakeStore(
+        run=make_run(),
+        decisions=(
+            _decision(
+                "decision-1",
+                outcome=json.dumps({"failure_class": "invalid_edit", "detail": "invalid_json: no object"}),
+            ),
+            _decision(
+                "decision-2",
+                point="failure_repeated",
+                outcome=json.dumps(
+                    {
+                        "attempts": 2,
+                        "detail": "failure class 'invalid_edit' repeated on attempt 2: invalid_json: no object",
+                    }
+                ),
+            ),
+            _decision(
+                "decision-3",
+                point="attempts_exhausted",
+                outcome=json.dumps(
+                    {
+                        "attempts": 1,
+                        "detail": "attempt ceiling reached after 1 attempt(s): empty_edits: no edits",
+                    }
+                ),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_invalid == 3
+    assert report.counters.edits_stale == 0
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_unsupported_file_type_is_counted_as_invalid() -> None:
+    store = FakeStore(
+        run=make_run(),
+        decisions=(
+            _decision(
+                "decision-1",
+                point="attempts_exhausted",
+                outcome=json.dumps(
+                    {
+                        "attempts": 1,
+                        "detail": "attempt ceiling reached after 1 attempt(s): unsupported_file_type: binary",
+                    }
+                ),
+            ),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+
+    assert report.counters.edits_invalid == 1
+    assert report.counters.edits_stale == 0

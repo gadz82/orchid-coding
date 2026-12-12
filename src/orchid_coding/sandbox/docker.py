@@ -222,7 +222,8 @@ class OrchidDockerSandbox(OrchidSandbox):
 
         The sandbox calls this at start, before creating the container. A
         repository with neither an image nor a Dockerfile fails the start; the
-        facade then disposes the worktree it created for the run.
+        facade then disposes the worktree it created for the run, unless
+        ``workspace.keep_worktree`` keeps it.
         """
 
         if self._config.image:

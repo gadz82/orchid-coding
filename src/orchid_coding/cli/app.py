@@ -499,8 +499,10 @@ def _fail(code: str, message: str, *, json_output: bool) -> None:
 
 
 def _result_exit_code(result: CodingRunResult) -> int:
+    # A deadline is reported as an aborted run by the session. A paused run can
+    # mention a path containing "deadline"; it is resumable and exits 0.
     detail = (result.detail or "").lower()
-    if "deadline" in detail:
+    if result.status == "aborted" and "deadline" in detail:
         return 4
     if result.status in {"failed", "partial"}:
         return 3
