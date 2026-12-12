@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from orchid_coding.cli.app import build_app
 from orchid_coding.cli.repl import CodingRepl, RepositoryAskResponder
 from orchid_coding.edit.ir import EditResult, SymbolAnchor, SymbolEdit, sha256_text
+from orchid_coding.facade import CodingFacadeError
 from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalRequest
 from orchid_coding.run.session import CodingRunResult
 from orchid_coding.run.task import CodingTaskSpec
@@ -116,6 +117,18 @@ class FakeStore:
         return self.sessions_by_id[self.sessions[0].id]
 
 
+class FakeApprovals:
+    def __init__(self, result: CodingRunResult | None = None) -> None:
+        self.result = result
+        self.calls: list[tuple[str, CodingApprovalRequest]] = []
+
+    async def handle(
+        self, facade: Any, run_id: str, request: CodingApprovalRequest, *, workspace_path: Any = None
+    ) -> Any:
+        self.calls.append((run_id, request))
+        return self.result
+
+
 class FakeAsk:
     def __init__(self, answer: str = "read-only answer") -> None:
         self.answer_text = answer
@@ -182,6 +195,12 @@ class FakeFacade:
         self.aborted += 1
 
 
+class MissingRunFacade(FakeFacade):
+    async def pending_approval(self, run_id: str) -> CodingApprovalRequest | None:
+        self.calls.append("pending_approval")
+        raise CodingFacadeError("run_not_found", f"run {run_id} was not found")
+
+
 class FeedbackFacade(FakeFacade):
     async def send_feedback(self, run_id: str, text: str) -> None:
         self.calls.append("send_feedback")
@@ -238,6 +257,8 @@ def _harness(
     **kwargs: Any,
 ) -> ReplHarness:
     repo = repository or _make_repo(tmp_path)
+    home = home or (tmp_path / "home")
+    home.mkdir(parents=True, exist_ok=True)
     io = Scripted(inputs)
     chosen_store = store or FakeStore()
     chosen_facade = facade or FakeFacade()
@@ -824,3 +845,78 @@ def test_reject_requires_non_blank_feedback(tmp_path: Path) -> None:
     assert "reject needs feedback" in harness.io.text
     assert facade.decisions[0].decision == "reject"
     assert facade.decisions[0].feedback == "use the existing helper"
+
+
+# ── Resume state and isolation ────────────────────────────────────────────
+
+
+def _pending_request(run_id: str = "run-1") -> CodingApprovalRequest:
+    return CodingApprovalRequest(
+        run_id=run_id,
+        task_id="task-1",
+        kind="command",
+        summary="approve the command",
+        risk="high",
+    )
+
+
+def test_resume_pending_quit_keeps_the_run_active_and_blocks_a_second_task(
+    tmp_path: Path,
+) -> None:
+    facade = FakeFacade()
+    facade.pending = _pending_request()
+    facade.status_result = make_result(status="paused")
+    approvals = FakeApprovals(None)
+    harness = _harness(
+        tmp_path,
+        ["/resume run-1", "/task Second", "y", "/quit", "k"],
+        facade=facade,
+        approvals=approvals,
+    )
+
+    assert harness.run() == 0
+    assert "run" not in facade.calls
+    assert "a run is already active" in harness.io.text
+    assert approvals.calls
+    assert harness.store.latest_session().current_run_id == "run-1"
+    assert harness.store.latest_session().lane == "task"
+
+
+def test_resume_a_running_run_blocks_a_second_task(tmp_path: Path) -> None:
+    facade = FakeFacade()
+    facade.pending = None
+    facade.status_result = make_result(status="running")
+    harness = _harness(
+        tmp_path,
+        ["/resume run-1", "/task Second", "y", "/quit", "k"],
+        facade=facade,
+    )
+
+    assert harness.run() == 0
+    assert "run" not in facade.calls
+    assert "a run is already active" in harness.io.text
+    assert harness.store.latest_session().current_run_id == "run-1"
+
+
+def test_resume_an_unknown_run_does_not_change_the_session(tmp_path: Path) -> None:
+    facade = MissingRunFacade()
+    harness = _harness(tmp_path, ["/resume nope", "/quit", "k"], facade=facade)
+
+    assert harness.run() == 0
+    assert "resume failed (run_not_found)" in harness.io.text
+    assert harness.store.latest_session().current_run_id is None
+    assert harness.store.latest_session().lane == "ask"
+    assert harness.store.session_updates == []
+
+
+def test_quit_discard_keeps_the_row_and_clears_the_run(tmp_path: Path) -> None:
+    facade = FakeFacade()
+    facade.pending = None
+    facade.status_result = make_result(status="running")
+    harness = _harness(tmp_path, ["/resume run-1", "/quit", "d"], facade=facade)
+
+    assert harness.run() == 0
+    session = harness.store.latest_session()
+    assert session.lane == "discarded"
+    assert session.current_run_id is None
+    assert harness.store.sessions

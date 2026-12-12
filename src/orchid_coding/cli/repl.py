@@ -721,32 +721,37 @@ class CodingRepl:
         if self._active_run_id is not None and self._active_run_id != target:
             self._output(f"run {self._active_run_id} is still active; finish or reject it first")
             return
-        self._current_run_id = target
-        await self._switch_lane("task")
-        await self._update_session(current_run_id=target)
         try:
             pending = await self._facade.pending_approval(target)
-        except Exception as exc:  # noqa: BLE001 - a read failure must not start a run
+        except Exception as exc:  # noqa: BLE001 - a read failure must not change the session
             code = getattr(exc, "code", None) or "internal_error"
             self._output(f"resume failed ({code}): {exc}")
             return
+        result = None
+        if pending is None:
+            try:
+                result = await self._facade.status(target)
+            except Exception as exc:  # noqa: BLE001 - a read failure must not change the session
+                code = getattr(exc, "code", None) or "internal_error"
+                self._output(f"resume failed ({code}): {exc}")
+                return
+            terminal = {"completed", "partial", "failed", "aborted", "cancelled"}
+            if result.status in terminal:
+                self._output(f"run {target} is {result.status}; there is nothing to resume")
+                return
+        self._current_run_id = target
+        self._active_run_id = target
+        await self._switch_lane("task")
+        await self._update_session(current_run_id=target)
         if pending is not None:
             await self._handle_pending(target)
             return
-        try:
-            result = await self._facade.status(target)
-        except Exception as exc:  # noqa: BLE001 - a read failure must not start a run
-            code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"resume failed ({code}): {exc}")
-            return
+        assert result is not None
         self._print_result(result)
         if result.status == "paused":
-            self._active_run_id = target
             self._output("the run is paused but no pending approval was found; use /status")
             return
-        self._active_run_id = None
-        await self._switch_lane("ask")
-        self._output(f"run {target} is {result.status}; there is nothing to resume")
+        self._output(f"run {target} is {result.status}; type feedback or use /approvals.")
 
     async def _handle_pending(self, run_id: str) -> None:
         if self._facade is None:
