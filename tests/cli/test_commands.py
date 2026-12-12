@@ -34,6 +34,7 @@ from orchid_coding.config.schema import (
 from orchid_coding.edit.ir import SymbolEdit
 from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
 from orchid_coding.quota import QuotaBudgetCounter, QuotaLedger
+from orchid_coding.report import RunCounters, RunReport
 from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalRequest
 from orchid_coding.run.session import CodingRunResult
 from orchid_coding.run.task import CodingTaskSpec, RunTask, TaskOutcome
@@ -46,6 +47,25 @@ DIFF = "diff --git a/src/app.py b/src/app.py\n@@ -1 +1 @@\n-value = 1\n+value = 
 
 
 # ── CLI fakes ──────────────────────────────────────────────────
+
+
+def make_report(**overrides: Any) -> RunReport:
+    summary: dict[str, Any] = {
+        "run": {"id": "run-1", "status": "completed"},
+        "diff": {"text": DIFF, "truncated": False},
+        "counters": RunCounters().as_dict(),
+    }
+    values: dict[str, Any] = {
+        "run_id": "run-1",
+        "generated_at": "2026-12-10T10:00:00+00:00",
+        "markdown": "# Coding run run-1\n\n## Tasks\n\n## Diff\n\n```diff\n" + DIFF + "```\n",
+        "summary": summary,
+        "counters": RunCounters(),
+        "redactions": 0,
+        "diff_truncated": False,
+    }
+    values.update(overrides)
+    return RunReport(**values)
 
 
 def make_result(**overrides: Any) -> CodingRunResult:
@@ -81,6 +101,8 @@ class FakeFacade:
         self.resume_error: Exception | None = None
         self.abort_error: Exception | None = None
         self.pending: CodingApprovalRequest | None = None
+        self.report_result = make_report()
+        self.report_error: Exception | None = None
         self.entered = 0
 
     async def __aenter__(self) -> Self:
@@ -133,6 +155,13 @@ class FakeFacade:
     async def proposals(self, run_id: str) -> list[Any]:
         self.calls.append("proposals")
         return []
+
+    async def report(self, run_id: str) -> RunReport:
+        self.calls.append("report")
+        self.run_ids.append(run_id)
+        if self.report_error is not None:
+            raise self.report_error
+        return self.report_result
 
 
 def make_loaded_config(tmp_path: Path) -> LoadedCodingConfig:
@@ -493,8 +522,6 @@ def test_internal_error_exits_one(runner: CliRunner, cli_app: Any, fake_facade: 
 
 
 def test_report_markdown_and_json(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
-    fake_facade.status_result = make_result(detail="two tasks committed", diff=DIFF)
-
     markdown = runner.invoke(cli_app, ["report", "run-1"])
     assert markdown.exit_code == 0
     assert "# Coding run run-1" in markdown.output
@@ -504,8 +531,9 @@ def test_report_markdown_and_json(runner: CliRunner, cli_app: Any, fake_facade: 
     machine = runner.invoke(cli_app, ["report", "run-1", "--output", "json"])
     assert machine.exit_code == 0
     payload = json.loads(machine.output)
-    assert payload["run_id"] == "run-1"
-    assert payload["diff"] == DIFF
+    assert payload["run"]["id"] == "run-1"
+    assert payload["diff"]["text"] == DIFF
+    assert fake_facade.calls == ["report", "report"]
 
 
 # ── CLI: read-only surfaces ───────────────────────────────────
@@ -959,6 +987,12 @@ async def test_start_uses_the_run_id_from_the_coding_input(tmp_path: Path, monke
 
     assert result.run_id == "run-from-signal"
     assert result.status == "completed"
+    assert result.report_path is not None
+    assert result.report_path.is_file()
+    assert "# Coding run run-from-signal" in result.report_path.read_text(encoding="utf-8")
+    stored = await store.get_run("run-from-signal")
+    assert stored is not None
+    assert stored.report_path == str(result.report_path)
     assert FakeGit.instances[0].created == ["run-from-signal"]
     orchestrator = FakeOrchestrator.instances[0]
     assert orchestrator.executed == 1

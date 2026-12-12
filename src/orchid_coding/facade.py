@@ -34,6 +34,7 @@ from .edit.applier import EditApplier
 from .edit.registry import backend_selector
 from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
+from .report import ReportBuilder, RunReport
 from .run.orchestrator import CodingOrchestrator
 from .run.pause import (
     CodingApprovalDecision,
@@ -244,6 +245,7 @@ class OrchidCodingAgent:
         clock: Clock | None = None,
         quota_policy: QuotaPolicy | None = None,
         warnings: tuple[str, ...] = (),
+        reports_dir: str | Path | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -255,6 +257,8 @@ class OrchidCodingAgent:
         self._quota_policy = quota_policy
         self._ledger: QuotaLedger | None = quota_policy.ledger(store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
+        self._reports_dir_override = Path(reports_dir).expanduser() if reports_dir is not None else None
+        self._report_builder = ReportBuilder()
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
@@ -276,6 +280,7 @@ class OrchidCodingAgent:
         sandbox: OrchidSandbox | None = None,
         signal_emitter: SignalEmitter | None = None,
         home: str | Path | None = None,
+        reports_dir: str | Path | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -314,6 +319,7 @@ class OrchidCodingAgent:
             signal_emitter=signal_emitter,
             quota_policy=policy,
             warnings=loaded.warnings,
+            reports_dir=reports_dir,
         )
 
     @property
@@ -495,6 +501,15 @@ class OrchidCodingAgent:
 
         return []
 
+    async def report(self, run_id: str) -> RunReport:
+        """Build the audit report from the store without starting a run."""
+
+        await self._ensure_open()
+        try:
+            return await self._report_builder.build(self._store, run_id)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
     # ── Session construction ──────────────────────────────────────────────
 
     async def _start_run(
@@ -539,7 +554,7 @@ class OrchidCodingAgent:
                 pass
             raise _facade_error(exc) from exc
         try:
-            return await session.start()
+            result = await session.start()
         except Exception as exc:
             # The session disposes the worktree on most start failures, but a
             # pre-session refusal happens before it takes ownership; a second
@@ -549,6 +564,7 @@ class OrchidCodingAgent:
             except Exception:  # noqa: BLE001, S110 - the start failure is the actionable one
                 pass
             raise _facade_error(exc) from exc
+        return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
         await self._ensure_open()
@@ -572,9 +588,28 @@ class OrchidCodingAgent:
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
             )
-            return await session.resume(workspace=workspace, feedback=feedback)
+            result = await session.resume(workspace=workspace, feedback=feedback)
         except Exception as exc:
             raise _facade_error(exc) from exc
+        return await self._write_report(result)
+
+    async def _write_report(self, result: CodingRunResult) -> CodingRunResult:
+        try:
+            path = await self._report_builder.write(self._store, result.run_id, directory=self._reports_directory())
+        except Exception as exc:  # noqa: BLE001 - a report failure must not hide a finished run
+            message = f"report write failed: {type(exc).__name__}: {exc}"
+            detail = f"{result.detail}; {message}" if result.detail else message
+            return replace(result, detail=detail)
+        return replace(result, report_path=path)
+
+    def _reports_directory(self) -> Path:
+        if self._reports_dir_override is not None:
+            return self._reports_dir_override
+        store_path = getattr(self._store, "path", None)
+        base = Path(store_path).expanduser() if store_path is not None else Path(self._config.store.path).expanduser()
+        if str(base) == ":memory:":
+            base = Path(self._config.store.path).expanduser()
+        return base.parent / "reports"
 
     def _read_session(self, run_id: str) -> OrchidCodingRun:
         return self._build_session(

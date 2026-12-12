@@ -348,11 +348,11 @@ def build_app(
         json_output = chosen == "json"
 
         async def action(coder: Any) -> None:
-            result = await coder.status(run_id)
+            report = await coder.report(run_id)
             if json_output:
-                typer.echo(json.dumps(_result_payload(result, include_diff=True), sort_keys=True))
+                typer.echo(report.to_json())
             else:
-                typer.echo(_render_report(result))
+                typer.echo(report.markdown)
 
         _execute(factory, config, None, action, json_output=json_output)
 
@@ -558,31 +558,6 @@ def _print_result(
     if result.detail:
         lines.append(f"detail: {result.detail}")
     typer.echo("\n".join(lines))
-
-
-def _render_report(result: CodingRunResult) -> str:
-    lines = [
-        f"# Coding run {result.run_id}",
-        "",
-        f"- Status: {result.status}",
-        f"- Branch: {result.branch or '(none)'}",
-        f"- Base: {result.base_sha or '(unknown)'}",
-        f"- Head: {result.head_sha or '(unknown)'}",
-        f"- Diff: {result.diff_stat or 'no changes'}",
-    ]
-    if result.detail:
-        lines.append(f"- Detail: {result.detail}")
-    if result.approval_id:
-        lines.append(f"- Pending approval: {result.approval_id}")
-    lines.extend(["", "## Tasks", ""])
-    if not result.tasks:
-        lines.append("(no tasks recorded)")
-    else:
-        for task in result.tasks:
-            verdict = f" ({task.verifier_verdict})" if task.verifier_verdict else ""
-            lines.append(f"- {task.sequence}. {task.goal} — {task.status}{verdict}")
-    lines.extend(["", "## Diff", "", "```diff", result.diff.rstrip(), "```", ""])
-    return "\n".join(lines)
 
 
 def _load_edits(path: Path, *, json_output: bool) -> tuple[SymbolEdit, ...]:

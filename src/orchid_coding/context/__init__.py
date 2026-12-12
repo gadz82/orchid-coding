@@ -6,6 +6,7 @@ from .assembler import (
     AssembledPrompt,
     ContextAssembler,
     ContextManifest,
+    InstructionsProvider,
     SymbolBodyReader,
     TaskSpecView,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "ContextAssembler",
     "ContextBudget",
     "ContextManifest",
+    "InstructionsProvider",
     "SegmentBudget",
     "SegmentName",
     "SymbolBodyReader",
