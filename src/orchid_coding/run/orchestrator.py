@@ -167,6 +167,7 @@ class _AppliedEdit:
     result: EditResult
 
 
+# ORCHID-MEM: 01a26996-0078-7bf6-bfd2-d241c42b07db — Planner, implementer, edit application, sandbox verification and pause requests.
 class CodingOrchestrator:
     """Plan once and execute tasks in a deterministic implement/verify loop."""
 

@@ -119,6 +119,7 @@ class HostToolResult:
     truncated: bool = False
 
 
+# ORCHID-MEM: 01a26996-0161-7655-b683-5c5f993155e5 — Host tool executor: exec-form argv, bounded output, timeout and audit row.
 class HostToolExecutor:
     """Runs declared host tools with cwd choice, timeout, env allowlist and audit."""
 

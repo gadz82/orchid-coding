@@ -105,6 +105,7 @@ class SandboxExecutionError(SandboxError):
     code: ClassVar[str] = "sandbox_execution_failed"
 
 
+# ORCHID-MEM: 01a26995-fe11-787c-8690-fb5278a8d3bd — Sandbox port; the application asks for a command, never for a container.
 class OrchidSandbox(ABC):
     """Port: run one worktree's commands in an isolated container."""
 

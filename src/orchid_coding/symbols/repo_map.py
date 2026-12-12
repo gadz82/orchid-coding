@@ -331,6 +331,7 @@ class RepoMap:
         return search(self, text, limit=limit)
 
 
+# ORCHID-MEM: 01a26996-02e1-7062-acf2-cc2635976fb8 — Deterministic signature-only repository map with a content-hash cache.
 class RepoMapBuilder:
     """Walk, parse and cache a worktree; the cache is injected and optional."""
 

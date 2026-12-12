@@ -49,6 +49,7 @@ class EditBackend(Protocol):
     def validate(self, source: str, file: str) -> None: ...
 
 
+# ORCHID-MEM: 01a26995-fd74-71db-87e0-dd584286749b — Applies symbol edits atomically under the target scope and content hash.
 class EditApplier:
     """Apply symbol-edited text under a configured include/exclude scope."""
 

@@ -46,6 +46,7 @@ OUT_OF_SCOPE_PATH = "out_of_scope_path"
 DELETE_NOT_ALLOWED = "delete_not_allowed"
 
 
+# ORCHID-MEM: 01a26995-fdc3-7dd8-a7e8-18eb16eeb587 — Language-neutral anchor value: file, symbol, kind, occurrence and content hash.
 @dataclass(frozen=True, slots=True)
 class SymbolAnchor:
     """What the edit names, not where the bytes happen to be.

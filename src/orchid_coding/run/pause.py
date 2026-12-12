@@ -196,6 +196,7 @@ class RunResumer(Protocol):
 ResumerFactory = Callable[[str], RunResumer]
 
 
+# ORCHID-MEM: 01a26996-002b-7507-98f8-30a07ba33c1b — HITL boundary: persist a rich request, decide once, remember and resume.
 class PauseManager:
     """Persist approval requests and decisions around one coding store."""
 

@@ -28,6 +28,7 @@ from ..store.base import (
     CodingJobBinding,
     OrchidCodingStore,
 )
+from ..store.redacting import redacting_store
 from .heartbeat import HeartbeatManager
 
 __all__ = [
@@ -75,6 +76,7 @@ def _iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
+# ORCHID-MEM: 01a26996-00c6-7f9c-9d74-4529173c0a7a — Bloom runner: bind one job attempt to one coding run, heartbeat and reconcile.
 class CodingJobRunner(OrchidJobRunner):
     """Run one Bloom attempt for a coding signal or an approval resume."""
 
@@ -87,9 +89,9 @@ class CodingJobRunner(OrchidJobRunner):
         resume_emitter: ResumeEmitter | None = None,
         clock: Any | None = None,
     ) -> None:
-        self._store = store
+        self._store = redacting_store(store)
         self._starter = run_starter
-        self._heartbeat = heartbeat or HeartbeatManager(store, heartbeat_seconds=30, clock=clock)
+        self._heartbeat = heartbeat or HeartbeatManager(self._store, heartbeat_seconds=30, clock=clock)
         self._resume_emitter = resume_emitter
         self._clock = clock
 

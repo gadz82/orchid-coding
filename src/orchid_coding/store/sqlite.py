@@ -280,6 +280,7 @@ def _host_tool_from_row(row: Any) -> HostToolInvocation:
     )
 
 
+# ORCHID-MEM: 01a26995-fefb-73c2-8504-ed9e1291c7b6 — SQLite adapter: WAL, foreign keys, idempotent migrations and the approval CAS.
 class OrchidSQLiteCodingStore(OrchidCodingStore):
     """SQLite-backed coding store with idempotent, package-owned migrations."""
 

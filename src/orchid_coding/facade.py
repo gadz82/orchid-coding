@@ -57,6 +57,7 @@ from .run.task import CodingTaskSpec, RunTask, TaskOutcome
 from .sandbox.base import OrchidSandbox
 from .sandbox.docker import OrchidDockerSandbox
 from .store.base import CodingRun, OrchidCodingStore
+from .store.redacting import redacting_store
 from .store.sqlite import OrchidSQLiteCodingStore
 from .workspace.git import WorkspaceGit, WorkspaceInvalidError
 from .workspace.workspace import OrchidWorkspace
@@ -230,6 +231,7 @@ class _RunResumer:
         return await self._facade._resume_run(self._run_id, feedback=feedback)
 
 
+# ORCHID-MEM: 01a26995-fcdf-709d-b9c1-97105840aba2 — Facade composition root; one validated configuration owns the run lifecycle.
 class OrchidCodingAgent:
     """Compose and drive one coding configuration in the current process."""
 
@@ -249,13 +251,13 @@ class OrchidCodingAgent:
     ) -> None:
         self._config = config
         self._roles = roles
-        self._store = store
+        self._store = redacting_store(store)
         self._workspace = workspace
         self._sandbox = sandbox
         self._signal_emitter = signal_emitter
         self._clock = clock or SystemClock()
         self._quota_policy = quota_policy
-        self._ledger: QuotaLedger | None = quota_policy.ledger(store) if quota_policy is not None else None
+        self._ledger: QuotaLedger | None = quota_policy.ledger(self._store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
         self._reports_dir_override = Path(reports_dir).expanduser() if reports_dir is not None else None
         self._report_builder = ReportBuilder()
@@ -263,7 +265,7 @@ class OrchidCodingAgent:
         self._opened = False
         self._closed = False
         self._pause_manager = PauseManager(
-            store,
+            self._store,
             clock=self._clock,
             resumer_factory=self._resumer_for,
         )
@@ -329,6 +331,12 @@ class OrchidCodingAgent:
     @property
     def roles(self) -> CodingRoles:
         return self._roles
+
+    @property
+    def store(self) -> OrchidCodingStore:
+        """The redacting store a Bloom host should share with the runner."""
+
+        return self._store
 
     @property
     def warnings(self) -> tuple[str, ...]:
