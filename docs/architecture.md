@@ -20,7 +20,7 @@ surface are adapters outside the package.
 | SQLite adapter | `store/sqlite.py`, `store/migrations/` | WAL, foreign keys, idempotent migrations and compare-and-set approvals. |
 | Workspace | `workspace/git.py` | Create, load, snapshot and dispose a git worktree; keep the branch. |
 | Edit IR | `edit/ir.py` | `SymbolAnchor`, `SymbolEdit`, `EditResult` and stable error codes. |
-| Tree-sitter backend | `edit/tree_sitter_editor.py` | Optional exact byte-span edits for Go/JS/TS/TSX/Rust; fails visibly to text fallback when naive. |
+| Tree-sitter backend | `edit/tree_sitter_editor.py` | Optional exact byte-span edits for Go/JS/TS/TSX/Rust; a missing grammar or unsupported literal falls back visibly to the text backend. |
 | Python backend | `edit/python_editor.py`, `edit/resolver.py`, `edit/splice.py` | `ast` resolution, byte/character offsets and re-indentation. |
 | Text backend | `edit/text_editor.py` | Universal line/occurrence editing for non-Python files. |
 | Registry | `edit/registry.py` | Extension-to-backend resolution and the v1 registration seam. |

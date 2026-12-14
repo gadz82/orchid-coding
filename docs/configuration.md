@@ -217,7 +217,7 @@ exit code, duration and approver; environment values are never written.
 | `agents_md_max_bytes` | int > 0 | `32768` | Total byte cap for the `AGENTS.md` chain. |
 | `skill_body_max_bytes` | int > 0 | `65536` | Body byte cap for one skill. |
 | `skill_paths` | list of paths | `[]` | Explicit skill locations (repository-relative or absolute). |
-| `allow_skill_workspace_management` | bool | `false` | When false, a skill declaring workspace management is refused on activation and `SKILL.md` managed-block writes are refused. |
+| `allow_skill_workspace_management` | bool | `false` | When false, a skill declaring workspace management is skipped during discovery with a `skill_workspace_management_refused` issue (so activating its name raises `SkillNotFoundError`) and `SKILL.md` managed-block writes are refused. |
 
 Managed context writes (`orchid_coding.compat.context_write`) only touch a delimited
 `<!-- ORCHID-CODING:BEGIN -->` … `<!-- ORCHID-CODING:END -->` block in `AGENTS.md` or `SKILL.md`,

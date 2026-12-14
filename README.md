@@ -57,8 +57,9 @@ The package requires Python 3.11 or newer and `orchid-ai>=1.14.0` for the coding
 The v1 MCP stdio transport landed in `orchid-ai` after the `v1.14.0` tag (`fe6cf9c`, P-104), so
 using `transport: stdio` requires an `orchid-ai` build containing that change (the next release
 after 1.14.0); HTTP/SSE configurations validate unchanged on 1.14.0. Likewise the optional HTTP
-router discovery/auth adapter landed in `orchid-api` after `v1.9.1` (`24e248f`, P-109), so mounting
-the real router requires an `orchid-api` build containing that change.
+router discovery/auth adapter landed in `orchid-api` after `v1.10.0` (`24e248f`, P-109; the
+minimum documented baseline is a build after `v1.10.0`), so mounting the real router requires an
+`orchid-api` build containing that change.
 
 For development:
 
@@ -218,7 +219,7 @@ that loads one body lazily, reports undeclared command references and journals o
   or background indexing is needed.
 - **HTTP approvals** are an optional FastAPI router at `orchid_coding.api:build_router`
   (entry point `orchid_api.routers` → `coding`; requires an `orchid-api` build with the P-109
-  discovery/auth adapter, post-`v1.9.1`). `orchid-api` discovery mounts it with its request-shaped
+  discovery/auth adapter, post-`v1.10.0`). `orchid-api` discovery mounts it with its request-shaped
   auth adapter; routes under `/coding` submit runs asynchronously, list/get runs and capped diffs
   with tenant filtering, decide approvals through the store CAS (`409` on conflict) and abort.
   `v003` persists `tenant_key` on `coding_runs`.
@@ -315,8 +316,9 @@ an approval/workspace conflict.
   `feedback_invalid`/validation failures follow the same stable-code mapping.
 - **Release floor:** Python `>=3.11`; core `orchid-ai>=1.14.0`; MCP stdio requires the next
   `orchid-ai` release after 1.14.0 (the integration containing P-104 `fe6cf9c`); the HTTP router
-  discovery/auth adapter requires an `orchid-api` build after `v1.9.1` (containing P-109
-  `24e248f`). Optional extras `docker`, `treesitter`, `api`. Package metadata stays `0.1.0` until
+  discovery/auth adapter requires an `orchid-api` build after `v1.10.0` (the next release
+  containing P-109 `24e248f`; `v1.10.0` itself does not include it). Optional extras `docker`,
+  `treesitter`, `api`. Package metadata stays `0.1.0` until
   the release tag. No automatic merge to `main`.
 - **Context updates:** project and development `AGENTS.md` guidance is maintained outside build
   prompts by the iteration close/handover flow.
