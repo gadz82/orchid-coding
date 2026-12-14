@@ -113,7 +113,8 @@ class LoadedCodingConfig:
         compat = self.config.compat
         for name in CompatConfig.model_fields:
             value = getattr(compat, name)
-            lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, inert)")
+            stage = "active" if name in CompatConfig.ACTIVE_FIELDS else "inert"
+            lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, {stage})")
         if self.warnings:
             lines.append("  warnings:")
             for warning in self.warnings:

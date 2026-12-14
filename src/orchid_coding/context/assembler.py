@@ -34,9 +34,11 @@ __all__ = [
     "AssembledPrompt",
     "ContextAssembler",
     "ContextManifest",
+    "InstructionsContext",
     "InstructionsProvider",
     "SymbolBodyReader",
     "TaskSpecView",
+    "neutralize_untrusted",
 ]
 
 _SEGMENT_HEADERS: dict[str, str] = {
@@ -74,7 +76,7 @@ class InstructionsProvider(Protocol):
     contract, so the loader can change without touching the segment logic.
     """
 
-    def __call__(self, task: TaskSpecView, repo_map: RepoMap | None) -> str: ...
+    def __call__(self, task: TaskSpecView, repo_map: RepoMap | None) -> str | InstructionsContext: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,15 @@ class ContextManifest:
             "segment_tokens": dict(self.segment_tokens),
             "partial": self.partial,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class InstructionsContext:
+    """A provider result: rendered text, manifest drops and whole-file intent."""
+
+    text: str
+    dropped: tuple[Mapping[str, Any], ...] = ()
+    keep_whole: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,13 +152,23 @@ class ContextAssembler:
         dropped: list[Mapping[str, Any]] = []
         segment_tokens: dict[str, int] = {name: 0 for name in SEGMENTS}
 
+        preserve_instructions = False
         if not instructions and self._instructions_provider is not None:
             provided = self._instructions_provider(task, repo_map)
-            if not isinstance(provided, str):
-                raise TypeError("instructions_provider must return a string")
-            instructions = provided
+            if isinstance(provided, InstructionsContext):
+                instructions = provided.text
+                dropped.extend(provided.dropped)
+                preserve_instructions = provided.keep_whole
+            elif isinstance(provided, str):
+                instructions = provided
+            else:
+                raise TypeError("instructions_provider must return a string or InstructionsContext")
 
-        text, tokens, truncated = self._fit_text("instructions", instructions)
+        text, tokens, truncated = self._fit_text(
+            "instructions",
+            instructions,
+            preserve=preserve_instructions,
+        )
         if text:
             sections.append(text)
         segment_tokens["instructions"] = tokens
@@ -175,7 +196,7 @@ class ContextAssembler:
         dropped.extend(symbol_dropped)
         if symbol_dropped:
             sections.append(_partial_notice(symbol_dropped))
-        if any("segment" in item for item in dropped):
+        if any(item.get("reason") == "budget" and "segment" in item for item in dropped):
             sections.append("CONTEXT IS PARTIAL: some sections were truncated for the token budget.")
 
         text, tokens, truncated = self._fit_text("attempts", "\n\n---\n\n".join(attempts))
@@ -201,11 +222,17 @@ class ContextAssembler:
             ),
         )
 
-    def _fit_text(self, name: SegmentName, content: str) -> tuple[str, int, bool]:
+    def _fit_text(self, name: SegmentName, content: str, *, preserve: bool = False) -> tuple[str, int, bool]:
         if not content or not content.strip():
             return "", 0, False
-        limit = self._budget.limit(name)
         header = f"{_SEGMENT_HEADERS[name]}\n"
+        if preserve:
+            # Instructions marked keep_whole are protected from token elision:
+            # the nearest file is kept even when it exceeds the byte or token
+            # allocation, because silently truncating instructions is worse.
+            text = header + content
+            return text, self._counter(text), False
+        limit = self._budget.limit(name)
         header_cost = self._counter(header)
         if header_cost >= limit:
             return "", 0, True
@@ -361,9 +388,26 @@ def _partial_notice(dropped: Sequence[Mapping[str, Any]]) -> str:
     return f"CONTEXT IS PARTIAL: omitted {len(dropped)} symbol(s); some content was unavailable."
 
 
+def neutralize_untrusted(text: str) -> str:
+    """Escape delimiter prefixes so repository text cannot close its own block."""
+
+    return text.replace("[UNTRUSTED ", "[ESCAPED UNTRUSTED ").replace("[END UNTRUSTED ", "[ESCAPED END UNTRUSTED ")
+
+
+def neutralize_label(text: str) -> str:
+    """Escape delimiters and control characters in a one-line path/symbol label."""
+
+    escaped = neutralize_untrusted(str(text))
+    escaped = escaped.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    return "".join(char if char.isprintable() else f"\\x{ord(char):02x}" for char in escaped)
+
+
 def _symbol_block(symbol: SymbolEntry, body: str) -> str:
-    label = _UNTRUSTED_OPEN.format(path=symbol.path, symbol=symbol.qualname)
-    return f"{label}\n{body}\n{_UNTRUSTED_CLOSE}"
+    label = _UNTRUSTED_OPEN.format(
+        path=neutralize_label(symbol.path),
+        symbol=neutralize_label(symbol.qualname),
+    )
+    return f"{label}\n{neutralize_untrusted(body)}\n{_UNTRUSTED_CLOSE}"
 
 
 def _task_terms(task: TaskSpecView) -> tuple[str, ...]:

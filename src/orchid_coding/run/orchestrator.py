@@ -44,7 +44,8 @@ from ..agents.prompts import (
     parse_planner_response,
 )
 from ..agents.roles import CodingRole, CodingRoles
-from ..config.schema import ContextConfig, LimitsConfig, SandboxConfig, TargetConfig
+from ..compat.agents_md import build_instructions_provider
+from ..config.schema import CompatConfig, ContextConfig, LimitsConfig, SandboxConfig, TargetConfig
 from ..context.assembler import AssembledPrompt, ContextAssembler
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
@@ -185,6 +186,7 @@ class CodingOrchestrator:
         clock: Clock | None = None,
         context_config: ContextConfig | None = None,
         target_config: TargetConfig | None = None,
+        compat_config: CompatConfig | None = None,
         command_timeout_seconds: float | None = None,
         context_factory: Callable[[Path], TaskContext | Awaitable[TaskContext]] | None = None,
         assembler_factory: Callable[[Path], ContextAssembler] | None = None,
@@ -200,6 +202,7 @@ class CodingOrchestrator:
         self._clock = clock or SystemClock()
         self._context_config = context_config or ContextConfig()
         self._target_config = target_config or TargetConfig()
+        self._compat_config = compat_config or CompatConfig()
         self._context_budget = ContextBudget.from_config(self._context_config)
         self._command_timeout = (
             command_timeout_seconds
@@ -646,9 +649,11 @@ class CodingOrchestrator:
         )
         cache = SymbolCache(self._store, root, clock=self._clock)
         repo_map = await builder.build(cache=cache)
+        provider = build_instructions_provider(self._compat_config, root)
         assembler = ContextAssembler(
             budget=self._context_budget,
             body_reader=WorktreeSymbolReader(root),
+            instructions_provider=provider,
         )
         return TaskContext(assembler=assembler, repo_map=repo_map)
 
