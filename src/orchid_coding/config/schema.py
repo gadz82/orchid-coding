@@ -35,6 +35,7 @@ __all__ = [
     "QuotaConfig",
     "QuotaModelConfig",
     "QuotaRole",
+    "RagConfig",
     "ReviewConfig",
     "RoleConfig",
     "RolesConfig",
@@ -176,6 +177,22 @@ class MemoryConfig(StrictModel):
     """Coding-memory settings; promotion stays off without this block."""
 
     promotion: PromotionConfig = Field(default_factory=PromotionConfig)
+
+
+class RagConfig(StrictModel):
+    """Opt-in symbol-level code RAG over the existing vector contract."""
+
+    enabled: bool = False
+    namespace: str = Field(default="coding-code", min_length=1)
+    top_k: int = Field(default=5, ge=1, le=50)
+
+    @field_validator("namespace")
+    @classmethod
+    def _namespace_is_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("coding.rag.namespace must not be blank")
+        return stripped
 
 
 class ReviewConfig(StrictModel):
@@ -465,6 +482,7 @@ class CodingConfig(StrictModel):
     host_tools: list[HostToolConfig] = Field(default_factory=list)
     compat: CompatConfig = Field(default_factory=CompatConfig)
     memory: MemoryConfig | None = None
+    rag: RagConfig = Field(default_factory=RagConfig)
 
     @model_validator(mode="after")
     def _enabled_requires_roles(self) -> CodingConfig:
