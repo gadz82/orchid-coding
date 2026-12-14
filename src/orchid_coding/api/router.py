@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..facade import CodingFacadeError
 from ..run.pause import CodingApprovalDecision
 from ..run.task import CodingTaskSpec
@@ -71,7 +72,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             raise HTTPException(status_code=401, detail="authentication tenant missing")
         return value
 
-    def owner_of(run_id: str) -> str:
+    def owner_of(run_id: str) -> str | None:
         if run_id in owners:
             return owners[run_id]
         mapping = getattr(config, "run_tenants", None)
@@ -82,16 +83,19 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             value = resolver(run_id)
             if value:
                 return str(value)
-        return "default"
+        configured = getattr(config, "tenant_key", None)
+        return str(configured) if configured else None
 
-    def visible_run_id(run_id: str, auth: Any) -> str:
-        if owner_of(run_id) != tenant_of(auth):
-            raise HTTPException(status_code=404, detail="coding run not found")
-        return run_id
+    async def open_store() -> Any:
+        store = getattr(facade, "store", None)
+        if store is not None:
+            opener = getattr(store, "open", None)
+            if callable(opener):
+                await opener()
+        return store
 
     async def ensure_run(run_id: str, auth: Any) -> Any:
-        visible_run_id(run_id, auth)
-        store = getattr(facade, "store", None)
+        store = await open_store()
         if store is not None:
             run = await store.get_run(run_id)
         else:
@@ -102,6 +106,9 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             except CodingFacadeError:
                 run = None
         if run is None:
+            raise HTTPException(status_code=404, detail="coding run not found")
+        durable_owner = getattr(run, "tenant_key", None) if not isinstance(run, bool) else None
+        if (durable_owner or owner_of(run_id)) != tenant_of(auth):
             raise HTTPException(status_code=404, detail="coding run not found")
         return run
 
@@ -119,7 +126,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
-            run_id = await facade.submit(spec)
+            run_id = await facade.submit(spec, tenant_key=tenant_of(auth))
         except CodingFacadeError as exc:
             if exc.code == "async_unavailable":
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -138,17 +145,17 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         tenant = tenant_of(auth)
-        store = getattr(facade, "store", None)
+        store = await open_store()
         if store is None:
             return {"runs": [], "limit": limit, "offset": offset}
         rows = await store.list_runs(limit=None)
-        visible = [_run_row(run) for run in rows if owner_of(run.id) == tenant]
+        visible = [_run_row(run) for run in rows if (getattr(run, "tenant_key", None) or owner_of(run.id)) == tenant]
         return {"runs": visible[offset : offset + limit], "limit": limit, "offset": offset}
 
     @router.get("/runs/{run_id}")
     async def get_run(run_id: str, auth: Any = Depends(auth_dependency)) -> dict[str, Any]:  # noqa: B008
         await ensure_run(run_id, auth)
-        store = getattr(facade, "store", None)
+        store = await open_store()
         try:
             status = await facade.status(run_id)
         except CodingFacadeError as exc:
@@ -195,7 +202,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         auth: Any = Depends(auth_dependency),  # noqa: B008
     ) -> dict[str, Any]:
         await ensure_run(run_id, auth)
-        store = getattr(facade, "store", None)
+        store = await open_store()
         pending = await store.get_pending_approval(run_id) if store is not None else None
         if pending is None and store is not None:
             approvals = await store.list_approvals(run_id)
@@ -206,9 +213,14 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                     return {"status": "already_decided", "decision": latest.decision, "approval_id": latest.id}
                 raise HTTPException(status_code=409, detail="approval conflict")
             raise HTTPException(status_code=404, detail="approval not found")
+        try:
+            edits = _decision_edits(body)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         decision = CodingApprovalDecision(
             decision=body.decision,
             feedback=body.feedback,
+            edits=edits,
             remember=body.remember,
         )
         try:
@@ -242,9 +254,54 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
     return router
 
 
+def _decision_edits(body: CodingDecisionBody) -> tuple[SymbolEdit, ...]:
+    if body.decision != "edit":
+        if body.edits:
+            raise ValueError("corrected edits are only valid for an edit decision")
+        return ()
+    if not body.edits:
+        raise ValueError("an edit decision needs at least one corrected edit")
+    edits: list[SymbolEdit] = []
+    for item in body.edits:
+        if not isinstance(item, Mapping):
+            raise TypeError("each corrected edit must be an object")
+        anchor = item.get("anchor")
+        if not isinstance(anchor, Mapping):
+            raise TypeError("each corrected edit needs an anchor object")
+        edits.append(
+            SymbolEdit(
+                anchor=SymbolAnchor(
+                    file=str(anchor.get("file", "")),
+                    symbol=str(anchor.get("symbol", "")),
+                    kind=anchor.get("kind"),
+                    occurrence=int(anchor.get("occurrence", 0)),
+                    content_hash=str(anchor.get("content_hash", "")),
+                    line_start=anchor.get("line_start"),
+                    line_end=anchor.get("line_end"),
+                ),
+                op=item.get("op", "replace"),
+                new_text=str(item.get("new_text", "")),
+                rationale=str(item.get("rationale", "")),
+            )
+        )
+    return tuple(edits)
+
+
 def _resolve_facade(config: Any) -> Any:
     if hasattr(config, "submit") and hasattr(config, "status"):
         return config
+    factory = getattr(config, "facade_factory", None)
+    if callable(factory):
+        facade = factory()
+        if facade is not None and hasattr(facade, "submit"):
+            return facade
+    coding = getattr(config, "coding", None)
+    if isinstance(coding, (str, bytes)) or hasattr(coding, "__fspath__"):
+        from ..facade import OrchidCodingAgent
+
+        return OrchidCodingAgent.from_config_path(coding)
+    if coding is not None and hasattr(coding, "submit"):
+        return coding
     for name in ("facade", "agent", "coding_agent"):
         candidate = getattr(config, name, None)
         if candidate is not None and hasattr(candidate, "submit"):

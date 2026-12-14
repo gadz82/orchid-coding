@@ -66,6 +66,7 @@ class CodingRun:
     head_sha: str | None = None
     branch: str | None = None
     config_hash: str | None = None
+    tenant_key: str | None = None
     report_path: str | None = None
     started_at: str | None = None
     finished_at: str | None = None

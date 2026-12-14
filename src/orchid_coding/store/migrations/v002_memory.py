@@ -33,6 +33,7 @@ _MEMORY_COLUMNS: dict[str, str] = {
     "promoted_at": "TEXT",
     "updated_at": "TEXT",
 }
+_RUN_COLUMNS: dict[str, str] = {"tenant_key": "TEXT"}
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS coding_skill_activations_run_idx ON coding_skill_activations (run_id, task_id)",
     "CREATE INDEX IF NOT EXISTS coding_memory_scope_status_idx ON coding_memory (scope, status)",
@@ -51,6 +52,11 @@ async def up(connection: Any) -> None:
     for column, kind in _MEMORY_COLUMNS.items():
         if column not in existing_memory:
             await connection.execute(f"ALTER TABLE coding_memory ADD COLUMN {column} {kind}")
+    cursor = await connection.execute("PRAGMA table_info(coding_runs)")
+    existing_runs = {row["name"] for row in await cursor.fetchall()}
+    for column, kind in _RUN_COLUMNS.items():
+        if column not in existing_runs:
+            await connection.execute(f"ALTER TABLE coding_runs ADD COLUMN {column} {kind}")
     for statement in _INDEXES:
         await connection.execute(statement)
     await connection.commit()

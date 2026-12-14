@@ -351,6 +351,7 @@ class OrchidCodingRun:
         deadline_minutes: int = 90,
         cancel_poll_seconds: float = 2.0,
         config_hash: str | None = None,
+        tenant_key: str | None = None,
     ) -> None:
         if not run_id or not run_id.strip():
             raise RunStateError("run_id must be non-empty")
@@ -371,6 +372,7 @@ class OrchidCodingRun:
         self._deadline = timedelta(minutes=deadline_minutes)
         self._cancel_poll_seconds = cancel_poll_seconds
         self._config_hash = config_hash
+        self._tenant_key = tenant_key
         self._scheduler = Scheduler(max_tasks=max_tasks)
         self._cancellation = CancellationToken()
         self._workspace_handle: OrchidWorkspace | None = None
@@ -412,6 +414,7 @@ class OrchidCodingRun:
                 base_sha=workspace.base_sha,
                 branch=workspace.branch,
                 config_hash=self._config_hash,
+                tenant_key=self._tenant_key,
                 started_at=_iso(started),
             )
             persisted = await self._store.create_run(run)

@@ -6,12 +6,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from orchid_coding.api import build_router
 from orchid_coding.run.pause import CodingApprovalDecision
-from orchid_coding.store import CodingApproval, CodingRun
+from orchid_coding.store import CodingApproval, CodingRun, OrchidSQLiteCodingStore
 
 NOW = "2026-12-14T10:00:00+00:00"
 
@@ -44,12 +45,15 @@ class FakeFacade:
         self.aborted: list[str] = []
         self.diff = "diff --git a/a b/a\n+very long diff\n"
 
-    async def submit(self, spec):
+    async def submit(self, spec, *, tenant_key=None):
         self.submitted.append(spec)
         return "run-new"
 
     async def status(self, run_id: str):
-        run = self.store.runs.get(run_id)
+        if hasattr(self.store, "get_run"):
+            run = await self.store.get_run(run_id)
+        else:
+            run = self.store.runs.get(run_id)
         if run is None:
             raise KeyError(run_id)
         return SimpleNamespace(
@@ -115,11 +119,11 @@ def _approval(run_id: str = "run-1", *, decision: str | None = None) -> CodingAp
     )
 
 
-def _client(store: FakeStore, *, tenants: dict[str, str] | None = None, max_diff: int = 10):
+def _client(store, *, tenants: dict[str, str] | None = None, max_diff: int = 10, auth=None):
     facade = FakeFacade(store)
     config = SimpleNamespace(facade=facade, max_diff_chars=max_diff, run_tenants=tenants or {})
     app = FastAPI()
-    app.include_router(build_router(config, lambda: SimpleNamespace(tenant_key="t1", user_id="u1")))
+    app.include_router(build_router(config, auth or (lambda: SimpleNamespace(tenant_key="t1", user_id="u1"))))
     return TestClient(app), facade
 
 
@@ -188,6 +192,71 @@ def test_approve_is_idempotent_and_conflict_is_409() -> None:
     assert second.json()["status"] == "already_decided"
     assert conflict.status_code == 409
     assert len(facade.resumed) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_real_closed_sqlite_store_is_opened_by_the_router(tmp_path) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await store.create_run(replace(_run("run-real"), tenant_key="t1"))
+    await store.close()
+    client, _ = _client(store)
+
+    response = client.get("/coding/runs/run-real")
+
+    assert response.status_code == 200
+    assert response.json()["run_id"] == "run-real"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_persisted_tenant_ownership_is_fail_closed(tmp_path) -> None:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await store.create_run(replace(_run("run-t1"), tenant_key="t1"))
+    await store.create_run(replace(_run("run-unowned"), tenant_key=None))
+    await store.close()
+    client, _ = _client(store)
+
+    own = client.get("/coding/runs/run-t1")
+    unowned = client.get("/coding/runs/run-unowned")
+    listed = client.get("/coding/runs")
+    foreign_client, _ = _client(store, auth=lambda: SimpleNamespace(tenant_key="t2", user_id="u2"))
+    foreign = foreign_client.get("/coding/runs/run-t1")
+
+    assert own.status_code == 200
+    assert unowned.status_code == 404
+    assert [run["id"] for run in listed.json()["runs"]] == ["run-t1"]
+    assert foreign.status_code == 404
+    await store.close()
+
+
+def test_an_edit_decision_carries_corrected_edits() -> None:
+    store = FakeStore([_run()], [_approval()])
+    client, facade = _client(store, tenants={"run-1": "t1"})
+    edit = {
+        "anchor": {"file": "src/app.py", "symbol": "build", "kind": "function"},
+        "op": "replace",
+        "new_text": "def build():\n    return 1\n",
+        "rationale": "human correction",
+    }
+
+    missing = client.post("/coding/runs/run-1/approve", json={"decision": "edit"})
+    response = client.post("/coding/runs/run-1/approve", json={"decision": "edit", "edits": [edit]})
+
+    assert missing.status_code == 422
+    assert response.status_code == 200
+    assert len(facade.resumed[0][1].edits) == 1
+    assert facade.resumed[0][1].edits[0].anchor.symbol == "build"
+
+
+def test_missing_auth_or_tenant_is_refused() -> None:
+    store = FakeStore([_run()], [])
+    no_auth, _ = _client(store, auth=lambda: None)
+    no_tenant, _ = _client(store, auth=lambda: SimpleNamespace(user_id="u1"))
+
+    assert no_auth.get("/coding/runs").status_code == 401
+    assert no_tenant.get("/coding/runs").status_code == 401
 
 
 def test_abort_is_accepted() -> None:

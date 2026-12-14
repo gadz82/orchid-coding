@@ -159,6 +159,21 @@ async def test_a_v001_database_is_upgraded_additively(tmp_path: Path) -> None:
     assert versions == [("001",), ("002",)]
 
 
+async def test_a_run_tenant_is_persisted_and_filtered(store: OrchidSQLiteCodingStore) -> None:
+    await store.create_run(make_run("tenant-run", tenant_key="tenant-a"))
+    await store.create_run(make_run("other-run", tenant_key="tenant-b"))
+
+    loaded = await store.get_run("tenant-run")
+    runs = await store.list_runs()
+
+    assert loaded is not None
+    assert loaded.tenant_key == "tenant-a"
+    assert {run.id: run.tenant_key for run in runs} == {
+        "tenant-run": "tenant-a",
+        "other-run": "tenant-b",
+    }
+
+
 async def test_database_uses_wal(store: OrchidSQLiteCodingStore) -> None:
     connection = sqlite3.connect(store.path)
     try:
