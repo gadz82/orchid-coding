@@ -23,15 +23,18 @@ heartbeat/Bloom binding that enforces that is P-016's concern.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import socket
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
-from ..store.base import CodingDecision, CodingRun, CodingTask, OrchidCodingStore
+from ..store.base import CodingDecision, CodingHeartbeat, CodingRun, CodingTask, OrchidCodingStore
 from ..workspace.workspace import OrchidWorkspace
 from .scheduler import Scheduler, SchedulerError
 from .task import CodingTaskSpec, RunTask, TaskOutcome, TaskStateError
@@ -44,6 +47,8 @@ __all__ = [
     "Clock",
     "CodingRunResult",
     "DeadlineExceeded",
+    "FeedbackInvalidError",
+    "FeedbackNotActiveError",
     "NullBudgetCounter",
     "OrchidCodingRun",
     "PauseRequested",
@@ -74,6 +79,18 @@ _RUN_OUTCOME_POINT = "run_outcome"
 _RUN_OUTCOME_PROVIDER = "(session)"
 _MAX_STORED_DIFF_CHARS = 200_000
 _TRUNCATED_DIFF_MARKER = "\n... [diff truncated] ...\n"
+
+
+class FeedbackNotActiveError(RuntimeError):
+    """No active task is available to receive typed feedback."""
+
+    code = "feedback_not_active"
+
+
+class FeedbackInvalidError(ValueError):
+    """The typed feedback message is empty or not text."""
+
+    code = "feedback_invalid"
 
 
 class RunError(RuntimeError):
@@ -245,6 +262,7 @@ class RunContext:
     cancel_poll_seconds: float
     budget: BudgetCounter
     feedback: str | None = None
+    feedback_take: Callable[[], str | None] | None = None
 
 
 class TaskExecutor(Protocol):
@@ -352,6 +370,9 @@ class OrchidCodingRun:
         cancel_poll_seconds: float = 2.0,
         config_hash: str | None = None,
         tenant_key: str | None = None,
+        live_feedback: bool = False,
+        feedback_poll_seconds: float = 0.1,
+        heartbeat_interval_seconds: float = 10.0,
     ) -> None:
         if not run_id or not run_id.strip():
             raise RunStateError("run_id must be non-empty")
@@ -373,11 +394,23 @@ class OrchidCodingRun:
         self._cancel_poll_seconds = cancel_poll_seconds
         self._config_hash = config_hash
         self._tenant_key = tenant_key
+        self._live_feedback = live_feedback
+        self._feedback_poll_seconds = feedback_poll_seconds
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._scheduler = Scheduler(max_tasks=max_tasks)
         self._cancellation = CancellationToken()
         self._workspace_handle: OrchidWorkspace | None = None
+        self._resume_feedback: str | None = None
         self._feedback: str | None = None
+        self._feedback_decision_ids: list[str] = []
+        self._queued_feedback_ids: set[str] = set()
         self._active = False
+        self._active_task_id: str | None = None
+        self._seen_feedback_ids: set[str] = set()
+        self._recorded_consumed: set[str] = set()
+        self._marker_tasks: set[asyncio.Task[Any]] = set()
+        self._live_stop: asyncio.Event | None = None
+        self._live_tasks: list[asyncio.Task[Any]] = []
 
     @property
     def run_id(self) -> str:
@@ -418,6 +451,8 @@ class OrchidCodingRun:
                 started_at=_iso(started),
             )
             persisted = await self._store.create_run(run)
+            self._active = True
+            self._start_live_channel()
             context = self._context(workspace, deadline_at=started + self._deadline)
             specs = list(tasks) if tasks is not None else list(await self._request_plan(context))
             planned = self._build_tasks(specs, at=started)
@@ -446,7 +481,11 @@ class OrchidCodingRun:
         except Exception as exc:
             await self._abandon_start(persisted, workspace, exc)
             raise
-        return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
+        try:
+            return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
+        finally:
+            self._active = False
+            await self._stop_live_channel()
 
     async def _planning_outcome(
         self,
@@ -458,6 +497,8 @@ class OrchidCodingRun:
         approval_id: str | None = None,
         cleanup: bool = False,
     ) -> CodingRunResult:
+        self._active = False
+        await self._stop_live_channel()
         if run is None:
             await self._dispose_executor()
             await self._dispose_workspace(workspace)
@@ -535,13 +576,196 @@ class OrchidCodingRun:
         if handle is None:
             handle = await asyncio.to_thread(self._workspace.load, run)
         self._workspace_handle = handle
-        self._feedback = feedback
+        self._resume_feedback = feedback
         self._cancellation = CancellationToken()
         now = self._now()
         tasks = await self._clear_run_state(tasks, stored, at=now)
+        await self._prime_feedback_baseline()
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
         context = self._context(handle, deadline_at=now + self._deadline)
-        return await self._run_guarded(tasks, context, run, scheduler=scheduler)
+        self._active = True
+        self._start_live_channel()
+        try:
+            return await self._run_guarded(tasks, context, run, scheduler=scheduler)
+        finally:
+            self._active = False
+            await self._stop_live_channel()
+
+    @property
+    def active_task_id(self) -> str | None:
+        return self._active_task_id
+
+    @property
+    def accepts_feedback(self) -> bool:
+        return self._active
+
+    def take_feedback(self) -> str | None:
+        value = self._feedback
+        ids, self._feedback_decision_ids = self._feedback_decision_ids, []
+        self._feedback = None
+        self._queued_feedback_ids.clear()
+        task_id = self._active_task_id
+        for decision_id in ids:
+            self._schedule_feedback_marker(decision_id, task_id=task_id)
+        return value
+
+    def queue_feedback(self, text: str, *, decision_id: str | None = None) -> None:
+        """Queue typed steering without requiring the execution loop to be live yet."""
+
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackInvalidError("feedback must be a non-empty string")
+        if decision_id is not None:
+            if decision_id in self._queued_feedback_ids:
+                return
+            self._queued_feedback_ids.add(decision_id)
+            self._seen_feedback_ids.add(decision_id)
+            self._feedback_decision_ids.append(decision_id)
+        value = text.strip()
+        self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
+
+    def _schedule_feedback_marker(self, feedback_id: str, *, task_id: str | None) -> None:
+        if not feedback_id or feedback_id in self._recorded_consumed:
+            return
+        self._recorded_consumed.add(feedback_id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        marker = loop.create_task(self._write_feedback_consumed(feedback_id, task_id=task_id))
+        self._marker_tasks.add(marker)
+        marker.add_done_callback(self._marker_tasks.discard)
+
+    async def _write_feedback_consumed(self, feedback_id: str, *, task_id: str | None) -> None:
+        try:
+            await self._store.record_decision(
+                CodingDecision(
+                    id=f"feedback-consumed-{feedback_id}",
+                    run_id=self._run_id,
+                    task_id=task_id,
+                    point="feedback_consumed",
+                    provider="(session)",
+                    outcome=feedback_id,
+                    created_at=_iso(self._now()),
+                )
+            )
+        except Exception:  # noqa: BLE001, S110 - duplicate/transient marker writes must not stop the run
+            pass
+
+    async def _flush_feedback_markers(self) -> None:
+        tasks = list(self._marker_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def send_feedback(self, text: str, *, decision_id: str | None = None) -> None:
+        """Queue typed steering for the active task; never starts a run."""
+
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackInvalidError("feedback must be a non-empty string")
+        if not self._active:
+            raise FeedbackNotActiveError(f"coding run {self._run_id} is not active")
+        if decision_id is not None:
+            if decision_id in self._seen_feedback_ids:
+                return
+            self._seen_feedback_ids.add(decision_id)
+        self.queue_feedback(text, decision_id=decision_id)
+
+    async def poll_feedback(self) -> int:
+        """Pull feedback rows written by another process for this live run."""
+
+        if not self._live_feedback or not self._active:
+            return 0
+        decisions = await self._store.list_decisions(self._run_id)
+        consumed = {decision.outcome for decision in decisions if decision.point == "feedback_consumed"}
+        delivered = 0
+        for decision in decisions:
+            if decision.point != "feedback":
+                continue
+            if decision.id in self._seen_feedback_ids or decision.id in consumed:
+                continue
+            self._seen_feedback_ids.add(decision.id)
+            if decision.outcome.strip():
+                self.queue_feedback(decision.outcome, decision_id=decision.id)
+                delivered += 1
+        return delivered
+
+    async def _prime_feedback_baseline(self) -> None:
+        if not self._live_feedback:
+            return
+        decisions = await self._store.list_decisions(self._run_id)
+        consumed = {decision.outcome for decision in decisions if decision.point == "feedback_consumed"}
+        self._recorded_consumed.update(consumed)
+        for decision in decisions:
+            if decision.point != "feedback":
+                continue
+            self._seen_feedback_ids.add(decision.id)
+            if decision.id not in consumed and decision.outcome.strip():
+                self.queue_feedback(decision.outcome, decision_id=decision.id)
+
+    def _start_live_channel(self) -> None:
+        if not self._live_feedback:
+            return
+        stop = self._live_stop
+        if stop is not None and not stop.is_set():
+            return
+        self._live_stop = asyncio.Event()
+        self._live_tasks = [
+            asyncio.create_task(self._heartbeat_loop()),
+            asyncio.create_task(self._feedback_poll_loop()),
+        ]
+
+    async def _stop_live_channel(self) -> None:
+        stop = self._live_stop
+        if stop is None:
+            return
+        stop.set()
+        tasks, self._live_tasks = self._live_tasks, []
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._live_stop = None
+
+    async def _heartbeat_loop(self) -> None:
+        stop = self._live_stop
+        assert stop is not None
+        host = socket.gethostname()
+        pid = os.getpid()
+        while not stop.is_set():
+            try:
+                await self._store.write_heartbeat(
+                    CodingHeartbeat(
+                        run_id=self._run_id,
+                        beat_at=_iso(self._now()),
+                        host=host,
+                        pid=pid,
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S110 - a lost heartbeat must not stop the run
+                pass
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self._heartbeat_interval_seconds)
+            except TimeoutError:
+                continue
+
+    async def _feedback_poll_loop(self) -> None:
+        stop = self._live_stop
+        assert stop is not None
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self._feedback_poll_seconds)
+            except TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                await self.poll_feedback()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S112 - polling is best effort; the next turn retries
+                continue
 
     async def cancel(self) -> None:
         """Request cancellation; an active run stops at its next task boundary.
@@ -727,10 +951,18 @@ class OrchidCodingRun:
                     current = task
                     state[task.id] = task
                     await self._save_task(task)
-                    task_context = replace(context, feedback=self._feedback)
-                    self._feedback = None
+                    self._active_task_id = task.id
+                    task_context = replace(
+                        context,
+                        feedback=self._resume_feedback,
+                        feedback_take=self.take_feedback,
+                    )
+                    self._resume_feedback = None
                     try:
-                        outcome = await self._executor.execute(task, task_context)
+                        try:
+                            outcome = await self._executor.execute(task, task_context)
+                        finally:
+                            self._active_task_id = None
                         if not isinstance(outcome, TaskOutcome):
                             raise TypeError(f"executor returned {type(outcome).__name__}, expected TaskOutcome")
                     except PauseRequested as exc:
@@ -812,6 +1044,9 @@ class OrchidCodingRun:
             except asyncio.CancelledError as exc:
                 cancellation = exc
             finally:
+                self._active = False
+                self._active_task_id = None
+                await self._flush_feedback_markers()
                 dispose_error = await self._dispose_executor()
                 if dispose_error is not None:
                     detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
@@ -1014,6 +1249,10 @@ class OrchidCodingRun:
         return None
 
     async def _abandon_start(self, run: CodingRun | None, workspace: OrchidWorkspace, error: BaseException) -> None:
+        self._active = False
+        self._active_task_id = None
+        await self._stop_live_channel()
+        await self._flush_feedback_markers()
         detail = f"{type(error).__name__}: {error}"
         dispose_error = await self._dispose_executor()
         if dispose_error is not None:
@@ -1089,7 +1328,8 @@ class OrchidCodingRun:
             cancellation=self._cancellation,
             cancel_poll_seconds=self._cancel_poll_seconds,
             budget=self._budget,
-            feedback=self._feedback,
+            feedback=self._resume_feedback,
+            feedback_take=self.take_feedback,
         )
 
     def _result(

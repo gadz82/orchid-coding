@@ -14,6 +14,7 @@ refused before a store, facade, worktree or sandbox exists.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import subprocess
@@ -165,6 +166,21 @@ class RepositoryAskResponder:
 
 
 _UNCHANGED = object()
+_RESUME_STARTED = object()
+
+
+class _ResumeProxy:
+    """Forward approval decisions while starting the resumed run in the background."""
+
+    def __init__(self, repl: CodingRepl, facade: Any) -> None:
+        self._repl = repl
+        self._facade = facade
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._facade, name)
+
+    async def resume(self, run_id: str, decision: Any) -> Any:
+        return await self._repl._start_resume_task(run_id, decision)
 
 
 # ORCHID-MEM: 01a26996-01af-7d36-90b6-59009d7b6399 — Interactive REPL: ask/task lanes, launch-directory config, approvals and quit.
@@ -221,6 +237,11 @@ class CodingRepl:
         self._active_run_id: str | None = None
         self._running = False
         self._quit_requested = False
+        self._run_task: asyncio.Task[Any] | None = None
+        self._task_run_id: str | None = None
+        self._pending_input: asyncio.Task[str] | None = None
+        self._buffered_inputs: list[str] = []
+        self._resuming_run_id: str | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -264,6 +285,15 @@ class CodingRepl:
         return 0
 
     async def _shutdown(self) -> None:
+        if self._run_task is not None:
+            task, self._run_task = self._run_task, None
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if self._pending_input is not None:
+            pending, self._pending_input = self._pending_input, None
+            pending.cancel()
         if self._facade_context is not None:
             try:
                 await self._facade_context.__aexit__(None, None, None)
@@ -446,8 +476,12 @@ class CodingRepl:
 
     async def _loop(self) -> None:
         while True:
+            if self._run_task is not None:
+                if await self._pump_active_run():
+                    return
+                continue
             try:
-                raw = self._input(f"[{self._lane}] ")
+                raw = await self._read_line(f"[{self._lane}] ")
             except EOFError:
                 self._output("end of input; asking about the session")
                 await self._quit()
@@ -461,6 +495,54 @@ class CodingRepl:
                 continue
             if await self._handle_line(text):
                 return
+
+    async def _read_line(self, prompt: str) -> str:
+        if self._buffered_inputs:
+            return self._buffered_inputs.pop(0)
+        if self._pending_input is not None:
+            task, self._pending_input = self._pending_input, None
+            return await task
+        return await asyncio.to_thread(self._input, prompt)
+
+    async def _pump_active_run(self) -> bool:
+        """Keep reading input while the background coding run is active."""
+
+        task = self._run_task
+        assert task is not None
+        await asyncio.sleep(0)
+        if task.done():
+            await self._finish_run_task(task)
+            return self._quit_requested
+        if self._pending_input is None:
+            self._pending_input = asyncio.create_task(asyncio.to_thread(self._input, f"[{self._lane}] "))
+        reader = self._pending_input
+        done, _ = await asyncio.wait({reader, task}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            if reader.done() and not reader.cancelled():
+                self._pending_input = None
+                try:
+                    self._buffered_inputs.append(reader.result())
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                except Exception:  # noqa: BLE001, S110 - a failed reader must not hide the run result
+                    pass
+            await self._finish_run_task(task)
+            return self._quit_requested
+        self._pending_input = None
+        try:
+            raw = reader.result()
+        except EOFError:
+            self._output("end of input; asking about the session")
+            await self._quit()
+            return True
+        except KeyboardInterrupt:
+            self._output("")
+            await self._quit()
+            return True
+        text = raw.strip()
+        if not text:
+            return False
+        return await self._handle_line(text)
 
     async def _handle_line(self, text: str) -> bool:
         if text.startswith("!"):
@@ -497,9 +579,9 @@ class CodingRepl:
         send = getattr(self._facade, "send_feedback", None) if self._facade is not None else None
         if not callable(send):
             self._output(
-                "live feedback is not supported by the coding facade in v0 (P-014); this message "
-                "was not sent and no second run was started. Wait for the run to pause, then reject "
-                "with feedback from /approvals."
+                "live feedback is not supported by this facade; this message was not sent and no "
+                "second run was started. Wait for the run to pause, then reject with feedback from "
+                "/approvals."
             )
             return
         try:
@@ -586,19 +668,57 @@ class CodingRepl:
         await self._update_session(current_run_id=None)
         self._output("starting the coding run; the ask lane is paused until it completes or pauses")
         self._output(
-            "live steering is not available while the run executes in v0; if the run pauses, "
+            "type feedback while the run is active to steer the current task; if the run pauses, "
             "reject it with feedback from /approvals"
         )
         self._running = True
+        spec = CodingTaskSpec(goal=goal)
+        start = getattr(self._facade, "start_run_task", None)
         try:
-            result = await self._facade.run(CodingTaskSpec(goal=goal))
-        except Exception as exc:  # noqa: BLE001 - a run failure returns to the ask lane
+            if callable(start):
+                run_id, task = start(spec)
+            else:
+                run_id = None
+                task = asyncio.create_task(self._facade.run(spec))
+        except Exception as exc:  # noqa: BLE001 - a start failure returns to the ask lane
             self._running = False
             code = getattr(exc, "code", None) or "internal_error"
             self._output(f"run failed ({code}): {exc}")
             await self._switch_lane("ask")
             return
+        self._task_run_id = run_id
+        self._run_task = task
+        if run_id is not None:
+            self._current_run_id = run_id
+            self._active_run_id = run_id
+            await self._update_session(current_run_id=run_id)
+
+    async def _finish_run_task(self, task: asyncio.Task[Any]) -> None:
+        self._run_task = None
         self._running = False
+        self._task_run_id = None
+        resuming_run_id = self._resuming_run_id
+        self._resuming_run_id = None
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            self._active_run_id = None
+            raise
+        except Exception as exc:  # noqa: BLE001 - a run failure returns to the ask lane
+            code = getattr(exc, "code", None) or "internal_error"
+            if resuming_run_id is not None:
+                self._current_run_id = resuming_run_id
+                self._active_run_id = resuming_run_id
+                await self._switch_lane("task")
+                self._output(
+                    f"resume failed ({code}): {exc}; run {resuming_run_id} remains paused; nothing was discarded"
+                )
+                self._output("use /approvals when you are ready to try again")
+                return
+            self._active_run_id = None
+            self._output(f"run failed ({code}): {exc}")
+            await self._switch_lane("ask")
+            return
         await self._apply_run_result(result)
         if result.status == "paused":
             await self._handle_pending(result.run_id)
@@ -652,6 +772,13 @@ class CodingRepl:
             self._output(f"status failed ({code}): {exc}")
             return
         self._print_result(result)
+        if result.status in {"running", "paused"} and self._facade is not None:
+            try:
+                pending = await self._facade.pending_approval(self._current_run_id)
+            except Exception:  # noqa: BLE001 - status stays readable if the approval read fails
+                pending = None
+            if pending is not None:
+                self._output(f"pending approval: {pending.kind} — {pending.summary} (task {pending.task_id})")
         await self._release_terminal_active(result)
         if result.status == "paused":
             self._output("the run is paused; /approvals renders the pending decision")
@@ -785,7 +912,7 @@ class CodingRepl:
         workspace_path = await self._workspace_for_run(run_id)
         try:
             result = await approvals.handle(
-                self._facade,
+                _ResumeProxy(self, self._facade),
                 run_id,
                 request,
                 workspace_path=workspace_path,
@@ -794,12 +921,32 @@ class CodingRepl:
             code = getattr(exc, "code", None) or "internal_error"
             self._output(f"approval handling failed ({code}): {exc}; run {run_id} remains paused")
             return
+        if result is _RESUME_STARTED:
+            return
         if result is None:
             self._output(f"run {run_id} remains paused; nothing was discarded")
             return
         await self._apply_run_result(result)
         if result.status == "paused":
             self._output("the run paused again; use /approvals for the next decision")
+
+    async def _start_resume_task(self, run_id: str, decision: Any) -> Any:
+        assert self._facade is not None
+        await self._switch_lane("task")
+        await self._update_session(current_run_id=run_id)
+
+        async def resume() -> CodingRunResult:
+            return await self._facade.resume(run_id, decision)
+
+        task = asyncio.create_task(resume())
+        self._run_task = task
+        self._running = True
+        self._task_run_id = run_id
+        self._resuming_run_id = run_id
+        self._current_run_id = run_id
+        self._active_run_id = run_id
+        self._output(f"resuming run {run_id}; type feedback while it is active")
+        return _RESUME_STARTED
 
     def _approvals_or_default(self) -> InlineApprovals:
         if self._approvals is not None:

@@ -29,7 +29,7 @@ import shlex
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path
@@ -322,11 +322,15 @@ class CodingOrchestrator:
                 tool_outputs=tool_outputs,
             )
             await self._record_manifest(task, assembled)
+            live_feedback = context.feedback_take() if context.feedback_take is not None else None
+            feedback_text = context.feedback if attempt == 1 else None
+            if live_feedback:
+                feedback_text = f"{feedback_text}\n{live_feedback}" if feedback_text else live_feedback
             messages = build_implementer_messages(
                 self._roles.implementer,
                 task=task,
                 context=assembled.text,
-                feedback=context.feedback if attempt == 1 else None,
+                feedback=feedback_text,
             ).as_list()
             failure: _Failure | None = None
             try:
@@ -532,7 +536,14 @@ class CodingOrchestrator:
             return None
         diff = _render_applied_diff(applied)
         model = self._role_model(reviewer, counter, context.run_id)
-        messages = build_reviewer_messages(reviewer, task=task, diff=diff).as_list()
+        live_feedback = context.feedback_take() if context.feedback_take is not None else None
+        review_task = task
+        if live_feedback:
+            review_task = replace(
+                task,
+                goal=f"{task.goal}\n\n## Operator feedback\n{live_feedback}",
+            )
+        messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
         try:
             response = await self._invoke(model, messages, counter)
             decision = parse_reviewer_response(_response_text(response))
