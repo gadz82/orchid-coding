@@ -380,14 +380,29 @@ class CodingOrchestrator:
                     )
                     edit_rounds += len(edits)
                     if failure is None:
-                        failure = await self._review(
-                            task,
-                            context,
-                            applied,
-                            counter,
-                            reviews,
-                            attempt=attempt,
-                        )
+                        try:
+                            failure = await self._review(
+                                task,
+                                context,
+                                applied,
+                                counter,
+                                reviews,
+                                attempt=attempt,
+                            )
+                        except PauseRequested as exc:
+                            point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
+                            return await self._pause(
+                                task,
+                                point,
+                                str(exc),
+                                kind="command",
+                                verdict=last_verdict,
+                                proposed=last_edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                            )
                     if failure is None:
                         verification, tool_rounds = await self._verify(task, tool_rounds)
                         last_verdict = verification.verdict

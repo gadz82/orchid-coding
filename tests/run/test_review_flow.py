@@ -18,6 +18,7 @@ from orchid_coding.run.orchestrator import CodingOrchestrator
 from tests.run.test_orchestrator import (
     FakeClock,
     FakeModelFactory,
+    FakePauseManager,
     FakeSandbox,
     FakeStore,
     _context,
@@ -72,13 +73,20 @@ def _reviewed() -> CodingRoles:
     )
 
 
-def _orchestrator(store: FakeStore, factory: FakeModelFactory, sandbox: FakeSandbox, limits: LimitsConfig):
+def _orchestrator(
+    store: FakeStore,
+    factory: FakeModelFactory,
+    sandbox: FakeSandbox,
+    limits: LimitsConfig,
+    pause_manager: FakePauseManager | None = None,
+):
     return CodingOrchestrator(
         roles=_reviewed(),
         model_factory=factory,
         store=store,
         sandbox=sandbox,
         applier_factory=ApplierFactory(),
+        pause_manager=pause_manager,
         limits=limits,
         clock=FakeClock(),
         assembler_factory=_real_assembler,
@@ -154,6 +162,36 @@ async def test_the_report_names_the_review_decisions(tmp_path: Path) -> None:
     assert "reviewer-model" in report.markdown
     assert "approve" in report.markdown
     assert report.summary["reviews"][0]["decision"] == "approve"
+
+
+@pytest.mark.asyncio
+async def test_a_review_call_ceiling_pauses_with_an_approval_and_audit(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+    edit = _implementer_json(new_text="def build():\n    return 1\n")
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [AIMessage(content=edit), AIMessage(content=edit)],
+            REVIEWER_MODEL: [AIMessage(content=_review("request_changes", "needs more"))],
+        }
+    )
+    pause_manager = FakePauseManager()
+    orchestrator = _orchestrator(
+        FakeStore(),
+        factory,
+        FakeSandbox([_ok()]),
+        LimitsConfig(max_attempts_per_task=3, max_llm_calls_per_task=3),
+        pause_manager=pause_manager,
+    )
+
+    outcome = await orchestrator.execute(_task(), _context(root))
+
+    assert outcome.status == "paused"
+    assert outcome.approval_id
+    assert [item["decision"] for item in outcome.payload["review"]] == ["request_changes"]
+    assert pause_manager.requests
+    assert pause_manager.requests[0][1].kind == "command"
 
 
 @pytest.mark.asyncio
