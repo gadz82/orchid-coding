@@ -95,6 +95,49 @@ def test_workspace_management_requires_an_explicit_opt_in(tmp_path: Path) -> Non
     assert allowed_issues == ()
 
 
+def test_an_oversized_skill_file_is_refused_before_an_unbounded_read(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    path = root / "skills" / "build" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    with path.open("wb") as handle:
+        handle.truncate(2_000_000)
+
+    with pytest.raises(SkillError) as caught:
+        read_skill(path, max_body_bytes=10_000)
+
+    assert "unbounded read" in str(caught.value)
+
+
+def test_load_skills_requires_workspace_management_opt_in(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    _skill(root, "skills/build", extra="manages_workspace: true\n")
+
+    assert load_skills(root, ["skills"], max_body_bytes=10_000) == ()
+    assert [
+        skill.name
+        for skill in load_skills(
+            root,
+            ["skills"],
+            max_body_bytes=10_000,
+            allow_workspace_management=True,
+        )
+    ] == ["build"]
+
+
+def test_a_directory_named_skill_md_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    path = root / "skills" / "build" / "SKILL.md"
+    path.mkdir(parents=True)
+
+    with pytest.raises(SkillError) as caught:
+        read_skill(path, max_body_bytes=10_000)
+
+    assert "regular file" in str(caught.value)
+
+
 def test_a_missing_skill_directory_is_an_empty_index(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()

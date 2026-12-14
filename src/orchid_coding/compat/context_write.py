@@ -3,14 +3,18 @@
 Repository instruction files are user-owned: a coding run may add or replace one
 delimited managed block, never rewrite the whole file. Planning is a pure read
 that returns a diff and does not touch disk. Applying a plan needs an explicit
-high-risk ``agents_md_write`` approval and journals the change as a context edit,
-which the report lists separately from code edits.
+high-risk ``agents_md_write`` approval, is bound to the proposal's run and path,
+and journals the change as a context edit that the report lists separately from
+code edits.
 """
 
 from __future__ import annotations
 
 import difflib
 import hashlib
+import os
+import stat
+import tempfile
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -50,6 +54,7 @@ class ContextWriteError(RuntimeError):
 class ContextWriteProposal:
     """A dry-run plan; ``diff`` is what the operator approves."""
 
+    run_id: str
     root: Path
     path: str
     before: str
@@ -77,10 +82,13 @@ def plan_context_write(
     path: str | Path,
     content: str,
     *,
+    run_id: str,
     allow_skill_workspace_management: bool = False,
 ) -> ContextWriteProposal:
     """Plan a managed-block write and return its diff without writing."""
 
+    if not run_id or not run_id.strip():
+        raise ContextWriteError("the proposal needs a run id")
     root_path = Path(root).expanduser().resolve()
     target, relative = _resolve_target(root_path, path)
     if target.name == "SKILL.md" and not allow_skill_workspace_management:
@@ -90,10 +98,11 @@ def plan_context_write(
         )
     if BEGIN_MARKER in content or END_MARKER in content:
         raise ContextWriteError("the new content must not contain managed markers")
-    before = target.read_text(encoding="utf-8") if target.exists() else ""
+    before = _read_text(target)
     after = _replace_or_append(before, content)
     diff = _unified_diff(relative, before, after)
     return ContextWriteProposal(
+        run_id=run_id,
         root=root_path,
         path=relative,
         before=before,
@@ -104,7 +113,6 @@ def plan_context_write(
     )
 
 
-# ORCHID-MEM: 01a27437-3fef-7b53-a6c4-77b5f9057ef4 — Managed-block context writes: dry-run diff, high-risk approval and a separate context-edit journal.
 async def apply_context_write(
     proposal: ContextWriteProposal,
     *,
@@ -121,12 +129,17 @@ async def apply_context_write(
             f"approval kind {approval.kind!r} cannot write context files",
             code="context_write_approval_required",
         )
-    if approval.decision != "approve":
+    if approval.decision != "approve" or approval.decided_at is None:
         raise ContextWriteError("the context write was not approved", code="context_write_approval_denied")
+    if approval.run_id != proposal.run_id:
+        raise ContextWriteError(
+            f"the approval belongs to run {approval.run_id!r}, not {proposal.run_id!r}",
+            code="context_write_approval_mismatch",
+        )
     if _request_value(approval, "risk") != "high":
         raise ContextWriteError("context writes require a high-risk approval", code="context_write_approval_required")
     requested_path = _request_value(approval, "path")
-    if requested_path is not None and requested_path != proposal.path:
+    if requested_path != proposal.path:
         raise ContextWriteError(
             f"the approval names {requested_path!r}, not {proposal.path!r}",
             code="context_write_approval_mismatch",
@@ -134,15 +147,13 @@ async def apply_context_write(
     if not proposal.changed:
         return ContextWriteResult(proposal=proposal, applied=False)
     target = proposal.root / proposal.path
-    current = target.read_text(encoding="utf-8") if target.exists() else ""
+    current = _read_text(target)
     if _sha256_text(current) != proposal.before_sha256:
         raise ContextWriteError(
             "the context file changed after the proposal was approved",
             code="context_write_stale",
         )
-    temporary = target.with_name(f".{target.name}.orchid-tmp")
-    temporary.write_text(proposal.after, encoding="utf-8")
-    temporary.replace(target)
+    _write_atomic(target, proposal.after, proposal.path)
     now = at or datetime.now(UTC).isoformat()
     edit = CodingEdit(
         id=uuid.uuid4().hex,
@@ -168,18 +179,28 @@ async def apply_context_write(
 
 def _resolve_target(root: Path, path: str | Path) -> tuple[Path, str]:
     candidate = Path(path)
-    if candidate.is_absolute():
-        target = candidate.resolve()
-    else:
-        target = (root / candidate).resolve()
-    if not target.is_relative_to(root):
+    lexical = candidate if candidate.is_absolute() else root / candidate
+    try:
+        resolved = lexical.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ContextWriteError(f"the context path cannot be resolved: {exc}") from exc
+    if not resolved.is_relative_to(root):
         raise ContextWriteError("the context file is outside the repository", code="context_write_out_of_scope")
-    if target.name not in _CONTEXT_FILES:
+    if resolved.name not in _CONTEXT_FILES:
         raise ContextWriteError("only AGENTS.md and SKILL.md can be context-written")
-    relative = target.relative_to(root)
+    relative = resolved.relative_to(root)
     if any(part in _RESERVED_DIRECTORIES for part in relative.parts):
         raise ContextWriteError("context writes cannot touch .orchid or .knowledge", code="context_write_reserved")
-    return target, relative.as_posix()
+    if resolved != lexical:
+        # A symlink in any component would make the bytes written differ from
+        # the path the operator approved, so no path with a symlink is written.
+        raise ContextWriteError(
+            f"{lexical} traverses a symlink ({lexical} -> {resolved})",
+            code="context_write_out_of_scope",
+        )
+    if resolved.exists() and not resolved.is_file():
+        raise ContextWriteError(f"{resolved.name} is not a regular file", code="context_write_invalid")
+    return resolved, relative.as_posix()
 
 
 def _replace_or_append(before: str, content: str) -> str:
@@ -188,9 +209,10 @@ def _replace_or_append(before: str, content: str) -> str:
         raise ContextWriteError("the existing file has unbalanced or repeated managed markers")
     if BEGIN_MARKER in before:
         start = before.index(BEGIN_MARKER)
-        end = before.index(END_MARKER, start) + len(END_MARKER)
-        suffix = before[end:]
-        suffix = suffix.removeprefix("\n")
+        end = before.index(END_MARKER)
+        if end < start:
+            raise ContextWriteError("the existing file has unbalanced managed markers")
+        suffix = before[end + len(END_MARKER) :].removeprefix("\n")
         return before[:start] + block + suffix
     prefix = before
     if prefix and not prefix.endswith("\n"):
@@ -211,6 +233,44 @@ def _unified_diff(relative: str, before: str, after: str) -> str:
             tofile=f"b/{relative}",
         )
     )
+
+
+def _read_text(path: Path) -> str:
+    try:
+        raw = path.read_bytes() if path.exists() else b""
+    except OSError as exc:
+        raise ContextWriteError(f"{path.name} could not be read: {exc}") from exc
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ContextWriteError(f"{path.name} is not valid UTF-8: {exc}") from exc
+
+
+def _write_atomic(path: Path, text: str, relative: str) -> None:
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        mode = 0o600
+    try:
+        descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    except OSError as exc:
+        raise ContextWriteError(f"{relative} could not be staged for writing: {exc}") from exc
+    temporary = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise ContextWriteError(f"{relative} could not be replaced atomically: {exc}") from exc
+    finally:
+        if temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
 
 
 def _request_value(approval: CodingApproval, name: str) -> Any:

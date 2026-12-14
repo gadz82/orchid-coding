@@ -22,6 +22,8 @@ from ..context.assembler import neutralize_label, neutralize_untrusted
 from ..store.base import CodingSkillActivation, OrchidCodingStore
 
 __all__ = [
+    "SKILL_COMMAND_UNDECLARED",
+    "SKILL_WORKSPACE_MANAGEMENT_REFUSED",
     "SkillActivation",
     "activate_skill",
     "command_references",
@@ -31,6 +33,8 @@ __all__ = [
 _INLINE_CODE = re.compile(r"`([^`\n]+)`")
 _FENCE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 _COMMAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*$")
+SKILL_COMMAND_UNDECLARED = "skill_command_undeclared"
+SKILL_WORKSPACE_MANAGEMENT_REFUSED = "skill_workspace_management_refused"
 _UNTRUSTED_OPEN = "[UNTRUSTED SKILL INSTRUCTIONS: path={path} skill={skill}]"
 _UNTRUSTED_CLOSE = "[END UNTRUSTED SKILL INSTRUCTIONS]"
 
@@ -50,6 +54,17 @@ class SkillActivation:
         if self.refused:
             return "refused"
         return "partial" if self.skipped_commands else "activated"
+
+    @property
+    def issue_codes(self) -> tuple[str, ...]:
+        """Typed codes for the report/CLI without turning a partial run into a failure."""
+
+        codes: list[str] = []
+        if self.refused:
+            codes.append(SKILL_WORKSPACE_MANAGEMENT_REFUSED)
+        if self.skipped_commands:
+            codes.append(SKILL_COMMAND_UNDECLARED)
+        return tuple(codes)
 
     @property
     def text(self) -> str:
@@ -113,7 +128,11 @@ def command_references(body: str) -> tuple[str, ...]:
         line = raw.strip()
         if line.startswith("$ "):
             line = line[2:].strip()
-        if not line or "#" in line:
+        if not line:
+            continue
+        if " #" in line:
+            line = line.split(" #", 1)[0].strip()
+        if not line:
             continue
         parts = line.split(maxsplit=1)
         token = parts[0]
@@ -136,13 +155,15 @@ async def record_skill_activation(
     *,
     store: OrchidCodingStore,
     run_id: str,
-    task_id: str | None = None,
+    task_id: str,
     clock: Callable[[], datetime] | None = None,
 ) -> CodingSkillActivation:
     """Persist one activation row; no body is stored, only its hash and outcome."""
 
     if not run_id or not run_id.strip():
         raise ValueError("run_id must be non-empty")
+    if not task_id or not task_id.strip():
+        raise ValueError("task_id must be non-empty")
     at = (clock or (lambda: datetime.now(UTC)))().astimezone(UTC).isoformat()
     row = CodingSkillActivation(
         id=uuid.uuid4().hex,

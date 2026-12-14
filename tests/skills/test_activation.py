@@ -78,6 +78,7 @@ def test_undeclared_commands_are_reported_not_executed() -> None:
 
     assert activation.skipped_commands == ("orchid-sdd build",)
     assert activation.outcome == "partial"
+    assert activation.issue_codes == ("skill_command_undeclared",)
     assert "orchid-sdd build" in activation.text
 
 
@@ -99,6 +100,7 @@ def test_command_references_ignore_paths_flags_and_prose() -> None:
     body = "Run `pytest -q` and `orchid-sdd build`; see `src/app.py`, `--flag` and `parse`.\n```bash\npytest -q\n```\n"
 
     assert command_references(body) == ("pytest -q", "orchid-sdd build")
+    assert command_references("Run `orchid-sdd build # note`.") == ("orchid-sdd build",)
 
 
 def test_workspace_management_is_refused_without_the_flag() -> None:
@@ -115,6 +117,7 @@ def test_workspace_management_is_refused_without_the_flag() -> None:
 
     assert refused.outcome == "refused"
     assert refused.body == ""
+    assert refused.issue_codes == ("skill_workspace_management_refused",)
     assert allowed.outcome == "activated"
 
 
@@ -171,7 +174,7 @@ async def test_activation_reads_and_writes_no_sdd_state(tmp_path: Path) -> None:
     await store.open()
     try:
         await store.create_run(_run())
-        await catalog.activate("build", store=store, run_id=RUN_ID)
+        await catalog.activate("build", store=store, run_id=RUN_ID, task_id=TASK_ID)
     finally:
         await store.close()
 
@@ -236,6 +239,38 @@ def test_the_catalog_uses_the_compat_configuration(tmp_path: Path) -> None:
     assert disabled.skills == ()
     assert "CONFIG BODY" not in disabled.render()
     assert [skill.name for skill in enabled.skills] == ["build"]
+
+
+@pytest.mark.asyncio
+async def test_the_catalog_carries_the_workspace_management_flag(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    _skill(root, manages_workspace=True)
+    catalog = SkillCatalog.from_config(
+        root,
+        CompatConfig(
+            read_skill_md=True,
+            skill_paths=[".orchid-coding/skills"],
+            skill_body_max_bytes=10_000,
+            allow_skill_workspace_management=True,
+        ),
+    )
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        await store.create_run(_run())
+        activation = await catalog.activate(
+            "build",
+            store=store,
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            declared_tools={"pytest": object()},
+        )
+    finally:
+        await store.close()
+
+    assert catalog.allow_workspace_management is True
+    assert activation.outcome == "activated"
 
 
 def test_the_catalog_index_never_contains_a_body(tmp_path: Path) -> None:

@@ -685,7 +685,7 @@ def _counters(data: _ReportData) -> RunCounters:
     stale, invalid = _edit_failure_counts(data.tasks, data.decisions)
     sandbox_duration, sandbox_timeouts = _sandbox_measurements(data.tasks)
     return RunCounters(
-        edits_applied=len(data.edits),
+        edits_applied=sum(1 for edit in data.edits if edit.op != "context_write"),
         edits_stale=stale,
         edits_invalid=invalid,
         calls_per_role=calls,
@@ -697,7 +697,7 @@ def _counters(data: _ReportData) -> RunCounters:
         host_executions=len(data.host_tools),
         framework_initiated_calls=calls.get("framework", 0),
         downgrades=sum(1 for decision in data.decisions if decision.fallback or decision.point == "quota_downgrade"),
-        skills_activated=len(data.activations),
+        skills_activated=sum(1 for activation in data.activations if activation.outcome != "refused"),
         context_writes=sum(1 for edit in data.edits if edit.op == "context_write"),
     )
 

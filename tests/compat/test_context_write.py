@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,11 +16,21 @@ from orchid_coding.compat.context_write import (
     plan_context_write,
 )
 from orchid_coding.report import ReportBuilder
-from orchid_coding.store import CodingApproval, CodingRun, OrchidSQLiteCodingStore
+from orchid_coding.run.pause import (
+    CodingApprovalDecision,
+    CodingApprovalRequest,
+    PauseManager,
+)
+from orchid_coding.store import CodingApproval, CodingEdit, CodingRun, OrchidSQLiteCodingStore
 
 NOW = "2026-12-14T10:00:00+00:00"
 RUN_ID = "run-1"
 TASK_ID = "run-1-task-001"
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
 
 
 def _approval(
@@ -27,16 +38,19 @@ def _approval(
     decision: str | None = "approve",
     kind: str = "agents_md_write",
     risk: str = "high",
-    path: str = "AGENTS.md",
+    path: str | None = "AGENTS.md",
+    run_id: str = RUN_ID,
+    decided_at: str | None = NOW,
 ) -> CodingApproval:
     return CodingApproval(
         id="approval-1",
-        run_id=RUN_ID,
+        run_id=run_id,
         task_id=TASK_ID,
         kind=kind,
         request={"summary": "write the agent instructions", "risk": risk, "path": path},
         created_at=NOW,
         decision=decision,
+        decided_at=decided_at,
     )
 
 
@@ -51,15 +65,20 @@ def _run() -> CodingRun:
     )
 
 
+def _plan(root: Path, content: str = "managed", path: str = "AGENTS.md", **kwargs: object):
+    return plan_context_write(root, path, content, run_id=RUN_ID, **kwargs)
+
+
 def test_planning_appends_a_managed_block_without_writing(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
     target = root / "AGENTS.md"
     target.write_text("existing rule\n", encoding="utf-8")
 
-    proposal = plan_context_write(root, "AGENTS.md", "new managed rule")
+    proposal = _plan(root, "new managed rule")
 
     assert target.read_text(encoding="utf-8") == "existing rule\n"
+    assert proposal.run_id == RUN_ID
     assert proposal.changed is True
     assert BEGIN_MARKER in proposal.after
     assert END_MARKER in proposal.after
@@ -78,7 +97,7 @@ def test_planning_replaces_only_the_managed_block(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    proposal = plan_context_write(root, "AGENTS.md", "new managed")
+    proposal = _plan(root, "new managed")
 
     assert "before" in proposal.after
     assert "after" in proposal.after
@@ -88,22 +107,45 @@ def test_planning_replaces_only_the_managed_block(tmp_path: Path) -> None:
     assert proposal.after.count(END_MARKER) == 1
 
 
-def test_an_unbalanced_managed_block_is_refused(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_crlf_outside_the_block_is_preserved(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
-    (root / "AGENTS.md").write_text(f"{BEGIN_MARKER}\nold\n", encoding="utf-8")
+    target = root / "AGENTS.md"
+    original = b"# Rules\r\n\r\nKeep CRLF.\r\n"
+    target.write_bytes(original)
 
-    with pytest.raises(ContextWriteError) as caught:
-        plan_context_write(root, "AGENTS.md", "new")
+    proposal = _plan(root, "managed")
+    result = await apply_context_write(proposal, approval=_approval())
 
-    assert "unbalanced" in str(caught.value)
+    raw = target.read_bytes()
+    assert result.applied is True
+    assert raw.startswith(original)
+    assert raw.count(b"CRLF") == 1
+
+
+def test_reversed_or_repeated_markers_are_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    target = root / "AGENTS.md"
+    target.write_text(f"{END_MARKER}\nold\n{BEGIN_MARKER}\n", encoding="utf-8")
+
+    with pytest.raises(ContextWriteError) as reversed_markers:
+        _plan(root)
+
+    target.write_text(f"{BEGIN_MARKER}\none\n{END_MARKER}\n{BEGIN_MARKER}\ntwo\n{END_MARKER}\n", encoding="utf-8")
+    with pytest.raises(ContextWriteError) as repeated:
+        _plan(root)
+
+    assert "unbalanced" in str(reversed_markers.value)
+    assert "repeated" in str(repeated.value)
 
 
 @pytest.mark.asyncio
 async def test_applying_requires_a_high_risk_agents_md_write_approval(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
-    proposal = plan_context_write(root, "AGENTS.md", "managed")
+    proposal = _plan(root)
 
     with pytest.raises(ContextWriteError) as missing:
         await apply_context_write(proposal, approval=None)
@@ -113,8 +155,14 @@ async def test_applying_requires_a_high_risk_agents_md_write_approval(tmp_path: 
         await apply_context_write(proposal, approval=_approval(risk="medium"))
     with pytest.raises(ContextWriteError) as rejected:
         await apply_context_write(proposal, approval=_approval(decision="reject"))
+    with pytest.raises(ContextWriteError) as pending:
+        await apply_context_write(proposal, approval=_approval(decided_at=None))
     with pytest.raises(ContextWriteError) as mismatch:
         await apply_context_write(proposal, approval=_approval(path="SKILL.md"))
+    with pytest.raises(ContextWriteError) as missing_path:
+        await apply_context_write(proposal, approval=_approval(path=None))
+    with pytest.raises(ContextWriteError) as other_run:
+        await apply_context_write(proposal, approval=_approval(run_id="run-2"))
     with pytest.raises(ContextWriteError) as no_risk:
         await apply_context_write(proposal, approval=_approval(risk=""))
 
@@ -123,7 +171,10 @@ async def test_applying_requires_a_high_risk_agents_md_write_approval(tmp_path: 
     assert low_risk.value.code == "context_write_approval_required"
     assert no_risk.value.code == "context_write_approval_required"
     assert rejected.value.code == "context_write_approval_denied"
+    assert pending.value.code == "context_write_approval_denied"
     assert mismatch.value.code == "context_write_approval_mismatch"
+    assert missing_path.value.code == "context_write_approval_mismatch"
+    assert other_run.value.code == "context_write_approval_mismatch"
     assert not (root / "AGENTS.md").exists()
 
 
@@ -135,7 +186,7 @@ async def test_applying_writes_the_file_and_journals_a_context_edit(tmp_path: Pa
     await store.open()
     try:
         await store.create_run(_run())
-        proposal = plan_context_write(root, "AGENTS.md", "managed")
+        proposal = _plan(root)
         result = await apply_context_write(
             proposal,
             approval=_approval(),
@@ -154,6 +205,7 @@ async def test_applying_writes_the_file_and_journals_a_context_edit(tmp_path: Pa
     assert edits[0].path == "AGENTS.md"
     assert edits[0].author == "agent"
     assert report.counters.context_writes == 1
+    assert report.counters.edits_applied == 0
     assert report.summary["edits"] == []
     assert report.summary["context_changes"][0]["path"] == "AGENTS.md"
     edits_section, context_section = report.markdown.split("## Context changes", 1)
@@ -162,12 +214,82 @@ async def test_applying_writes_the_file_and_journals_a_context_edit(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_a_pause_manager_approval_is_bound_to_the_proposal(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        run = await store.create_run(_run())
+        proposal = _plan(root)
+        manager = PauseManager(store, clock=FixedClock())
+        outcome = await manager.pause(
+            run,
+            CodingApprovalRequest(
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                kind="agents_md_write",
+                summary="write AGENTS.md",
+                diff=proposal.diff,
+                risk="high",
+                path="AGENTS.md",
+            ),
+        )
+        assert outcome.approval is not None
+        decided = await manager.decide(
+            RUN_ID,
+            outcome.approval.id,
+            CodingApprovalDecision(decision="approve"),
+        )
+        result = await apply_context_write(proposal, approval=decided.approval, store=store)
+    finally:
+        await store.close()
+
+    assert result.applied is True
+    assert "managed" in (root / "AGENTS.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_the_report_keeps_code_and_context_edits_apart(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        await store.create_run(_run())
+        await store.record_edit(
+            CodingEdit(
+                id="code-edit",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                path="src/app.py",
+                anchor={"file": "src/app.py", "symbol": "run"},
+                op="replace",
+                author="agent",
+                applied_at=NOW,
+                before_hash="1" * 64,
+                after_hash="2" * 64,
+            )
+        )
+        proposal = _plan(root)
+        await apply_context_write(proposal, approval=_approval(), store=store)
+        report = await ReportBuilder(clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=UTC)).build(store, RUN_ID)
+    finally:
+        await store.close()
+
+    assert [edit["path"] for edit in report.summary["edits"]] == ["src/app.py"]
+    assert [edit["path"] for edit in report.summary["context_changes"]] == ["AGENTS.md"]
+    assert report.counters.edits_applied == 1
+    assert report.counters.context_writes == 1
+
+
+@pytest.mark.asyncio
 async def test_a_second_apply_is_a_no_op(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
-    first = plan_context_write(root, "AGENTS.md", "managed")
+    first = _plan(root)
     await apply_context_write(first, approval=_approval())
-    second = plan_context_write(root, "AGENTS.md", "managed")
+    second = _plan(root)
 
     result = await apply_context_write(second, approval=_approval())
 
@@ -182,7 +304,7 @@ async def test_apply_refuses_a_file_that_changed_after_planning(tmp_path: Path) 
     root.mkdir()
     target = root / "AGENTS.md"
     target.write_text("original\n", encoding="utf-8")
-    proposal = plan_context_write(root, "AGENTS.md", "managed")
+    proposal = _plan(root)
     target.write_text("changed by the operator\n", encoding="utf-8")
 
     with pytest.raises(ContextWriteError) as caught:
@@ -192,21 +314,70 @@ async def test_apply_refuses_a_file_that_changed_after_planning(tmp_path: Path) 
     assert target.read_text(encoding="utf-8") == "changed by the operator\n"
 
 
+@pytest.mark.asyncio
+async def test_a_repository_planted_symlink_cannot_redirect_the_write(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content", encoding="utf-8")
+    (root / "AGENTS.md").write_text("original\n", encoding="utf-8")
+    (root / ".AGENTS.md.orchid-tmp").symlink_to(outside)
+
+    proposal = _plan(root)
+    result = await apply_context_write(proposal, approval=_approval())
+
+    assert result.applied is True
+    assert outside.read_text(encoding="utf-8") == "outside content"
+    assert (root / "AGENTS.md").is_symlink() is False
+
+
+def test_a_symlinked_context_file_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside content", encoding="utf-8")
+    (root / "AGENTS.md").symlink_to(outside)
+
+    with pytest.raises(ContextWriteError) as caught:
+        _plan(root)
+
+    assert caught.value.code == "context_write_out_of_scope"
+    assert outside.read_text(encoding="utf-8") == "outside content"
+
+
 def test_targets_outside_the_repository_or_reserved_directories_are_refused(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
     (root / ".knowledge").mkdir()
 
     with pytest.raises(ContextWriteError) as outside:
-        plan_context_write(root, "../outside/AGENTS.md", "managed")
+        _plan(root, path="../outside/AGENTS.md")
     with pytest.raises(ContextWriteError) as reserved:
-        plan_context_write(root, ".knowledge/AGENTS.md", "managed")
+        _plan(root, path=".knowledge/AGENTS.md")
     with pytest.raises(ContextWriteError) as not_context:
-        plan_context_write(root, "notes.md", "managed")
+        _plan(root, path="notes.md")
 
     assert outside.value.code == "context_write_out_of_scope"
     assert reserved.value.code == "context_write_reserved"
     assert not_context.value.code == "context_write_invalid"
+
+
+def test_non_utf8_or_directory_context_files_are_typed_refusals(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    target = root / "AGENTS.md"
+    target.write_bytes(b"\xff\xfe")
+
+    with pytest.raises(ContextWriteError) as non_utf8:
+        _plan(root)
+
+    target.unlink()
+    target.mkdir()
+    with pytest.raises(ContextWriteError) as directory:
+        _plan(root)
+
+    assert "UTF-8" in str(non_utf8.value)
+    assert "regular file" in str(directory.value)
 
 
 def test_a_skill_write_requires_the_workspace_management_flag(tmp_path: Path) -> None:
@@ -214,17 +385,25 @@ def test_a_skill_write_requires_the_workspace_management_flag(tmp_path: Path) ->
     root.mkdir()
 
     with pytest.raises(ContextWriteError) as refused:
-        plan_context_write(root, "SKILL.md", "managed")
+        _plan(root, path="SKILL.md")
 
-    proposal = plan_context_write(
-        root,
-        "SKILL.md",
-        "managed",
-        allow_skill_workspace_management=True,
-    )
+    proposal = _plan(root, path="SKILL.md", allow_skill_workspace_management=True)
 
     assert refused.value.code == "context_write_skill_management_refused"
     assert "managed" in proposal.after
+
+
+@pytest.mark.asyncio
+async def test_applying_preserves_the_existing_file_mode(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    target = root / "AGENTS.md"
+    target.write_text("existing\n", encoding="utf-8")
+    target.chmod(0o600)
+
+    await apply_context_write(_plan(root), approval=_approval())
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
 def test_content_markers_are_refused(tmp_path: Path) -> None:
@@ -232,6 +411,6 @@ def test_content_markers_are_refused(tmp_path: Path) -> None:
     root.mkdir()
 
     with pytest.raises(ContextWriteError) as caught:
-        plan_context_write(root, "AGENTS.md", f"bad {BEGIN_MARKER}")
+        _plan(root, content=f"bad {BEGIN_MARKER}")
 
     assert "must not contain managed markers" in str(caught.value)

@@ -10,6 +10,7 @@ from the Orchid agent configuration schema.
 from __future__ import annotations
 
 import re
+import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ __all__ = [
 ]
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MAX_RAW_BYTES = 1_048_576
 _HEADER = "Skill index (untrusted repository data; name and description only)."
 
 
@@ -112,6 +114,7 @@ def load_skills(
     paths: Sequence[str],
     *,
     max_body_bytes: int,
+    allow_workspace_management: bool = False,
 ) -> tuple[OrchidSkill, ...]:
     """Discover skills from configured paths, skipping invalid files.
 
@@ -119,7 +122,12 @@ def load_skills(
     bulk loader reports the same failures through :func:`discover_skills`.
     """
 
-    skills, _ = discover_skills(root, paths, max_body_bytes=max_body_bytes, allow_workspace_management=True)
+    skills, _ = discover_skills(
+        root,
+        paths,
+        max_body_bytes=max_body_bytes,
+        allow_workspace_management=allow_workspace_management,
+    )
     return skills
 
 
@@ -173,6 +181,14 @@ def read_skill(path: str | Path, *, max_body_bytes: int) -> OrchidSkill:
 
     _validate_cap(max_body_bytes)
     source = Path(path).expanduser().resolve()
+    try:
+        info = source.stat()
+    except OSError as exc:
+        raise SkillError(source, f"could not be read: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise SkillError(source, "not a regular file")
+    if info.st_size > max_body_bytes + _MAX_RAW_BYTES:
+        raise SkillError(source, f"file is {info.st_size} bytes; refusing an unbounded read")
     try:
         raw = source.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:

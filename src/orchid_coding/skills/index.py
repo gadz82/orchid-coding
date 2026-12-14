@@ -47,13 +47,18 @@ class SkillCatalog:
     skills: tuple[OrchidSkill, ...]
     index: SkillIndex
     issues: tuple[SkillIssue, ...] = ()
+    allow_workspace_management: bool = False
 
     @classmethod
     def from_config(cls, root: str | Path, compat: CompatConfig) -> SkillCatalog:
         """Discover only when ``compat.read_skill_md`` is enabled."""
 
         if not compat.read_skill_md:
-            return cls(skills=(), index=SkillIndex())
+            return cls(
+                skills=(),
+                index=SkillIndex(),
+                allow_workspace_management=compat.allow_skill_workspace_management,
+            )
         return cls.discover(
             root,
             compat.skill_paths,
@@ -80,6 +85,7 @@ class SkillCatalog:
             skills=skills,
             index=SkillIndex.from_skills(skills, issues),
             issues=issues,
+            allow_workspace_management=allow_workspace_management,
         )
 
     def render(self, *, limit: int | None = None) -> str:
@@ -99,18 +105,21 @@ class SkillCatalog:
         *,
         store: OrchidCodingStore,
         run_id: str,
-        task_id: str | None = None,
+        task_id: str,
         declared_tools: Mapping[str, Any] | None = None,
-        allow_workspace_management: bool = False,
+        allow_workspace_management: bool | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> SkillActivation:
         """Load one body and journal the activation through the store."""
 
         skill = self.get(name)
+        effective = (
+            self.allow_workspace_management if allow_workspace_management is None else allow_workspace_management
+        )
         activation = activate_skill(
             skill,
             declared_tools=declared_tools,
-            allow_workspace_management=allow_workspace_management,
+            allow_workspace_management=effective,
         )
         await record_skill_activation(
             activation,
