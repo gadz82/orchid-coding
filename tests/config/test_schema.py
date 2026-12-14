@@ -818,7 +818,10 @@ def test_loader_prints_the_resolution_with_effective_values(tmp_path: Path) -> N
     assert "host_tools: make (sha256 pinned: bbbbbbbbbbbb)" in rendered
     assert "compat.read_agents_md: False (v1, active)" in rendered
     assert "compat.agents_md_max_bytes: 32768 (v1, active)" in rendered
-    assert "compat.skill_paths: [] (v1, inert)" in rendered
+    assert "compat.read_skill_md: False (v1, active)" in rendered
+    assert "compat.skill_body_max_bytes: 65536 (v1, active)" in rendered
+    assert "compat.skill_paths: [] (v1, active)" in rendered
+    assert "compat.allow_skill_workspace_management: False (v1, active)" in rendered
 
 
 def test_loader_quota_requires_every_role_primary_model(tmp_path: Path) -> None:

@@ -362,7 +362,16 @@ class CompatConfig(StrictModel):
     """v1 compatibility keys; fields become active as their feature ships."""
 
     V1_MARKER: ClassVar[str] = "v1"
-    ACTIVE_FIELDS: ClassVar[frozenset[str]] = frozenset({"read_agents_md", "agents_md_max_bytes"})
+    ACTIVE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "read_agents_md",
+            "agents_md_max_bytes",
+            "read_skill_md",
+            "skill_body_max_bytes",
+            "skill_paths",
+            "allow_skill_workspace_management",
+        }
+    )
 
     read_agents_md: bool = False
     read_skill_md: bool = False

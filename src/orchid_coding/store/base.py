@@ -26,6 +26,7 @@ __all__ = [
     "CodingJobBinding",
     "CodingRun",
     "CodingSession",
+    "CodingSkillActivation",
     "CodingSymbolCache",
     "CodingTask",
     "CodingUsage",
@@ -228,6 +229,21 @@ class CodingSession:
 
 
 @dataclass(frozen=True, slots=True)
+class CodingSkillActivation:
+    """One skill activation journal row; the body itself is never stored."""
+
+    id: str
+    run_id: str
+    skill: str
+    activated_at: str
+    task_id: str | None = None
+    source_path: str | None = None
+    body_sha256: str | None = None
+    outcome: str | None = None
+    skipped_commands: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class HostToolInvocation:
     """Audit row for a declared host tool; env values are never stored."""
 
@@ -360,6 +376,16 @@ class OrchidCodingStore(ABC):
     @abstractmethod
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         """List a run's context manifests in creation order."""
+
+    # ── Skill activations ────────────────────────────────────────────────
+
+    @abstractmethod
+    async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
+        """Append one skill activation row, never the skill body."""
+
+    @abstractmethod
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        """List a run's skill activations in activation order."""
 
     @abstractmethod
     async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:

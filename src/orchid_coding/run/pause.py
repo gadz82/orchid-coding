@@ -109,6 +109,7 @@ class CodingApprovalRequest:
     edits: tuple[SymbolEdit, ...] = ()
     risk: ApprovalRisk = "high"
     remember_suppressible: bool = True
+    path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +253,7 @@ class PauseManager:
                 "diff": request.diff,
                 "edits": [_edit_to_mapping(edit) for edit in request.edits],
                 "risk": request.risk,
+                "path": request.path,
             },
             created_at=self._iso(self._now()),
         )
@@ -394,6 +396,10 @@ class PauseManager:
             raise ApprovalInvalidError(f"unknown approval kind {request.kind!r}; accepted: {', '.join(sorted(_KINDS))}")
         if request.risk not in _RISKS:
             raise ApprovalInvalidError(f"unknown approval risk {request.risk!r}; accepted: {', '.join(sorted(_RISKS))}")
+        if request.kind == "agents_md_write" and request.risk != "high":
+            raise ApprovalInvalidError("agents_md_write is a high-risk approval")
+        if request.kind == "agents_md_write" and (not isinstance(request.path, str) or not request.path.strip()):
+            raise ApprovalInvalidError("agents_md_write needs the context-file path it approves")
         if not request.summary or not request.summary.strip():
             raise ApprovalInvalidError("the approval request needs a summary")
         if not isinstance(request.diff, str):
@@ -474,6 +480,9 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
     edits_data = payload.get("edits", ())
     if isinstance(edits_data, (str, bytes)) or not isinstance(edits_data, Sequence):
         raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed edits list")
+    path = payload.get("path")
+    if path is not None and not isinstance(path, str):
+        raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed path")
     return CodingApprovalRequest(
         run_id=approval.run_id,
         task_id=task_id,
@@ -482,4 +491,5 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
         diff=diff,
         edits=tuple(_edit_from_mapping(edit) for edit in edits_data),
         risk=risk,  # type: ignore[arg-type]
+        path=path,
     )

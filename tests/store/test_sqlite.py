@@ -8,6 +8,7 @@ import sqlite3
 import stat
 from pathlib import Path
 
+import aiosqlite
 import pytest
 import pytest_asyncio
 
@@ -20,12 +21,14 @@ from orchid_coding.store import (
     CodingJobBinding,
     CodingRun,
     CodingSession,
+    CodingSkillActivation,
     CodingTask,
     CodingUsage,
     HostToolInvocation,
     OrchidSQLiteCodingStore,
     StoreConflictError,
 )
+from orchid_coding.store.migrations import v001_initial
 
 NOW = "2026-01-01T00:00:00+00:00"
 LATER = "2026-01-01T00:05:00+00:00"
@@ -97,9 +100,63 @@ async def test_migrations_create_every_table_and_are_idempotent(store: OrchidSQL
         "coding_memory",
     }
     assert expected <= tables
-    assert versions == [("001",)]
+    assert versions == [("001",), ("002",)]
     assert skill_rows == 0
     assert memory_rows == 0
+
+
+async def test_a_v001_database_is_upgraded_additively(tmp_path: Path) -> None:
+    path = tmp_path / "coding.db"
+    async with aiosqlite.connect(path) as connection:
+        await v001_initial.up(connection)
+        await connection.execute(
+            """
+            CREATE TABLE _coding_migrations (
+                version TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        await connection.execute(
+            "INSERT INTO _coding_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+            ("001", v001_initial.DESCRIPTION, NOW),
+        )
+        await connection.execute(
+            "INSERT INTO coding_skill_activations (id, run_id, skill, activated_at) VALUES (?, ?, ?, ?)",
+            ("old-row", "run-1", "legacy", NOW),
+        )
+        await connection.commit()
+
+    store = OrchidSQLiteCodingStore(path)
+    await store.open()
+    try:
+        rows = await store.list_skill_activations("run-1")
+        await store.record_skill_activation(
+            CodingSkillActivation(
+                id="new-row",
+                run_id="run-1",
+                task_id="task-1",
+                skill="build",
+                source_path="skills/build/SKILL.md",
+                body_sha256="a" * 64,
+                outcome="activated",
+                activated_at=NOW,
+            )
+        )
+        rows_after = await store.list_skill_activations("run-1")
+    finally:
+        await store.close()
+
+    assert [(row.id, row.skill, row.task_id) for row in rows] == [("old-row", "legacy", None)]
+    assert [row.id for row in rows_after] == ["old-row", "new-row"]
+
+    connection = sqlite3.connect(path)
+    try:
+        versions = connection.execute("SELECT version FROM _coding_migrations ORDER BY version").fetchall()
+    finally:
+        connection.close()
+    assert versions == [("001",), ("002",)]
 
 
 async def test_database_uses_wal(store: OrchidSQLiteCodingStore) -> None:

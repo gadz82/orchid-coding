@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,7 @@ def _request(
     kind: str = "edit",
     edits: tuple[SymbolEdit, ...] | None = None,
     remember_suppressible: bool = True,
+    path: str | None = None,
 ) -> CodingApprovalRequest:
     return CodingApprovalRequest(
         run_id=run_id,
@@ -212,6 +214,7 @@ def _request(
         edits=(_edit(),) if edits is None and kind == "edit" else tuple(edits or ()),
         risk="medium",
         remember_suppressible=remember_suppressible,
+        path=path,
     )
 
 
@@ -310,6 +313,26 @@ async def test_pause_refuses_a_terminal_run(store: OrchidSQLiteCodingStore) -> N
 
     with pytest.raises(ApprovalInvalidError, match="only an active run"):
         await manager.pause(run, _request(kind="command"))
+
+
+async def test_agents_md_write_must_be_high_risk(store: OrchidSQLiteCodingStore) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+
+    with pytest.raises(ApprovalInvalidError, match="high-risk"):
+        await manager.pause(
+            run,
+            replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="medium"),
+        )
+
+    with pytest.raises(ApprovalInvalidError, match="context-file path"):
+        await manager.pause(run, replace(_request(kind="agents_md_write"), risk="high"))
+
+    outcome = await manager.pause(
+        run,
+        replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="high"),
+    )
+    assert outcome.required is True
 
 
 # ── Decisions: idempotence, conflict, feedback and edits ─────────────────
