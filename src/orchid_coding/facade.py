@@ -269,6 +269,9 @@ class OrchidCodingAgent:
         self._opened = False
         self._closed = False
         self._active_sessions: dict[str, OrchidCodingRun] = {}
+        self._live_sessions: set[str] = set()
+        self._pending_feedback: dict[str, list[str]] = {}
+        self._carried_feedback: dict[str, str] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -376,7 +379,13 @@ class OrchidCodingAgent:
 
         await self._ensure_open()
         _require_spec(spec)
-        return await self._start_run(self._new_run_id(), spec, base_ref=None, tenant_key=tenant_key)
+        return await self._start_run(
+            self._new_run_id(),
+            spec,
+            base_ref=None,
+            tenant_key=tenant_key,
+            live_feedback=False,
+        )
 
     async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult:
         """The Bloom ``RunStarter``: start the run described by a trigger payload.
@@ -393,7 +402,31 @@ class OrchidCodingAgent:
             spec,
             base_ref=base_ref,
             tenant_key=str(tenant_key) if tenant_key else None,
+            live_feedback=True,
         )
+
+    def start_run_task(
+        self,
+        spec: CodingTaskSpec,
+        *,
+        tenant_key: str | None = None,
+    ) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        """Start a live-feedback run in the current loop and return its id/task."""
+
+        _require_spec(spec)
+        run_id = self._new_run_id()
+        self._live_sessions.add(run_id)
+        task = asyncio.create_task(
+            self._start_run(
+                run_id,
+                spec,
+                base_ref=None,
+                tenant_key=tenant_key,
+                live_feedback=True,
+            )
+        )
+        task.add_done_callback(lambda _task, rid=run_id: self._live_sessions.discard(rid))
+        return run_id, task
 
     async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""
@@ -509,32 +542,136 @@ class OrchidCodingAgent:
             raise _facade_error(exc) from exc
 
     # ORCHID-MEM: 01a27563-c7ed-7959-b2cf-e63bf16acf90 — Typed live feedback: steer the active task, journal a decision, never start a second run.
-    async def send_feedback(self, run_id: str, text: str) -> None:
-        """Deliver typed steering to the active task without starting a run."""
+    async def send_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        decision_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> None:
+        """Deliver typed steering to the active task without starting a run.
+
+        In-process async runs receive the text directly on the live session. A
+        CLI or another process can reach a live run through the store: the
+        decision row is durable, the live session's poller picks it up at the
+        next role turn, and a fresh heartbeat plus an active run row are
+        required so a sync ``run()`` or a finished run refuses the call.
+        """
 
         await self._ensure_open()
         if not isinstance(text, str) or not text.strip():
             raise CodingFacadeError("feedback_invalid", "feedback must be a non-empty string")
-        session = self._active_sessions.get(run_id)
-        if session is None:
+        normalized = text.strip()
+        resolved_id = decision_id or (
+            _feedback_decision_id(run_id, idempotency_key) if idempotency_key is not None else uuid.uuid4().hex
+        )
+        if decision_id is not None or idempotency_key is not None:
+            decisions = await self._store.list_decisions(run_id)
+            if any(item.id == resolved_id for item in decisions):
+                return
+
+        if run_id in self._live_sessions:
+            session = self._active_sessions.get(run_id)
+            if session is None:
+                self._pending_feedback.setdefault(run_id, []).append(normalized)
+                task_id: str | None = None
+            else:
+                if not session.accepts_feedback:
+                    raise CodingFacadeError(
+                        "feedback_not_active",
+                        f"coding run {run_id!r} is not active; feedback was not delivered",
+                    )
+                task_id = session.active_task_id
+            await self._record_feedback(run_id, normalized, task_id=task_id, decision_id=resolved_id)
+            if session is not None:
+                try:
+                    session.send_feedback(normalized, decision_id=resolved_id)
+                except FeedbackNotActiveError as exc:
+                    raise CodingFacadeError("feedback_not_active", str(exc)) from exc
+            return
+
+        run = await self._store.get_run(run_id)
+        if run is None or run.status not in {"running", "planning"}:
             raise CodingFacadeError(
                 "feedback_not_active",
-                f"coding run {run_id!r} has no active task; feedback was not delivered",
+                f"coding run {run_id!r} has no active feedback channel; feedback was not delivered",
             )
+        heartbeat = await self._store.latest_heartbeat(run_id)
+        if not _heartbeat_is_fresh(heartbeat, now=self._now()):
+            raise CodingFacadeError(
+                "feedback_not_active",
+                f"coding run {run_id!r} has no live feedback channel; feedback was not delivered",
+            )
+        task_id = await self._active_task_id_for(run_id)
+        await self._record_feedback(run_id, normalized, task_id=task_id, decision_id=resolved_id)
+
+    async def submit_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        idempotency_key: str | None = None,
+        tenant_key: str | None = None,
+    ) -> str:
+        """Emit a Bloom feedback signal for a live async run."""
+
+        await self._ensure_open()
+        if not isinstance(text, str) or not text.strip():
+            raise CodingFacadeError("feedback_invalid", "feedback must be a non-empty string")
+        if self._signal_emitter is None:
+            raise CodingFacadeError(
+                "async_unavailable",
+                "async feedback needs a signal emitter; pass signal_emitter=... to "
+                "OrchidCodingAgent.from_config_path or call send_feedback() directly",
+            )
+        key = idempotency_key or uuid.uuid4().hex
+        repeated = _feedback_decision_id(run_id, key)
+        envelope = _CodingSignalEnvelope(
+            type="coding.feedback.requested",
+            payload={
+                "run_id": run_id,
+                "text": text.strip(),
+                "idempotency_key": key,
+                **({"tenant_key": tenant_key} if tenant_key else {}),
+            },
+            source="coding",
+            occurred_at=self._now(),
+            tenant_key=tenant_key or "default",
+            dedupe_key=repeated,
+        )
         try:
-            session.send_feedback(text)
-        except FeedbackNotActiveError as exc:
-            raise CodingFacadeError("feedback_not_active", str(exc)) from exc
+            await self._signal_emitter.emit(envelope)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        return repeated
+
+    async def _record_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        task_id: str | None,
+        decision_id: str,
+    ) -> None:
         await self._store.record_decision(
             CodingDecision(
-                id=uuid.uuid4().hex,
+                id=decision_id,
                 run_id=run_id,
+                task_id=task_id,
                 point="feedback",
                 provider="(human)",
-                outcome=text.strip(),
+                outcome=text,
                 created_at=self._now().isoformat(),
             )
         )
+
+    async def _active_task_id_for(self, run_id: str) -> str | None:
+        tasks = await self._store.list_tasks(run_id)
+        for task in tasks:
+            if task.status in {"editing", "verifying"}:
+                return task.id
+        return None
 
     async def abort(self, run_id: str) -> None:
         """Best-effort cancellation; the branch and its commits are kept."""
@@ -569,6 +706,7 @@ class OrchidCodingAgent:
         *,
         base_ref: str | None,
         tenant_key: str | None = None,
+        live_feedback: bool = False,
     ) -> CodingRunResult:
         existing = await self._store.get_run(run_id)
         if existing is not None:
@@ -598,6 +736,7 @@ class OrchidCodingAgent:
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
                 tenant_key=tenant_key,
+                live_feedback=live_feedback,
             )
         except Exception as exc:
             try:
@@ -606,6 +745,11 @@ class OrchidCodingAgent:
                 pass
             raise _facade_error(exc) from exc
         self._active_sessions[run_id] = session
+        if live_feedback:
+            self._live_sessions.add(run_id)
+            for pending in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending)
+        result: CodingRunResult | None = None
         try:
             result = await session.start()
         except Exception as exc:
@@ -618,7 +762,11 @@ class OrchidCodingAgent:
                 pass
             raise _facade_error(exc) from exc
         finally:
+            leftover = session.take_feedback()
+            if live_feedback and result is not None and result.status == "paused" and leftover:
+                self._carried_feedback[run_id] = leftover
             self._active_sessions.pop(run_id, None)
+            self._live_sessions.discard(run_id)
         return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
@@ -643,12 +791,24 @@ class OrchidCodingAgent:
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
                 tenant_key=run.tenant_key,
+                live_feedback=True,
             )
             self._active_sessions[run_id] = session
+            self._live_sessions.add(run_id)
+            carried = self._carried_feedback.pop(run_id, None)
+            if carried:
+                session.queue_feedback(carried)
+            for pending in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending)
+            result: CodingRunResult | None = None
             try:
                 result = await session.resume(workspace=workspace, feedback=feedback)
             finally:
+                leftover = session.take_feedback()
+                if result is not None and result.status == "paused" and leftover:
+                    self._carried_feedback[run_id] = leftover
                 self._active_sessions.pop(run_id, None)
+                self._live_sessions.discard(run_id)
         except Exception as exc:
             raise _facade_error(exc) from exc
         return await self._write_report(result)
@@ -695,6 +855,7 @@ class OrchidCodingAgent:
         budget: BudgetCounter,
         config_hash: str | None = None,
         tenant_key: str | None = None,
+        live_feedback: bool = False,
     ) -> OrchidCodingRun:
         return OrchidCodingRun(
             run_id=run_id,
@@ -710,6 +871,7 @@ class OrchidCodingAgent:
             cancel_poll_seconds=float(self._config.runtime.cancel_poll_seconds),
             config_hash=config_hash,
             tenant_key=tenant_key,
+            live_feedback=live_feedback,
         )
 
     def _build_orchestrator(self, sandbox: OrchidSandbox) -> CodingOrchestrator:
@@ -832,3 +994,20 @@ def _facade_error(exc: Exception) -> CodingFacadeError:
     if not isinstance(code, str) or not code.strip():
         code = "internal_error"
     return CodingFacadeError(code, str(exc))
+
+
+def _feedback_decision_id(run_id: str, idempotency_key: str) -> str:
+    digest = hashlib.sha256(f"{run_id}:{idempotency_key}".encode()).hexdigest()[:32]
+    return f"feedback-{digest}"
+
+
+def _heartbeat_is_fresh(heartbeat: Any, *, now: datetime, stale_seconds: int = 30) -> bool:
+    if heartbeat is None:
+        return False
+    try:
+        beat = datetime.fromisoformat(heartbeat.beat_at)
+    except (TypeError, ValueError):
+        return False
+    if beat.tzinfo is None:
+        beat = beat.replace(tzinfo=UTC)
+    return (now - beat.astimezone(UTC)).total_seconds() <= stale_seconds

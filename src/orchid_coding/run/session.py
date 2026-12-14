@@ -23,15 +23,18 @@ heartbeat/Bloom binding that enforces that is P-016's concern.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import socket
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
-from ..store.base import CodingDecision, CodingRun, CodingTask, OrchidCodingStore
+from ..store.base import CodingDecision, CodingHeartbeat, CodingRun, CodingTask, OrchidCodingStore
 from ..workspace.workspace import OrchidWorkspace
 from .scheduler import Scheduler, SchedulerError
 from .task import CodingTaskSpec, RunTask, TaskOutcome, TaskStateError
@@ -44,6 +47,7 @@ __all__ = [
     "Clock",
     "CodingRunResult",
     "DeadlineExceeded",
+    "FeedbackInvalidError",
     "FeedbackNotActiveError",
     "NullBudgetCounter",
     "OrchidCodingRun",
@@ -81,6 +85,12 @@ class FeedbackNotActiveError(RuntimeError):
     """No active task is available to receive typed feedback."""
 
     code = "feedback_not_active"
+
+
+class FeedbackInvalidError(ValueError):
+    """The typed feedback message is empty or not text."""
+
+    code = "feedback_invalid"
 
 
 class RunError(RuntimeError):
@@ -252,6 +262,7 @@ class RunContext:
     cancel_poll_seconds: float
     budget: BudgetCounter
     feedback: str | None = None
+    feedback_take: Callable[[], str | None] | None = None
 
 
 class TaskExecutor(Protocol):
@@ -359,6 +370,9 @@ class OrchidCodingRun:
         cancel_poll_seconds: float = 2.0,
         config_hash: str | None = None,
         tenant_key: str | None = None,
+        live_feedback: bool = False,
+        feedback_poll_seconds: float = 0.1,
+        heartbeat_interval_seconds: float = 10.0,
     ) -> None:
         if not run_id or not run_id.strip():
             raise RunStateError("run_id must be non-empty")
@@ -380,11 +394,19 @@ class OrchidCodingRun:
         self._cancel_poll_seconds = cancel_poll_seconds
         self._config_hash = config_hash
         self._tenant_key = tenant_key
+        self._live_feedback = live_feedback
+        self._feedback_poll_seconds = feedback_poll_seconds
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._scheduler = Scheduler(max_tasks=max_tasks)
         self._cancellation = CancellationToken()
         self._workspace_handle: OrchidWorkspace | None = None
+        self._resume_feedback: str | None = None
         self._feedback: str | None = None
         self._active = False
+        self._active_task_id: str | None = None
+        self._seen_feedback_ids: set[str] = set()
+        self._live_stop: asyncio.Event | None = None
+        self._live_tasks: list[asyncio.Task[Any]] = []
 
     @property
     def run_id(self) -> str:
@@ -425,6 +447,9 @@ class OrchidCodingRun:
                 started_at=_iso(started),
             )
             persisted = await self._store.create_run(run)
+            self._active = True
+            await self._prime_feedback_baseline()
+            self._start_live_channel()
             context = self._context(workspace, deadline_at=started + self._deadline)
             specs = list(tasks) if tasks is not None else list(await self._request_plan(context))
             planned = self._build_tasks(specs, at=started)
@@ -453,7 +478,11 @@ class OrchidCodingRun:
         except Exception as exc:
             await self._abandon_start(persisted, workspace, exc)
             raise
-        return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
+        try:
+            return await self._run_guarded(planned, context, run, scheduler=self._scheduler)
+        finally:
+            self._active = False
+            await self._stop_live_channel()
 
     async def _planning_outcome(
         self,
@@ -465,6 +494,8 @@ class OrchidCodingRun:
         approval_id: str | None = None,
         cleanup: bool = False,
     ) -> CodingRunResult:
+        self._active = False
+        await self._stop_live_channel()
         if run is None:
             await self._dispose_executor()
             await self._dispose_workspace(workspace)
@@ -542,23 +573,144 @@ class OrchidCodingRun:
         if handle is None:
             handle = await asyncio.to_thread(self._workspace.load, run)
         self._workspace_handle = handle
-        self._feedback = feedback
+        self._resume_feedback = feedback
         self._cancellation = CancellationToken()
         now = self._now()
         tasks = await self._clear_run_state(tasks, stored, at=now)
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
         context = self._context(handle, deadline_at=now + self._deadline)
-        return await self._run_guarded(tasks, context, run, scheduler=scheduler)
+        self._active = True
+        await self._prime_feedback_baseline()
+        self._start_live_channel()
+        try:
+            return await self._run_guarded(tasks, context, run, scheduler=scheduler)
+        finally:
+            self._active = False
+            await self._stop_live_channel()
 
-    def send_feedback(self, text: str) -> None:
+    @property
+    def active_task_id(self) -> str | None:
+        return self._active_task_id
+
+    @property
+    def accepts_feedback(self) -> bool:
+        return self._active
+
+    def take_feedback(self) -> str | None:
+        value = self._feedback
+        self._feedback = None
+        return value
+
+    def queue_feedback(self, text: str) -> None:
+        """Queue typed steering without requiring the execution loop to be live yet."""
+
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackInvalidError("feedback must be a non-empty string")
+        value = text.strip()
+        self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
+
+    def send_feedback(self, text: str, *, decision_id: str | None = None) -> None:
         """Queue typed steering for the active task; never starts a run."""
 
         if not isinstance(text, str) or not text.strip():
-            raise FeedbackNotActiveError("feedback must be a non-empty string")
+            raise FeedbackInvalidError("feedback must be a non-empty string")
         if not self._active:
             raise FeedbackNotActiveError(f"coding run {self._run_id} is not active")
-        value = text.strip()
-        self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
+        if decision_id is not None:
+            if decision_id in self._seen_feedback_ids:
+                return
+            self._seen_feedback_ids.add(decision_id)
+        self.queue_feedback(text)
+
+    async def poll_feedback(self) -> int:
+        """Pull feedback rows written by another process for this live run."""
+
+        if not self._live_feedback or not self._active:
+            return 0
+        decisions = await self._store.list_decisions(self._run_id)
+        delivered = 0
+        for decision in decisions:
+            if decision.point != "feedback" or decision.id in self._seen_feedback_ids:
+                continue
+            self._seen_feedback_ids.add(decision.id)
+            if decision.outcome.strip():
+                self.queue_feedback(decision.outcome)
+                delivered += 1
+        return delivered
+
+    async def _prime_feedback_baseline(self) -> None:
+        if not self._live_feedback:
+            return
+        decisions = await self._store.list_decisions(self._run_id)
+        for decision in decisions:
+            if decision.point == "feedback":
+                self._seen_feedback_ids.add(decision.id)
+
+    def _start_live_channel(self) -> None:
+        if not self._live_feedback:
+            return
+        stop = self._live_stop
+        if stop is not None and not stop.is_set():
+            return
+        self._live_stop = asyncio.Event()
+        self._live_tasks = [
+            asyncio.create_task(self._heartbeat_loop()),
+            asyncio.create_task(self._feedback_poll_loop()),
+        ]
+
+    async def _stop_live_channel(self) -> None:
+        stop = self._live_stop
+        if stop is None:
+            return
+        stop.set()
+        tasks, self._live_tasks = self._live_tasks, []
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._live_stop = None
+
+    async def _heartbeat_loop(self) -> None:
+        stop = self._live_stop
+        assert stop is not None
+        host = socket.gethostname()
+        pid = os.getpid()
+        while not stop.is_set():
+            try:
+                await self._store.write_heartbeat(
+                    CodingHeartbeat(
+                        run_id=self._run_id,
+                        beat_at=_iso(self._now()),
+                        host=host,
+                        pid=pid,
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S110 - a lost heartbeat must not stop the run
+                pass
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self._heartbeat_interval_seconds)
+            except TimeoutError:
+                continue
+
+    async def _feedback_poll_loop(self) -> None:
+        stop = self._live_stop
+        assert stop is not None
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self._feedback_poll_seconds)
+            except TimeoutError:
+                pass
+            if stop.is_set():
+                return
+            try:
+                await self.poll_feedback()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S112 - polling is best effort; the next turn retries
+                continue
 
     async def cancel(self) -> None:
         """Request cancellation; an active run stops at its next task boundary.
@@ -744,10 +896,18 @@ class OrchidCodingRun:
                     current = task
                     state[task.id] = task
                     await self._save_task(task)
-                    task_context = replace(context, feedback=self._feedback)
-                    self._feedback = None
+                    self._active_task_id = task.id
+                    task_context = replace(
+                        context,
+                        feedback=self._resume_feedback,
+                        feedback_take=self.take_feedback,
+                    )
+                    self._resume_feedback = None
                     try:
-                        outcome = await self._executor.execute(task, task_context)
+                        try:
+                            outcome = await self._executor.execute(task, task_context)
+                        finally:
+                            self._active_task_id = None
                         if not isinstance(outcome, TaskOutcome):
                             raise TypeError(f"executor returned {type(outcome).__name__}, expected TaskOutcome")
                     except PauseRequested as exc:
@@ -829,6 +989,8 @@ class OrchidCodingRun:
             except asyncio.CancelledError as exc:
                 cancellation = exc
             finally:
+                self._active = False
+                self._active_task_id = None
                 dispose_error = await self._dispose_executor()
                 if dispose_error is not None:
                     detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
@@ -1106,7 +1268,8 @@ class OrchidCodingRun:
             cancellation=self._cancellation,
             cancel_poll_seconds=self._cancel_poll_seconds,
             budget=self._budget,
-            feedback=self._feedback,
+            feedback=self._resume_feedback,
+            feedback_take=self.take_feedback,
         )
 
     def _result(
