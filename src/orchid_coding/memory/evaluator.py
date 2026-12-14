@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import ClassVar
@@ -64,6 +65,10 @@ class PromotionRubric:
         )
 
     def __post_init__(self) -> None:
+        for name in ("durability", "generality", "non_obviousness", "evidence_strength", "cost_of_being_wrong"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"promotion rubric weight {name} must be finite and within [0, 1]")
         total = (
             self.durability + self.generality + self.non_obviousness + self.evidence_strength + self.cost_of_being_wrong
         )

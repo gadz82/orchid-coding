@@ -186,6 +186,10 @@ def test_rubric_weights_must_sum_to_one() -> None:
         PromotionRubricConfig(durability=0.5, generality=0.5, non_obviousness=0.5)
     with pytest.raises(ValueError, match="sum to 1.0"):
         PromotionRubric(durability=0.5, generality=0.5, non_obviousness=0.5)
+    with pytest.raises(ValueError, match="finite"):
+        PromotionRubric(
+            durability=-0.1, generality=0.4, non_obviousness=0.3, evidence_strength=0.2, cost_of_being_wrong=0.2
+        )
 
 
 @pytest.mark.parametrize("field", ["auto_approve_confidence", "dedup_threshold"])
