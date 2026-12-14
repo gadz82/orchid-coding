@@ -146,12 +146,25 @@ def test_unknown_key_names_the_key_and_the_accepted_shape() -> None:
     assert "sandbox" in message
 
 
-@pytest.mark.parametrize("key", ["memory", "decisions"])
+@pytest.mark.parametrize("key", ["decisions"])
 def test_v1_only_blocks_are_rejected(key: str) -> None:
     with pytest.raises(ValidationError) as caught:
         CodingConfig.model_validate(coding(**{key: {}}))
 
     assert key in str(caught.value)
+
+
+def test_memory_promotion_block_is_accepted_and_strict() -> None:
+    config = CodingConfig.model_validate(
+        coding(memory={"promotion": {"enabled": True, "scope_ceiling": "tenant", "expiry_days": 30}})
+    )
+
+    assert config.memory is not None
+    assert config.memory.promotion.enabled is True
+    assert config.memory.promotion.expiry_days == 30
+
+    with pytest.raises(ValidationError, match="unknown key"):
+        CodingConfig.model_validate(coding(memory={"promotion": {"bogus": True}}))
 
 
 def test_compat_validates_and_carries_a_v1_marker() -> None:
