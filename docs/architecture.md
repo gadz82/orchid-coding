@@ -52,13 +52,15 @@ surface are adapters outside the package.
 3. The planner receives the run request and returns the ordered task list. The session validates
    dependencies and the task ceiling, persists every task, and only then moves the run from
    `planning` to `running`. An async/live run also starts a heartbeat and durable feedback poller.
-4. For each task the orchestrator builds the repo map (tree-sitter spans when the extra/grammar is
-   available, otherwise Python `ast`/text fallback) and assembles a budgeted prompt. With
-   `compat.read_agents_md`, the provider injects scoped `AGENTS.md` as untrusted instructions; with
-   `compat.read_skill_md`, `SkillCatalog` exposes only a body-free skill index and activation loads
-   a body lazily and journals it. The implementer emits symbol-anchored edits, the applier writes
-   them through the selected backend, and the acceptance commands run in the sandbox. A failed
-   verification or reviewer `request_changes` feeds the next attempt.
+4. For each task the orchestrator builds the repo map (tree-sitter line/signature parsing when the
+   extra/grammar is available, otherwise Python `ast`/text fallback) and assembles a budgeted
+   prompt. With `compat.read_agents_md`, the provider injects scoped `AGENTS.md` as untrusted
+   instructions; with `compat.read_skill_md`, the orchestrator composes the `SkillCatalog`
+   body-free name/description index into the same instructions segment (no bodies, no activation
+   rows). Activation remains an explicit `SkillCatalog.activate` call that loads one body lazily
+   and journals `coding_skill_activations`. The implementer emits symbol-anchored edits, the
+   applier writes them through the selected backend, and the acceptance commands run in the
+   sandbox. A failed verification or reviewer `request_changes` feeds the next attempt.
 5. When `roles.reviewer` is bound and `review.mode` selects the change, the reviewer sees the
    untrusted applied diff, returns `approve` or `request_changes`, and records its model, decision,
    rationale and retry count in the task payload/report/usage. Independence is validated at load.
@@ -99,8 +101,8 @@ tests. The approved shape is `.orchid/steering/examples/orchid_coding/coding_por
 | `TaskPlanner` / `TaskExecutor` | `CodingOrchestrator` | Fake planner/executor |
 | `Clock` | `SystemClock` | Controllable clock |
 | `BudgetCounter` | `QuotaBudgetCounter` over `QuotaLedger` | `NullBudgetCounter` |
-| `EditBackend` | Python and text backends | Stub backend registered for a test extension |
-| `InstructionsProvider` | Not shipped in v0 | Stub provider in the seam tests |
+| `EditBackend` | Python backend, optional tree-sitter backend (Go/JS/TS/TSX/Rust), universal text backend | Stub backend registered for a test extension |
+| `InstructionsProvider` | `AgentsMdProvider` and the composed body-free `SkillCatalog` index | Stub provider in the seam tests |
 | `SignalEmitter` | Host-provided (Bloom) | Recording emitter |
 | `RunResumer` | Facade-backed | Pause-manager fake |
 
@@ -175,7 +177,7 @@ The result is one of `decided`, `already_decided`, `conflict` or `not_found`:
 - a missing approval is `not_found`.
 
 `mark_resume_requested` is a second conditional update (`resume_requested_at IS NULL`) that
-prevents a resumer from announcing the same decision twice. An HTTP approval router in v1 is a new
+prevents a resumer from announcing the same decision twice. The v1 HTTP approval router is a new
 adapter over this contract, not a rewrite of the pause manager.
 
 ## Heartbeat and Bloom
@@ -256,8 +258,8 @@ The v0 seams remain tests and the v1 features plug into them additively:
 | Area | Implementation |
 |---|---|
 | Instructions | `compat.agents_md` (`AgentsMdProvider`) plugs into the assembler's `InstructionsProvider`; `compat.read_agents_md` gates it. Nearest `AGENTS.md` wins; ancestors are elided under the cap and content is untrusted-delimited. |
-| Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`) render a body-free index under `compat.read_skill_md`; lazy activation reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
-| Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; repo-map symbols carry exact spans and missing grammar falls back visibly to text. |
+| Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; explicit activation loads the body lazily, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
+| Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
 | Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
 | Memory promotion | `memory` proposals/evaluator/gates plus store CRUD and v002 columns; explicit API, no ambient capture, disabled by default. |
 | Live feedback | Facade/session/Bloom/CLI/REPL typed active-run channel, durable cross-process delivery, consumed markers and idempotent signals; sync `run()` refuses. |

@@ -6,10 +6,11 @@ symbol-anchored edits, a verifier runs the acceptance command in a Docker sandbo
 approves the risky moments. The run persists its own store, keeps its branch, and writes an audit
 report; merging stays a human decision.
 
-Status: **v1**. The package is a separate repository published at
-[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). v1 is additive over the
-reviewed v0 contracts: existing YAML, store rows, CLI commands, MCP HTTP/SSE configs and suites keep
-working, and every v1 feature is opt-in or off by default.
+Status: **v1** integration (package metadata remains `0.1.0` until the release tag). The package is
+a separate repository published at
+[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). v1 is additive over
+the reviewed v0 contracts: existing YAML, store rows, CLI commands, MCP HTTP/SSE configs and suites
+keep working, and every v1 feature is opt-in or off by default.
 
 ## What v1 does
 
@@ -24,9 +25,10 @@ working, and every v1 feature is opt-in or off by default.
 - Writes a deterministic Markdown report and a JSON summary with edit, call, latency, sandbox and
   host counters.
 - Offers a scriptable Typer CLI and an interactive ask/task REPL.
-- Loads directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
-  delimiters) and a body-free `SKILL.md` index with lazy activation and managed-block context
-  writes behind high-risk approval.
+- Injects directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
+  delimiters) and, with `compat.read_skill_md`, a body-free `SKILL.md` index into the task prompt;
+  activation is explicit through `SkillCatalog.activate`, and managed-block context writes require
+  high-risk approval.
 - Uses the optional tree-sitter backend for Go/JavaScript/TypeScript/TSX/Rust edits and repo-map
   symbols, with a visible text fallback when the extra or a grammar is missing.
 - Adds an optional independent reviewer role with model-independence validation, request-changes
@@ -52,8 +54,11 @@ pip install "orchid-coding[api]"       # optional FastAPI HTTP router for orchid
 ```
 
 The package requires Python 3.11 or newer and `orchid-ai>=1.14.0` for the coding `JobSpec` fields.
-The MCP stdio transport is provided by `orchid-ai` (`OrchidMCPServerConfig` accepts
-`transport: stdio` additively; HTTP/SSE configurations validate unchanged).
+The v1 MCP stdio transport landed in `orchid-ai` after the `v1.14.0` tag (`fe6cf9c`, P-104), so
+using `transport: stdio` requires an `orchid-ai` build containing that change (the next release
+after 1.14.0); HTTP/SSE configurations validate unchanged on 1.14.0. Likewise the optional HTTP
+router discovery/auth adapter landed in `orchid-api` after `v1.9.1` (`24e248f`, P-109), so mounting
+the real router requires an `orchid-api` build containing that change.
 
 For development:
 
@@ -159,9 +164,10 @@ orchid coding feedback RUN_ID "use the existing helper" --idempotency-key retry-
 
 The full report is written to `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path)
 and its path is returned on the run result. `orchid coding report` renders the same Markdown; the
-JSON form is the machine summary, including v1 counters for skill activations, context writes,
-memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`, `stale`), review
-decisions and the framework-initiated-call gauge (expected `0`).
+JSON form is the machine summary: it includes v1 counters for skill activations, context writes,
+memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`, `stale`) and the
+framework-initiated-call gauge (expected `0`), plus a separate Reviews section carrying reviewer
+model, decision, rationale and retry count.
 
 `orchid coding feedback` sends typed steering to an active asynchronous run without starting a
 second run: live in-process runs receive it at the current task's next role turn, while a CLI
@@ -188,9 +194,11 @@ keeps the run paused and resumable for `/approvals`.
 
 With `compat.read_agents_md: true`, scoped `AGENTS.md` files from the repository root to the target
 directory are injected into the instructions segment as untrusted data (nearest file wins under
-the byte cap). With `compat.read_skill_md: true`, `SkillCatalog` discovers `SKILL.md` files and
-renders a body-free index; activation loads one body lazily, reports undeclared command references
-and journals one `coding_skill_activations` row. Managed context writes use the delimited
+the byte cap); load failures become a visible instructions note rather than aborting the run. With
+`compat.read_skill_md: true`, the orchestrator renders the `SkillCatalog` body-free name/description
+index into the same instructions segment; activation is an explicit `SkillCatalog.activate` call
+that loads one body lazily, reports undeclared command references and journals one
+`coding_skill_activations` row. Managed context writes use the delimited
 `<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk `agents_md_write` approval before an
 `AGENTS.md`/`SKILL.md` write is journaled as `op="context_write"`.
 
@@ -198,25 +206,31 @@ and journals one `coding_skill_activations` row. Managed context writes use the 
 
 - **Memory promotion** is an explicit API (`orchid_coding.memory`): construct a `PromotionProposal`
   with evidence, score it with `MemoryPromotionEvaluator` (the `memory_promotion` decision point),
-  then apply `MemoryGate` for dedup/conflict/scope/approval/provenance/expiry/stale decisions and
-  persist through the store's memory CRUD (`coding_memory`, v002 columns). Promotion is disabled by
-  default and never captures ambient knowledge.
+  then apply `MemoryGate` for deterministic dedup/merge, conflict escalation, scope/approval,
+  provenance and run-scope decisions; persist through the store's memory CRUD (`coding_memory`,
+  v002 columns). Expiry is stored (`expires_at`) and `is_stale`/`demote_if_stale` are explicit
+  helpers, not automatic report-time demotion. Promotion is disabled by default and never captures
+  ambient knowledge.
 - **Code RAG** is opt-in via `coding.rag`: `chunk_symbols`/`CodeRagIndex`/`build_code_rag` emit one
   document per symbol with `{path, qualname, kind, lineno}` metadata and a source hash, write/read
   through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace
   with tenant scope, and exclude stale or escaping documents on retrieval. No vector plugin change
   or background indexing is needed.
 - **HTTP approvals** are an optional FastAPI router at `orchid_coding.api:build_router`
-  (entry point `orchid_api.routers` → `coding`). `orchid-api` discovery mounts it with its
-  request-shaped auth adapter; routes under `/coding` submit runs asynchronously, list/get runs and
-  capped diffs with tenant filtering, decide approvals through the store CAS (`409` on conflict)
-  and abort. `v003` persists `tenant_key` on `coding_runs`.
+  (entry point `orchid_api.routers` → `coding`; requires an `orchid-api` build with the P-109
+  discovery/auth adapter, post-`v1.9.1`). `orchid-api` discovery mounts it with its request-shaped
+  auth adapter; routes under `/coding` submit runs asynchronously, list/get runs and capped diffs
+  with tenant filtering, decide approvals through the store CAS (`409` on conflict) and abort.
+  `v003` persists `tenant_key` on `coding_runs`.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
-  additive declared transport with command validation and `MCPStdioRefusedError`/
-  `MCPTransportError` typed failures. No orchid-coding plugin change is needed.
-- **Tree-sitter**: install `orchid-coding[treesitter]`. `.go/.js/.jsx/.ts/.tsx/.rs` edits and
-  repo-map symbols use exact byte spans when the grammar is available; literal/line/missing
-  grammar paths fall back visibly to the text backend.
+  additive declared transport (post-`v1.14.0`, see the floor note above) with command validation
+  and `MCPStdioRefusedError`/`MCPTransportError` typed failures. No orchid-coding plugin change is
+  needed.
+- **Tree-sitter**: install `orchid-coding[treesitter]`. `.go/.js/.jsx/.ts/.tsx/.rs` edits use exact
+  byte spans when the grammar is available and repo-map symbols are parsed with the same
+  tree-sitter backend (line ranges/signatures; `SymbolEntry` stores line numbers, not byte spans);
+  literal/line/missing grammar paths fall back visibly to the text backend. A missing grammar is a
+  visible fallback, not a typed refusal.
 
 ### 5. Asynchronous submission
 
@@ -232,7 +246,7 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `proposals`, `close`. |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `close`. (`proposals` remains a v0 reserved method returning `[]`; memory promotion uses `orchid_coding.memory` and the store memory CRUD.) |
 | `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
 | `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
 | `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |
@@ -299,8 +313,11 @@ an approval/workspace conflict.
   existing CLI commands, exit codes, MCP HTTP/SSE configs and suites remain valid. New exit-3
   `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
   `feedback_invalid`/validation failures follow the same stable-code mapping.
-- **Release floor:** Python `>=3.11`, `orchid-ai>=1.14.0`; optional extras `docker`, `treesitter`,
-  `api`. No automatic merge to `main`.
+- **Release floor:** Python `>=3.11`; core `orchid-ai>=1.14.0`; MCP stdio requires the next
+  `orchid-ai` release after 1.14.0 (the integration containing P-104 `fe6cf9c`); the HTTP router
+  discovery/auth adapter requires an `orchid-api` build after `v1.9.1` (containing P-109
+  `24e248f`). Optional extras `docker`, `treesitter`, `api`. Package metadata stays `0.1.0` until
+  the release tag. No automatic merge to `main`.
 - **Context updates:** project and development `AGENTS.md` guidance is maintained outside build
   prompts by the iteration close/handover flow.
 

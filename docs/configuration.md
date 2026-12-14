@@ -4,8 +4,8 @@ The `coding:` block is optional. Every key below is validated by a strict Pydant
 unknown key, a wrong type or an out-of-range value fails before a run starts, and the error names
 the rejected key and the accepted shape. v1 adds the optional `review`, `compat`, `memory` and
 `rag` blocks; a v0 configuration with none of them validates unchanged and every v1 feature stays
-off/absent by default. A top-level `decisions` binding remains framework-level and is not a
-`coding` key.
+off/absent by default. A top-level `decisions:` block is rejected by the loader with
+`config_invalid` (as in v0) and is not part of the `coding:` schema.
 
 ## Resolution order
 
@@ -177,7 +177,7 @@ not rewritten. The PostgreSQL storage serialisers accept the same additive row s
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"auto"`, `"sync"` or `"async"` | `"auto"` | Accepted; v0 chooses explicitly with `run` or `--async`. |
+| `mode` | `"auto"`, `"sync"` or `"async"` | `"auto"` | Accepted policy metadata; callers choose explicitly with `run` or `--async`. |
 | `sync_threshold_minutes` | int > 0 | `10` | Reserved for the auto-selection policy. |
 | `heartbeat_seconds` | int > 0 | `30` | The host should pass this to `HeartbeatManager`; the runner's default is 30. |
 | `cancel_poll_seconds` | int > 0 | `2` | How often the run polls its cancellation token. |
@@ -212,8 +212,8 @@ exit code, duration and approver; environment values are never written.
 
 | Key | Type | Default | Behaviour |
 |---|---|---|---|
-| `read_agents_md` | bool | `false` | When true, the orchestrator injects directory-scoped `AGENTS.md` files from repository root to the target directory into the instructions segment. The nearest file wins; under `agents_md_max_bytes` ancestors are elided with a visible note and the nearest file is kept whole. Content is rendered as untrusted repository data with delimiters. `instructions_invalid` covers load/cap/render failures. |
-| `read_skill_md` | bool | `false` | When true, `SkillCatalog.from_config` discovers `SKILL.md` skills and renders a description-only index without bodies; `activate` loads one body lazily, reports undeclared command references (`skill_command_undeclared`) and journals a `coding_skill_activations` row. Malformed skills fail with `skill_invalid`. |
+| `read_agents_md` | bool | `false` | When true, the orchestrator injects directory-scoped `AGENTS.md` files from repository root to the target directory into the instructions segment. The nearest file wins; under `agents_md_max_bytes` ancestors are elided with a visible note and the nearest file is kept whole. Content is rendered as untrusted repository data with delimiters. Load/cap failures become a visible instruction note, not a run failure. |
+| `read_skill_md` | bool | `false` | When true, the orchestrator builds `SkillCatalog.from_config(root, compat)` and injects its body-free name/description index into the task instructions segment. A malformed/oversized skill is reported in the index's skipped list (`skill_invalid`/`skill_workspace_management_refused` issue codes) instead of becoming a prompt body. Activation is explicit through `SkillCatalog.activate`: it loads one body lazily, reports undeclared command references as skipped commands and journals one `coding_skill_activations` row; it is not automatic on run start. |
 | `agents_md_max_bytes` | int > 0 | `32768` | Total byte cap for the `AGENTS.md` chain. |
 | `skill_body_max_bytes` | int > 0 | `65536` | Body byte cap for one skill. |
 | `skill_paths` | list of paths | `[]` | Explicit skill locations (repository-relative or absolute). |
@@ -227,8 +227,10 @@ matching high-risk `agents_md_write` approval bound to the run and path; the wri
 
 ## `memory`
 
-`coding.memory` is optional; when absent promotion is disabled (`MemoryGate` rejects with
-`memory.promotion is disabled`). `coding.memory.promotion` is strict:
+`coding.memory` is optional and defaults to `None`. `MemoryGate` takes a `PromotionConfig`; when
+promotion is disabled (`PromotionConfig(enabled=False)`, the default, or a caller checks
+`config.memory is None` and skips the gate), it returns a reject decision with
+`memory.promotion is disabled`. `coding.memory.promotion` is strict:
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
@@ -236,7 +238,7 @@ matching high-risk `agents_md_write` approval bound to the run and path; the wri
 | `scope_ceiling` | `"run"`, `"tenant"` or `"global"` | `"tenant"` | Maximum proposed scope; a broader proposal is rejected. Run scope is scratch and never persisted. |
 | `auto_approve_confidence` | float 0..1 | `0.8` | Tenant proposals below this need human approval. Global scope always needs approval. |
 | `dedup_threshold` | float 0..1 | `0.92` | Similarity policy value; exact normalized statements merge evidence. |
-| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; expired facts are reported `stale`. |
+| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; `is_stale`/`demote_if_stale` are explicit helpers for expiry/stale demotion (the report does not auto-demote rows). |
 | `rubric.durability` | float 0..1 | `0.30` | Promotion score weight; all five weights must sum to `1.0`. |
 | `rubric.generality` | float 0..1 | `0.25` | Promotion score weight. |
 | `rubric.non_obviousness` | float 0..1 | `0.20` | Promotion score weight. |
@@ -245,11 +247,14 @@ matching high-risk `agents_md_write` approval bound to the run and path; the wri
 
 Promotion is explicit (`PromotionProposal` with mandatory evidence/provenance); the
 `MemoryPromotionEvaluator` is the `memory_promotion` decision point (no ambient capture), and
-deterministic `MemoryGate` gates handle exact dedup/merge, conflict escalation, scope/approval,
-provenance, expiry and stale demotion. The store applies v002 additive columns and CRUD
-(`record_memory`, `get_memory`, `list_memory`, `update_memory`); `memory_*` report counters and
-redaction cover every lifecycle status. Invalid proposals/gates raise `promotion_invalid`;
-conflicts raise `promotion_conflict`.
+deterministic `MemoryGate` gates return decisions: exact duplicates merge evidence, conflicts
+return `escalate` with `requires_human=True`, disabled/provenance/scope/run proposals return
+`reject`, and in-scope proposals return `promote`/`escalate` with a `CodingMemory` row. The store
+applies v002 additive columns and CRUD (`record_memory`, `get_memory`, `list_memory`,
+`update_memory`); `memory_*` report counters and redaction cover stored lifecycle statuses
+(`proposed`, `merged`, `conflicted`, `active`→promoted, `rejected`, `stale`). Malformed proposals
+or gate inputs raise `promotion_invalid`; there is no separate `promotion_conflict` error (a
+conflict is the `escalate` decision).
 
 ## `rag`
 
@@ -263,8 +268,9 @@ conflicts raise `promotion_conflict`.
 `{path, qualname, kind, lineno, end_lineno, source_hash}` plus scope metadata
 (`tenant_id`, `user_id`, `chat_id`, `agent_id`, `scope`, `scope_key`). `CodeRagIndex` upserts
 through the existing `OrchidVectorWriter` and retrieves through `OrchidVectorReader` with the
-caller's `OrchidRAGScope`; deterministic ids are tenant-scoped and hash-free over the symbol
-identity. Retrieval re-hashes the worktree file and excludes stale, missing, escaping or
+caller's `OrchidRAGScope`; deterministic ids are SHA-256-derived from the scope key plus the
+symbol identity (path/qualname/kind/lineno, excluding the source hash so reindexing replaces the
+same document). Retrieval re-hashes the worktree file and excludes stale, missing, escaping or
 cross-tenant documents. No vector plugin or backend change is required. `build_code_rag` returns
 `None` when disabled.
 
@@ -292,7 +298,8 @@ cross-tenant documents. No vector plugin or backend change is required. `build_c
   runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). No `coding:` key is
   required.
 - **Reviewer independence / error codes:** `reviewer_not_independent` maps to exit 2;
-  `feedback_not_active` maps to exit 3; other new codes include
-  `instructions_invalid`, `skill_invalid`, `skill_command_undeclared`, `tree_sitter_unavailable`,
-  `mcp_transport_invalid`, `mcp_stdio_refused`, `promotion_invalid` and `promotion_conflict` follow
-  the existing stable-code exit mapping.
+  `feedback_not_active` maps to exit 3; `feedback_invalid` maps to exit 2. Other implemented coding
+  codes include `skill_invalid`, `skill_not_found`, `context_write_invalid`, `review_invalid` and
+  `promotion_invalid`; a missing tree-sitter grammar falls back to the text backend (no typed
+  refusal), and memory conflicts are `escalate` decisions rather than an error code.
+  `mcp_transport_invalid`/`mcp_stdio_refused` live in `orchid-ai`, not orchid-coding.

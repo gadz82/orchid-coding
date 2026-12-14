@@ -53,7 +53,7 @@ from ..agents.reviewer import (
 from ..agents.roles import CodingRole, CodingRoles
 from ..compat.agents_md import build_instructions_provider
 from ..config.schema import CompatConfig, ContextConfig, LimitsConfig, ReviewConfig, SandboxConfig, TargetConfig
-from ..context.assembler import AssembledPrompt, ContextAssembler
+from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
@@ -72,6 +72,7 @@ from ..run.session import (
 from ..run.task import CodingTaskSpec, RunTask, TaskOutcome
 from ..sandbox.base import OrchidSandbox, SandboxCommandNotAllowedError, SandboxError
 from ..sandbox.result import OrchidSandboxResult
+from ..skills import SkillCatalog
 from ..store.base import (
     CodingContextManifest,
     CodingDecision,
@@ -797,6 +798,9 @@ class CodingOrchestrator:
         cache = SymbolCache(self._store, root, clock=self._clock)
         repo_map = await builder.build(cache=cache)
         provider = build_instructions_provider(self._compat_config, root)
+        if self._compat_config.read_skill_md:
+            catalog = SkillCatalog.from_config(root, self._compat_config)
+            provider = _with_skill_index(provider, catalog.render())
         assembler = ContextAssembler(
             budget=self._context_budget,
             body_reader=WorktreeSymbolReader(root),
@@ -946,6 +950,31 @@ def _outcome_payload(
         "verifier": [dict(run) for run in verifier_runs],
         "review": [dict(item) for item in reviews],
     }
+
+
+def _with_skill_index(
+    base: Callable[..., Any] | None,
+    skill_index: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose the body-free skill index with the optional AGENTS.md provider."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        keep_whole = True
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if skill_index.strip():
+            sections.append(skill_index)
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=keep_whole)
+
+    return provider
 
 
 def _should_review(

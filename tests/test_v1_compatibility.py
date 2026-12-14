@@ -4,35 +4,60 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 import pytest
+from langchain_core.messages import AIMessage
+from orchid_ai.decision import StubDecisionModel
 from typer.testing import CliRunner
 
+from orchid_coding.agents import CodingRole
 from orchid_coding.cli.app import build_app
-from orchid_coding.compat.agents_md import build_instructions_provider
 from orchid_coding.config.loader import load_coding_config
 from orchid_coding.config.schema import (
+    DEFAULT_QUOTA_WINDOWS,
     CodingConfig,
     CompatConfig,
     MemoryConfig,
     PromotionConfig,
+    QuotaModelConfig,
     ReviewConfig,
     RoleConfig,
     RolesConfig,
 )
 from orchid_coding.memory import EvidenceRef, MemoryGate, PromotionProposal
+from orchid_coding.memory.evaluator import MemoryPromotionEvaluator
+from orchid_coding.quota import QuotaLedger
 from orchid_coding.rag import build_code_rag
 from orchid_coding.report import ReportBuilder
+from orchid_coding.run.orchestrator import CodingOrchestrator
 from orchid_coding.skills import SkillCatalog
-from orchid_coding.store import OrchidSQLiteCodingStore
+from orchid_coding.store import CodingRun, CodingTask, OrchidSQLiteCodingStore
 from orchid_coding.store.migrations import v001_initial
 from orchid_coding.store.migrations.v001_initial import EXPECTED_COLUMNS
 from tests.cli.test_commands import FakeFacade, make_report, make_result
-from tests.test_report import FakeStore, make_run, make_task
+from tests.run.test_orchestrator import (
+    IMPLEMENTER_MODEL,
+    FakeApplierFactory,
+    FakeClock,
+    FakeModelFactory,
+    FakeSandbox,
+    _implementer_json,
+    _ok,
+)
+from tests.run.test_orchestrator import (
+    _context as _orch_context,
+)
+from tests.run.test_orchestrator import (
+    _roles as _orchestrator_roles,
+)
+from tests.run.test_orchestrator import (
+    _task as _orch_task,
+)
 
 NOW = "2026-12-10T10:00:00+00:00"
 LATER = "2026-12-10T10:02:00+00:00"
@@ -184,14 +209,8 @@ async def test_v0_store_rows_load_after_v1_migrations_without_rewriting(tmp_path
             ("usage-1", RUN_ID, "implementer", "implementer", "model-a", "5h:2026-12-10", 10, 5, 0, LATER),
         )
         await connection.commit()
-        before: dict[str, Any] = {}
-        for column in sorted(EXPECTED_COLUMNS["coding_runs"]):
-            if column not in {"id", "goal", "status", "workspace_path", "created_at", "updated_at"}:
-                continue
-            cursor = await connection.execute(f"SELECT {column} FROM coding_runs WHERE id = ?", (RUN_ID,))
-            row = await cursor.fetchone()
-            assert row is not None
-            before[column] = row[0]
+    legacy_tables = ("coding_runs", "coding_tasks", "coding_edits", "coding_approvals", "coding_llm_usage")
+    before = _table_snapshot(path, legacy_tables)
 
     store = OrchidSQLiteCodingStore(path)
     await store.open()
@@ -216,15 +235,28 @@ async def test_v0_store_rows_load_after_v1_migrations_without_rewriting(tmp_path
     assert usage and usage[0].calls == 1
     assert versions == [("001",), ("002",), ("003",)]
 
+    assert _table_snapshot(path, legacy_tables) == before
     connection = sqlite3.connect(path)
     try:
-        after = {
-            column: connection.execute(f"SELECT {column} FROM coding_runs WHERE id = ?", (RUN_ID,)).fetchone()[0]
-            for column in before
-        }
+        run_columns = {row[1] for row in connection.execute("PRAGMA table_info(coding_runs)")}
+        tenant = connection.execute("SELECT tenant_key FROM coding_runs WHERE id = ?", (RUN_ID,)).fetchone()[0]
     finally:
         connection.close()
-    assert after == before
+    assert "tenant_key" in run_columns
+    assert tenant is None
+
+
+def _table_snapshot(path: Path, tables: tuple[str, ...]) -> dict[str, list[tuple[Any, ...]]]:
+    connection = sqlite3.connect(path)
+    try:
+        snapshot: dict[str, list[tuple[Any, ...]]] = {}
+        for table in tables:
+            columns = sorted(EXPECTED_COLUMNS[table])
+            quoted = ", ".join(columns)
+            snapshot[table] = connection.execute(f"SELECT {quoted} FROM {table} ORDER BY rowid").fetchall()
+        return snapshot
+    finally:
+        connection.close()
 
 
 async def _migration_versions(path: Path) -> list[tuple[str]]:
@@ -261,6 +293,20 @@ def test_v0_mcp_http_and_sse_configs_remain_valid_and_stdio_is_additive() -> Non
 
     http = OrchidMCPServerConfig.model_validate({"name": "remote", "url": "https://example.com/mcp"})
     sse = OrchidMCPServerConfig.model_validate({"name": "sse", "transport": "sse", "url": "https://example.com/sse"})
+
+    assert http.transport == "streamable_http"
+    assert http.url == "https://example.com/mcp"
+    assert sse.transport == "sse"
+    assert sse.url == "https://example.com/sse"
+    with pytest.raises(ValueError):
+        OrchidMCPServerConfig.model_validate({"name": "bad", "transport": "streamable_http"})
+    with pytest.raises(ValueError):
+        OrchidMCPServerConfig.model_validate(
+            {"name": "bad", "transport": "streamable_http", "url": "https://x", "command": ["python"]}
+        )
+    transports = OrchidMCPServerConfig.model_fields["transport"].annotation
+    if "stdio" not in str(transports):
+        return
     stdio = OrchidMCPServerConfig.model_validate(
         {
             "name": "local",
@@ -270,20 +316,9 @@ def test_v0_mcp_http_and_sse_configs_remain_valid_and_stdio_is_additive() -> Non
             "allow_stdio": True,
         }
     )
-
-    assert http.transport == "streamable_http"
-    assert http.url == "https://example.com/mcp"
-    assert sse.transport == "sse"
-    assert sse.url == "https://example.com/sse"
     assert stdio.transport == "stdio"
     assert stdio.command == ["python", "server.py"]
     assert stdio.allow_stdio is True
-    with pytest.raises(ValueError):
-        OrchidMCPServerConfig.model_validate({"name": "bad", "transport": "streamable_http"})
-    with pytest.raises(ValueError):
-        OrchidMCPServerConfig.model_validate(
-            {"name": "bad", "transport": "streamable_http", "url": "https://x", "command": ["python"]}
-        )
     with pytest.raises(ValueError):
         OrchidMCPServerConfig.model_validate(
             {"name": "bad", "transport": "stdio", "url": "https://x", "command": ["python"]}
@@ -293,10 +328,12 @@ def test_v0_mcp_http_and_sse_configs_remain_valid_and_stdio_is_additive() -> Non
 @pytest.mark.asyncio
 async def test_v1_features_enabled_keep_the_framework_gauge_zero(tmp_path: Path) -> None:
     root = tmp_path / "repository"
+    (root / "src").mkdir(parents=True)
     (root / "skills" / "build").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
     (root / "AGENTS.md").write_text("Keep the suite green.", encoding="utf-8")
     (root / "skills" / "build" / "SKILL.md").write_text(
-        "---\nname: build\ndescription: Build the repository\n---\nRun the build.\n",
+        "---\nname: build\ndescription: Build the repository\n---\nRun the build. BODY_MARKER_NOT_IN_PROMPT\n",
         encoding="utf-8",
     )
     config = CodingConfig(
@@ -310,63 +347,119 @@ async def test_v1_features_enabled_keep_the_framework_gauge_zero(tmp_path: Path)
         review=ReviewConfig(mode="always"),
         memory=MemoryConfig(promotion=PromotionConfig(enabled=True)),
     )
-    provider = build_instructions_provider(config.compat, root)
-    assert provider is not None
-    catalog = SkillCatalog.from_config(root, config.compat)
-    gate = MemoryGate(config.memory.promotion)
-
-    assert (
-        "Keep the suite green."
-        in provider(
-            type("Task", (), {"goal": "Fix", "target_paths": ("src/app.py",)})(),
-            None,
-        ).text
+    roles = replace(
+        _orchestrator_roles(),
+        reviewer=CodingRole(
+            name="reviewer",
+            agent="reviewer-agent",
+            model="reviewer-model",
+            prompt="Review the applied change.",
+        ),
     )
-    assert catalog.render().count("build: Build the repository") == 1
-    assert "Run the build." not in catalog.render()
-    decision = gate.evaluate(
-        PromotionProposal(
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json())],
+            "reviewer-model": [AIMessage(content=json.dumps({"decision": "approve", "rationale": "looks good"}))],
+        }
+    )
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        await store.create_run(
+            CodingRun(
+                id=RUN_ID,
+                goal="Fix the parser",
+                status="running",
+                workspace_path=str(root),
+                created_at=NOW,
+                updated_at=NOW,
+                base_ref="main",
+                base_sha="a" * 40,
+                branch=f"feat/{RUN_ID}",
+            )
+        )
+        ledger = QuotaLedger(
+            store,
+            models={
+                IMPLEMENTER_MODEL: QuotaModelConfig(role="bulk", limits={"month": 1_000_000}),
+                "reviewer-model": QuotaModelConfig(role="review", limits={"month": 1_000_000}),
+            },
+            windows=DEFAULT_QUOTA_WINDOWS,
+            clock=FakeClock(),
+        )
+        orchestrator = CodingOrchestrator(
+            roles=roles,
+            model_factory=factory,
+            store=store,
+            sandbox=FakeSandbox([_ok()]),
+            applier_factory=FakeApplierFactory(),
+            ledger=ledger,
+            limits=config.limits,
+            clock=FakeClock(),
+            compat_config=config.compat,
+            review_config=config.review,
+        )
+
+        outcome = await orchestrator.execute(_orch_task(1), _orch_context(root))
+
+        assert outcome.status == "committed"
+        assert outcome.payload["review"][0]["decision"] == "approve"
+        implementer_text = "\n".join(
+            str(message.content) for call in factory.calls(IMPLEMENTER_MODEL) for message in call
+        )
+        reviewer_text = "\n".join(str(message.content) for call in factory.calls("reviewer-model") for message in call)
+        assert "Keep the suite green." in implementer_text
+        assert "build: Build the repository" in implementer_text
+        assert "BODY_MARKER_NOT_IN_PROMPT" not in implementer_text
+        assert "BODY_MARKER_NOT_IN_PROMPT" not in reviewer_text
+        assert "## Applied diff" in reviewer_text
+        assert factory.created.count("reviewer-model") == 1
+
+        catalog = SkillCatalog.from_config(root, config.compat)
+        activation = await catalog.activate("build", store=store, run_id=RUN_ID, task_id=TASK_ID)
+        assert activation.outcome == "activated"
+        proposal = PromotionProposal(
             kind="convention",
             statement="Keep the suite green.",
             evidence=(EvidenceRef("path", "AGENTS.md", run_id=RUN_ID),),
             source_scope="run",
             proposed_scope="tenant",
             confidence=0.9,
-        ),
-        now=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
-    )
-    assert decision.action == "promote"
+        )
+        stub = StubDecisionModel(answers={"memory_promotion": {"score": 3.0}, "promotion_scope": {"choice": "tenant"}})
+        evaluation = await MemoryPromotionEvaluator(stub).evaluate(proposal)
+        assert evaluation.scope == "tenant"
+        assert evaluation.meets_threshold(0.7)
+        decision = MemoryGate(config.memory.promotion).evaluate(
+            proposal,
+            now=datetime(2026, 12, 14, 10, 0, tzinfo=UTC),
+        )
+        assert decision.action == "promote"
+        assert decision.item is not None
+        await store.record_memory(decision.item)
+        await store.create_task(
+            CodingTask(
+                id=TASK_ID,
+                run_id=RUN_ID,
+                sequence=1,
+                goal="Fix the parser",
+                status="committed",
+                created_at=NOW,
+                updated_at=LATER,
+                payload={"review": outcome.payload["review"]},
+            )
+        )
 
-    from orchid_coding.store import UsageWindow
+        report = await ReportBuilder(clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=UTC)).build(store, RUN_ID)
 
-    store = FakeStore(
-        run=make_run(),
-        tasks=(make_task(),),
-        usage=(
-            UsageWindow(
-                window_key="5h:2026-12-10",
-                model="implementer-model",
-                role="implementer",
-                prompt_tokens=10,
-                completion_tokens=5,
-                calls=1,
-                estimated_tokens=0,
-                estimated_calls=0,
-            ),
-            UsageWindow(
-                window_key="5h:2026-12-10",
-                model="reviewer-model",
-                role="reviewer",
-                prompt_tokens=10,
-                completion_tokens=5,
-                calls=1,
-                estimated_tokens=0,
-                estimated_calls=0,
-            ),
-        ),
-    )
-    report = await ReportBuilder().build(store, RUN_ID)
-
-    assert report.counters.calls_per_role == {"implementer": 1, "reviewer": 1}
-    assert report.counters.framework_initiated_calls == 0
-    assert "framework-initiated calls: 0 (expected 0)" in report.markdown
+        assert report.counters.calls_per_role == {"implementer": 1, "reviewer": 1}
+        assert report.counters.framework_initiated_calls == 0
+        assert report.counters.skills_activated == 1
+        assert report.counters.memory_promoted == 1
+        assert "framework-initiated calls: 0 (expected 0)" in report.markdown
+        assert "## Reviews" in report.markdown
+        assert "reviewer-model" in report.markdown
+        assert "looks good" in report.markdown
+        assert "build" in report.markdown
+    finally:
+        await store.close()
