@@ -29,6 +29,9 @@ __all__ = [
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
+    "MemoryConfig",
+    "PromotionConfig",
+    "PromotionRubricConfig",
     "QuotaConfig",
     "QuotaModelConfig",
     "QuotaRole",
@@ -137,6 +140,42 @@ class RolesConfig(StrictModel):
     implementer: RoleConfig
     verifier: RoleConfig
     reviewer: RoleConfig | None = None
+
+
+class PromotionRubricConfig(StrictModel):
+    """Weights for the memory-promotion score; they must sum to one."""
+
+    durability: float = Field(default=0.30, ge=0.0, le=1.0)
+    generality: float = Field(default=0.25, ge=0.0, le=1.0)
+    non_obviousness: float = Field(default=0.20, ge=0.0, le=1.0)
+    evidence_strength: float = Field(default=0.15, ge=0.0, le=1.0)
+    cost_of_being_wrong: float = Field(default=0.10, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _weights_sum_to_one(self) -> PromotionRubricConfig:
+        total = (
+            self.durability + self.generality + self.non_obviousness + self.evidence_strength + self.cost_of_being_wrong
+        )
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"promotion rubric weights must sum to 1.0 (got {total:.6f})")
+        return self
+
+
+class PromotionConfig(StrictModel):
+    """Explicit memory-promotion policy; disabled unless the operator opts in."""
+
+    enabled: bool = False
+    scope_ceiling: Literal["run", "tenant", "global"] = "tenant"
+    auto_approve_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    dedup_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    expiry_days: int = Field(default=90, gt=0)
+    rubric: PromotionRubricConfig = Field(default_factory=PromotionRubricConfig)
+
+
+class MemoryConfig(StrictModel):
+    """Coding-memory settings; promotion stays off without this block."""
+
+    promotion: PromotionConfig = Field(default_factory=PromotionConfig)
 
 
 class ReviewConfig(StrictModel):
@@ -406,8 +445,9 @@ class CompatConfig(StrictModel):
 class CodingConfig(StrictModel):
     """The optional ``coding:`` block.
 
-    ``memory`` and ``decisions`` are not fields: they are v1 contracts and a
-    silent no-op would be worse than a validation error.
+    ``decisions`` is not a field: the decision-point bindings live in the
+    framework-level ``decisions`` block. ``memory`` is optional and keeps the
+    coding store's promotion mechanism disabled until explicitly configured.
     """
 
     enabled: bool = True
@@ -424,6 +464,7 @@ class CodingConfig(StrictModel):
     interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)
     host_tools: list[HostToolConfig] = Field(default_factory=list)
     compat: CompatConfig = Field(default_factory=CompatConfig)
+    memory: MemoryConfig | None = None
 
     @model_validator(mode="after")
     def _enabled_requires_roles(self) -> CodingConfig:
