@@ -2,8 +2,10 @@
 
 The `coding:` block is optional. Every key below is validated by a strict Pydantic schema: an
 unknown key, a wrong type or an out-of-range value fails before a run starts, and the error names
-the rejected key and the accepted shape. `coding.memory` and a top-level `decisions` binding are
-v1 contracts and are deliberately rejected in v0.
+the rejected key and the accepted shape. v1 adds the optional `review`, `compat`, `memory` and
+`rag` blocks; a v0 configuration with none of them validates unchanged and every v1 feature stays
+off/absent by default. A top-level `decisions` binding remains framework-level and is not a
+`coding` key.
 
 ## Resolution order
 
@@ -29,7 +31,8 @@ effective values so the operator can see which layer supplied what.
 | `enabled` | bool | `true` | `false` validates only; a run is refused. |
 | `workspace` | object | — | Where the code lives and where the worktree is created. |
 | `target` | object | — | The edit scope. |
-| `roles` | object | required when enabled | Planner, implementer and verifier agent bindings. |
+| `roles` | object | required when enabled | Planner, implementer and verifier agent bindings; the reviewer is optional. |
+| `review` | object | — | Independent reviewer cost policy (`mode`). |
 | `limits` | object | — | Per-run and per-task ceilings. |
 | `sandbox` | object | — | Docker policy. |
 | `quota` | object | — | Window limits and the downgrade/stop policy. |
@@ -38,7 +41,9 @@ effective values so the operator can see which layer supplied what.
 | `runtime` | object | — | Cancellation and heartbeat preferences. |
 | `interactive` | object | — | REPL lane, confirmation and editor. |
 | `host_tools` | list | `[]` | Declared trusted host commands. |
-| `compat` | object | — | Accepted v1 keys; inert in v0. |
+| `compat` | object | — | `AGENTS.md`/`SKILL.md` loading, byte caps and skill paths. |
+| `memory` | object or null | `null` | Explicit memory promotion policy; disabled unless configured. |
+| `rag` | object | — | Opt-in code RAG symbol chunker settings. |
 
 ## `workspace`
 
@@ -67,15 +72,26 @@ file stays in scope.
 |---|---|---|---|
 | `roles.planner.agent` | string | required | An agent declared in the `agents:` section. |
 | `roles.implementer.agent` | string | required | The agent that emits edits. |
-| `roles.verifier.agent` | string | required | Required; quota-validated when `quota.models` is configured; the verifier model is not called in v0. |
+| `roles.verifier.agent` | string | required | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
+| `roles.reviewer.agent` | string | optional | Independent reviewer agent; must resolve to a primary/fallback model distinct from every implementer model. |
 
 The agent supplies its prompt, model, fallback model, temperature and retry policy. A missing
 agent, an empty prompt or an unresolved model fails at load time. The quota matrix must contain
-every resolved primary and fallback model.
+every resolved primary and fallback model. Binding a reviewer to the implementer's model fails at
+load with `reviewer_not_independent` (exit 2).
 
-In v0 the verifier step is the acceptance command executed in the sandbox; the verifier agent
-binding is reserved for the v1 model-verifier/reviewer path. It is still required so a future
-version can enable the role without a configuration migration.
+## `review`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `mode` | `"off"`, `"always"`, `"risky"` or `"sample"` | `"always"` | Only runs when `roles.reviewer` is bound; without a reviewer the flow stays implement → verify. |
+
+`always` reviews every applied change; `risky` reviews changes touching auth/security/token-like
+paths or diffs over 100 lines; `sample` selects a deterministic 25% of tasks keyed by run/task;
+`off` disables the reviewer. A reviewer approval commits; `request_changes` feeds the rationale to
+the next implementer attempt, bounded by the attempt/call ceilings. Reviewer model calls are
+counted in the usage ledger and report; exhaustion pauses with an approval and preserves applied
+edits.
 
 ## `limits`
 
@@ -152,8 +168,10 @@ manifest instead of being silently truncated.
 | `path` | path | `"~/.orchid/coding/coding.db"` | A separate coding database; a chat/event database is refused. |
 
 The SQLite adapter creates the file on first use, applies idempotent migrations, and uses WAL mode,
-foreign keys and a five-second busy timeout. The PostgreSQL storage serialisers accept the same
-additive row shape.
+foreign keys and a five-second busy timeout. Migrations are additive: v001 is the original v0
+schema, v002 adds skill-activation and memory-promotion metadata columns/indexes, and v003 adds
+`tenant_key` to `coding_runs`. A v0 database upgrades in place; existing rows load unchanged and are
+not rewritten. The PostgreSQL storage serialisers accept the same additive row shape.
 
 ## `runtime`
 
@@ -190,16 +208,91 @@ Each entry is a trusted host command; the list is empty by default.
 Shell strings, wrappers and `-c` are refused. Every invocation writes an audit row with argv, cwd,
 exit code, duration and approver; environment values are never written.
 
-## `compat` (v1, inert)
+## `compat`
 
-| Key | Type | Default | v1 behaviour |
+| Key | Type | Default | Behaviour |
 |---|---|---|---|
-| `read_agents_md` | bool | `false` | Directory-scoped `AGENTS.md` loading. |
-| `read_skill_md` | bool | `false` | `SKILL.md` progressive disclosure. |
-| `agents_md_max_bytes` | int > 0 | `32768` | Total byte cap. |
-| `skill_body_max_bytes` | int > 0 | `65536` | Body byte cap. |
-| `skill_paths` | list of paths | `[]` | Explicit skill locations. |
-| `allow_skill_workspace_management` | bool | `false` | Whether a skill may manage the coding worktree. |
+| `read_agents_md` | bool | `false` | When true, the orchestrator injects directory-scoped `AGENTS.md` files from repository root to the target directory into the instructions segment. The nearest file wins; under `agents_md_max_bytes` ancestors are elided with a visible note and the nearest file is kept whole. Content is rendered as untrusted repository data with delimiters. `instructions_invalid` covers load/cap/render failures. |
+| `read_skill_md` | bool | `false` | When true, `SkillCatalog.from_config` discovers `SKILL.md` skills and renders a description-only index without bodies; `activate` loads one body lazily, reports undeclared command references (`skill_command_undeclared`) and journals a `coding_skill_activations` row. Malformed skills fail with `skill_invalid`. |
+| `agents_md_max_bytes` | int > 0 | `32768` | Total byte cap for the `AGENTS.md` chain. |
+| `skill_body_max_bytes` | int > 0 | `65536` | Body byte cap for one skill. |
+| `skill_paths` | list of paths | `[]` | Explicit skill locations (repository-relative or absolute). |
+| `allow_skill_workspace_management` | bool | `false` | When false, a skill declaring workspace management is refused on activation and `SKILL.md` managed-block writes are refused. |
 
-The keys validate and are printed with a `v1` marker. They have no behaviour in v0; the context
-assembler's `InstructionsProvider` hook is the extension point a v1 loader will use.
+Managed context writes (`orchid_coding.compat.context_write`) only touch a delimited
+`<!-- ORCHID-CODING:BEGIN -->` … `<!-- ORCHID-CODING:END -->` block in `AGENTS.md` or `SKILL.md`,
+refuse symlinks/escapes and `.orchid`/`.knowledge`, produce a dry-run diff, and apply only with a
+matching high-risk `agents_md_write` approval bound to the run and path; the write is journaled as
+`op="context_write"` and counted separately from code edits.
+
+## `memory`
+
+`coding.memory` is optional; when absent promotion is disabled (`MemoryGate` rejects with
+`memory.promotion is disabled`). `coding.memory.promotion` is strict:
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `enabled` | bool | `false` | Opt-in master switch for promotion evaluation. |
+| `scope_ceiling` | `"run"`, `"tenant"` or `"global"` | `"tenant"` | Maximum proposed scope; a broader proposal is rejected. Run scope is scratch and never persisted. |
+| `auto_approve_confidence` | float 0..1 | `0.8` | Tenant proposals below this need human approval. Global scope always needs approval. |
+| `dedup_threshold` | float 0..1 | `0.92` | Similarity policy value; exact normalized statements merge evidence. |
+| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; expired facts are reported `stale`. |
+| `rubric.durability` | float 0..1 | `0.30` | Promotion score weight; all five weights must sum to `1.0`. |
+| `rubric.generality` | float 0..1 | `0.25` | Promotion score weight. |
+| `rubric.non_obviousness` | float 0..1 | `0.20` | Promotion score weight. |
+| `rubric.evidence_strength` | float 0..1 | `0.15` | Promotion score weight. |
+| `rubric.cost_of_being_wrong` | float 0..1 | `0.10` | Promotion score weight. |
+
+Promotion is explicit (`PromotionProposal` with mandatory evidence/provenance); the
+`MemoryPromotionEvaluator` is the `memory_promotion` decision point (no ambient capture), and
+deterministic `MemoryGate` gates handle exact dedup/merge, conflict escalation, scope/approval,
+provenance, expiry and stale demotion. The store applies v002 additive columns and CRUD
+(`record_memory`, `get_memory`, `list_memory`, `update_memory`); `memory_*` report counters and
+redaction cover every lifecycle status. Invalid proposals/gates raise `promotion_invalid`;
+conflicts raise `promotion_conflict`.
+
+## `rag`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `enabled` | bool | `false` | Opt-in code RAG. When false, no writer/reader call is made and the repo map remains the orientation source. |
+| `namespace` | string | `"coding-code"` | Dedicated vector namespace (collections/indices); must not be blank. |
+| `top_k` | int 1..50 | `5` | Retrieval result limit passed to `OrchidVectorReader.retrieve`. |
+
+`chunk_symbols(path, symbols)` emits one `CodeChunk`/`OrchidDocument` per symbol with metadata
+`{path, qualname, kind, lineno, end_lineno, source_hash}` plus scope metadata
+(`tenant_id`, `user_id`, `chat_id`, `agent_id`, `scope`, `scope_key`). `CodeRagIndex` upserts
+through the existing `OrchidVectorWriter` and retrieves through `OrchidVectorReader` with the
+caller's `OrchidRAGScope`; deterministic ids are tenant-scoped and hash-free over the symbol
+identity. Retrieval re-hashes the worktree file and excludes stale, missing, escaping or
+cross-tenant documents. No vector plugin or backend change is required. `build_code_rag` returns
+`None` when disabled.
+
+
+## Integration surfaces (outside the `coding:` block)
+
+- **HTTP router:** optional FastAPI package extra `orchid-coding[api]`. The entry point
+  `orchid_api.routers` exposes `coding = orchid_coding.api:build_router`. `build_router(config,
+  get_auth)` returns a router under `/coding`: `POST /coding/runs` (async submit, 202),
+  `GET /coding/runs`, `GET /coding/runs/{id}`, `GET /coding/runs/{id}/diff`,
+  `POST /coding/runs/{id}/approve`, `POST /coding/runs/{id}/abort`. Auth is injected; tenant
+  ownership is durable (`coding_runs.tenant_key`) and cross-tenant/missing runs return 404, approval
+  conflicts return 409 and malformed edit decisions return 422. Diff output is capped. `orchid-api`
+  discovers and mounts the router with its request-shaped auth adapter; `orchid-coding` never
+  imports `orchid_api`.
+- **Live feedback:** facade `send_feedback(run_id, text, *, idempotency_key=None)` for live async
+  runs (`start`/`start_run_task`/live resume), `submit_feedback` signal
+  `coding.feedback.requested`, Bloom runner idempotent `send_feedback`/`handle_feedback_signal`,
+  and CLI `feedback` (with `--idempotency-key`/`--json`). Feedback is recorded as a redacted
+  `feedback` decision with the active task id (and a `feedback_consumed` marker when consumed),
+  appears in the report/JSON, and never starts a second run/worktree. Sync `run()` and inactive
+  runs return `feedback_not_active` (exit 3); blank input returns `feedback_invalid` (exit 2).
+- **MCP:** HTTP/SSE MCP server configs in `orchid-ai` are unchanged. `transport: stdio` is
+  additive: `command`/`env`/`allow_stdio` are validated, `url`/auth are refused for stdio, and
+  runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). No `coding:` key is
+  required.
+- **Reviewer independence / error codes:** `reviewer_not_independent` maps to exit 2;
+  `feedback_not_active` maps to exit 3; other new codes include
+  `instructions_invalid`, `skill_invalid`, `skill_command_undeclared`, `tree_sitter_unavailable`,
+  `mcp_transport_invalid`, `mcp_stdio_refused`, `promotion_invalid` and `promotion_conflict` follow
+  the existing stable-code exit mapping.
