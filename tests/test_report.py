@@ -17,6 +17,7 @@ from orchid_coding.store.base import (
     CodingDecision,
     CodingEdit,
     CodingHeartbeat,
+    CodingMemory,
     CodingRun,
     CodingSkillActivation,
     CodingTask,
@@ -55,6 +56,7 @@ class FakeStore:
         host_tools: tuple[HostToolInvocation, ...] = (),
         decisions: tuple[CodingDecision, ...] = (),
         activations: tuple[CodingSkillActivation, ...] = (),
+        memory: tuple[CodingMemory, ...] = (),
         heartbeat: CodingHeartbeat | None = None,
     ) -> None:
         self.run = run
@@ -66,6 +68,7 @@ class FakeStore:
         self.host_tools = host_tools
         self.decisions = decisions
         self.activations = activations
+        self.memory = memory
         self.heartbeat = heartbeat
         self.updates: list[tuple[str, str, dict[str, Any]]] = []
 
@@ -95,6 +98,13 @@ class FakeStore:
 
     async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
         return [activation for activation in self.activations if activation.run_id == run_id]
+
+    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
+        return [
+            item
+            for item in self.memory
+            if (scope is None or item.scope == scope) and (status is None or item.status == status)
+        ]
 
     async def latest_heartbeat(self, run_id: str) -> CodingHeartbeat | None:
         return self.heartbeat if self.heartbeat is not None and self.heartbeat.run_id == run_id else None
@@ -290,6 +300,29 @@ async def test_the_report_carries_the_audit_answers() -> None:
     assert TASK_ID in report.markdown
     assert "included [src/parser.py:parse]; dropped []" in report.markdown
     assert "1 file changed, +1 -1" in report.markdown
+
+
+@pytest.mark.asyncio
+async def test_memory_status_and_counter_are_visible() -> None:
+    store = make_store(
+        memory=(
+            CodingMemory(
+                id="memory-1",
+                scope="tenant",
+                statement="Use make -C workspace-py.",
+                created_at=NOW,
+                status="active",
+                expires_at="2027-03-14T10:00:00+00:00",
+            ),
+        )
+    )
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert "## Memory" in report.markdown
+    assert "Use make -C workspace-py." in report.markdown
+    assert report.summary["memory"][0]["status"] == "active"
+    assert report.counters.memory_promoted == 1
 
 
 @pytest.mark.asyncio

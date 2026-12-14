@@ -24,6 +24,7 @@ __all__ = [
     "CodingEdit",
     "CodingHeartbeat",
     "CodingJobBinding",
+    "CodingMemory",
     "CodingRun",
     "CodingSession",
     "CodingSkillActivation",
@@ -229,6 +230,26 @@ class CodingSession:
 
 
 @dataclass(frozen=True, slots=True)
+class CodingMemory:
+    """One promoted memory row; v0 rows expose their content as the statement."""
+
+    id: str
+    scope: str
+    statement: str
+    created_at: str
+    kind: str | None = None
+    source_scope: str | None = None
+    proposed_scope: str | None = None
+    confidence: float | None = None
+    evidence: tuple[Mapping[str, Any], ...] = ()
+    provenance: tuple[str, ...] = ()
+    status: str = "active"
+    expires_at: str | None = None
+    promoted_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CodingSkillActivation:
     """One skill activation journal row; the body itself is never stored."""
 
@@ -376,6 +397,24 @@ class OrchidCodingStore(ABC):
     @abstractmethod
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         """List a run's context manifests in creation order."""
+
+    # ── Memory promotion ─────────────────────────────────────────────────
+
+    @abstractmethod
+    async def record_memory(self, item: CodingMemory) -> CodingMemory:
+        """Insert or replace one coding-memory row."""
+
+    @abstractmethod
+    async def get_memory(self, memory_id: str) -> CodingMemory | None:
+        """Return one memory row or ``None``."""
+
+    @abstractmethod
+    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
+        """List memory rows filtered by scope/status, oldest first."""
+
+    @abstractmethod
+    async def update_memory(self, memory_id: str, *, at: str, **changes: Any) -> CodingMemory:
+        """Update the mutable lifecycle fields of one memory row."""
 
     # ── Skill activations ────────────────────────────────────────────────
 

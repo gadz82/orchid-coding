@@ -22,6 +22,7 @@ from .base import (
     CodingEdit,
     CodingHeartbeat,
     CodingJobBinding,
+    CodingMemory,
     CodingRun,
     CodingSession,
     CodingSkillActivation,
@@ -155,6 +156,32 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         return await self._inner.list_context_manifests(run_id)
+
+    async def record_memory(self, item: CodingMemory) -> CodingMemory:
+        return await self._inner.record_memory(
+            replace(
+                item,
+                statement=redact_value(item.statement),
+                evidence=redact_value(item.evidence),
+                provenance=redact_value(item.provenance),
+            )
+        )
+
+    async def get_memory(self, memory_id: str) -> CodingMemory | None:
+        return await self._inner.get_memory(memory_id)
+
+    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
+        return await self._inner.list_memory(scope=scope, status=status)
+
+    async def update_memory(self, memory_id: str, *, at: str, **changes: Any) -> CodingMemory:
+        safe = dict(changes)
+        if "statement" in safe:
+            safe["statement"] = redact_value(safe["statement"])
+        if "evidence" in safe:
+            safe["evidence"] = redact_value(safe["evidence"])
+        if "provenance" in safe:
+            safe["provenance"] = redact_value(safe["provenance"])
+        return await self._inner.update_memory(memory_id, at=at, **safe)
 
     async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
         return await self._inner.record_skill_activation(
