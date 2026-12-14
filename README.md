@@ -31,8 +31,7 @@ pip install orchid-coding              # core package, no Docker client
 pip install "orchid-coding[docker]"    # adds the Docker SDK for the v0 sandbox
 ```
 
-The package requires Python 3.11 or newer and `orchid-ai>=1.13.0` while the coding `JobSpec` fields
-are pre-release. The published release raises the floor to `orchid-ai>=1.14.0`.
+The package requires Python 3.11 or newer and `orchid-ai>=1.14.0` for the coding `JobSpec` fields.
 
 For development:
 
