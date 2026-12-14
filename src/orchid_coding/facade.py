@@ -45,6 +45,7 @@ from .run.session import (
     BudgetCounter,
     Clock,
     CodingRunResult,
+    FeedbackNotActiveError,
     NullBudgetCounter,
     OrchidCodingRun,
     RunContext,
@@ -56,7 +57,7 @@ from .run.session import (
 from .run.task import CodingTaskSpec, RunTask, TaskOutcome
 from .sandbox.base import OrchidSandbox
 from .sandbox.docker import OrchidDockerSandbox
-from .store.base import CodingRun, OrchidCodingStore
+from .store.base import CodingDecision, CodingRun, OrchidCodingStore
 from .store.redacting import redacting_store
 from .store.sqlite import OrchidSQLiteCodingStore
 from .workspace.git import WorkspaceGit, WorkspaceInvalidError
@@ -93,6 +94,7 @@ EXIT_CODES: dict[str, int] = {
     "approval_pending": 3,
     "approval_resume_unavailable": 3,
     "run_not_resumable": 3,
+    "feedback_not_active": 3,
     "invalid_run_state": 3,
     "host_tool_not_declared": 3,
     "host_tool_prefix_mismatch": 3,
@@ -117,6 +119,7 @@ EXIT_CODES: dict[str, int] = {
     "sandbox_build_failed": 1,
     "sandbox_start_failed": 1,
     "sandbox_execution_failed": 1,
+    "feedback_invalid": 2,
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
@@ -265,6 +268,7 @@ class OrchidCodingAgent:
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
+        self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -504,6 +508,34 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
 
+    # ORCHID-MEM: 01a27563-c7ed-7959-b2cf-e63bf16acf90 — Typed live feedback: steer the active task, journal a decision, never start a second run.
+    async def send_feedback(self, run_id: str, text: str) -> None:
+        """Deliver typed steering to the active task without starting a run."""
+
+        await self._ensure_open()
+        if not isinstance(text, str) or not text.strip():
+            raise CodingFacadeError("feedback_invalid", "feedback must be a non-empty string")
+        session = self._active_sessions.get(run_id)
+        if session is None:
+            raise CodingFacadeError(
+                "feedback_not_active",
+                f"coding run {run_id!r} has no active task; feedback was not delivered",
+            )
+        try:
+            session.send_feedback(text)
+        except FeedbackNotActiveError as exc:
+            raise CodingFacadeError("feedback_not_active", str(exc)) from exc
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                point="feedback",
+                provider="(human)",
+                outcome=text.strip(),
+                created_at=self._now().isoformat(),
+            )
+        )
+
     async def abort(self, run_id: str) -> None:
         """Best-effort cancellation; the branch and its commits are kept."""
 
@@ -573,6 +605,7 @@ class OrchidCodingAgent:
             except Exception:  # noqa: BLE001, S110 - the construction failure is the actionable one
                 pass
             raise _facade_error(exc) from exc
+        self._active_sessions[run_id] = session
         try:
             result = await session.start()
         except Exception as exc:
@@ -584,6 +617,8 @@ class OrchidCodingAgent:
             except Exception:  # noqa: BLE001, S110 - the start failure is the actionable one
                 pass
             raise _facade_error(exc) from exc
+        finally:
+            self._active_sessions.pop(run_id, None)
         return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
@@ -609,7 +644,11 @@ class OrchidCodingAgent:
                 config_hash=self._config_hash,
                 tenant_key=run.tenant_key,
             )
-            result = await session.resume(workspace=workspace, feedback=feedback)
+            self._active_sessions[run_id] = session
+            try:
+                result = await session.resume(workspace=workspace, feedback=feedback)
+            finally:
+                self._active_sessions.pop(run_id, None)
         except Exception as exc:
             raise _facade_error(exc) from exc
         return await self._write_report(result)

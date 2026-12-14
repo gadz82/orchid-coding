@@ -497,9 +497,9 @@ class CodingRepl:
         send = getattr(self._facade, "send_feedback", None) if self._facade is not None else None
         if not callable(send):
             self._output(
-                "live feedback is not supported by the coding facade in v0 (P-014); this message "
-                "was not sent and no second run was started. Wait for the run to pause, then reject "
-                "with feedback from /approvals."
+                "live feedback is not supported by this facade; this message was not sent and no "
+                "second run was started. Wait for the run to pause, then reject with feedback from "
+                "/approvals."
             )
             return
         try:
@@ -586,7 +586,7 @@ class CodingRepl:
         await self._update_session(current_run_id=None)
         self._output("starting the coding run; the ask lane is paused until it completes or pauses")
         self._output(
-            "live steering is not available while the run executes in v0; if the run pauses, "
+            "type feedback while the run is active to steer the current task; if the run pauses, "
             "reject it with feedback from /approvals"
         )
         self._running = True

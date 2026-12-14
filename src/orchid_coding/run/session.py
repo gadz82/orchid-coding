@@ -44,6 +44,7 @@ __all__ = [
     "Clock",
     "CodingRunResult",
     "DeadlineExceeded",
+    "FeedbackNotActiveError",
     "NullBudgetCounter",
     "OrchidCodingRun",
     "PauseRequested",
@@ -74,6 +75,12 @@ _RUN_OUTCOME_POINT = "run_outcome"
 _RUN_OUTCOME_PROVIDER = "(session)"
 _MAX_STORED_DIFF_CHARS = 200_000
 _TRUNCATED_DIFF_MARKER = "\n... [diff truncated] ...\n"
+
+
+class FeedbackNotActiveError(RuntimeError):
+    """No active task is available to receive typed feedback."""
+
+    code = "feedback_not_active"
 
 
 class RunError(RuntimeError):
@@ -542,6 +549,16 @@ class OrchidCodingRun:
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
         context = self._context(handle, deadline_at=now + self._deadline)
         return await self._run_guarded(tasks, context, run, scheduler=scheduler)
+
+    def send_feedback(self, text: str) -> None:
+        """Queue typed steering for the active task; never starts a run."""
+
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackNotActiveError("feedback must be a non-empty string")
+        if not self._active:
+            raise FeedbackNotActiveError(f"coding run {self._run_id} is not active")
+        value = text.strip()
+        self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
 
     async def cancel(self) -> None:
         """Request cancellation; an active run stops at its next task boundary.

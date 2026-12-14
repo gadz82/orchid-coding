@@ -334,6 +334,24 @@ def build_app(
 
         _execute(factory, config, None, action, json_output=json_output)
 
+    @app.command("feedback")
+    def feedback_command(
+        run_id: Annotated[str, typer.Argument(help="The active coding run id.")],
+        message: Annotated[str, typer.Argument(help="Typed steering for the active task.")],
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Send typed feedback to the active task without starting a new run."""
+
+        async def action(coder: Any) -> None:
+            await coder.send_feedback(run_id, message)
+            if json_output:
+                typer.echo(json.dumps({"run_id": run_id, "status": "feedback_sent"}, sort_keys=True))
+            else:
+                typer.echo(f"feedback sent: {run_id}")
+
+        _execute(factory, config, None, action, json_output=json_output)
+
     @app.command("report")
     def report_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],

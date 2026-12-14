@@ -120,6 +120,14 @@ class CodingJobRunner(OrchidJobRunner):
         except Exception as exc:  # noqa: BLE001 - the runner contract reports failures on the run
             self._fail(run, f"{type(exc).__name__}: {exc}")
 
+    async def send_feedback(self, run_id: str, text: str) -> None:
+        """Forward typed steering to the active run's starter; never starts a run."""
+
+        sender = getattr(self._starter, "send_feedback", None)
+        if not callable(sender):
+            raise RunnerError("the coding run starter does not support live feedback")
+        await sender(run_id, text)
+
     async def _start(self, run: JobRun, coding_input: Mapping[str, Any]) -> None:
         result = await self._starter.start(dict(coding_input))
         await self._bind(run, result.run_id)
