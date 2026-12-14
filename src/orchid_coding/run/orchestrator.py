@@ -22,6 +22,8 @@ ceiling is still enforced by the orchestrator. No other component calls a model.
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import shlex
 import uuid
@@ -43,9 +45,14 @@ from ..agents.prompts import (
     parse_implementer_response,
     parse_planner_response,
 )
+from ..agents.reviewer import (
+    ReviewParseError,
+    build_reviewer_messages,
+    parse_reviewer_response,
+)
 from ..agents.roles import CodingRole, CodingRoles
 from ..compat.agents_md import build_instructions_provider
-from ..config.schema import CompatConfig, ContextConfig, LimitsConfig, SandboxConfig, TargetConfig
+from ..config.schema import CompatConfig, ContextConfig, LimitsConfig, ReviewConfig, SandboxConfig, TargetConfig
 from ..context.assembler import AssembledPrompt, ContextAssembler
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
@@ -162,10 +169,12 @@ class _Verification:
 
 @dataclass(frozen=True, slots=True)
 class _AppliedEdit:
-    """One journalled edit and the result that authorised it."""
+    """One journalled edit, its result and the exact source around it."""
 
     edit: SymbolEdit
     result: EditResult
+    before_text: str = ""
+    after_text: str = ""
 
 
 # ORCHID-MEM: 01a26996-0078-7bf6-bfd2-d241c42b07db — Planner, implementer, edit application, sandbox verification and pause requests.
@@ -190,6 +199,7 @@ class CodingOrchestrator:
         command_timeout_seconds: float | None = None,
         context_factory: Callable[[Path], TaskContext | Awaitable[TaskContext]] | None = None,
         assembler_factory: Callable[[Path], ContextAssembler] | None = None,
+        review_config: ReviewConfig | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -211,6 +221,7 @@ class CodingOrchestrator:
         )
         self._context_factory = context_factory
         self._assembler_factory = assembler_factory
+        self._review_config = review_config or ReviewConfig()
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
@@ -283,6 +294,7 @@ class CodingOrchestrator:
         last_edits: tuple[SymbolEdit, ...] = ()
         last_verdict: str | None = None
         last_verifier: tuple[Mapping[str, Any], ...] = ()
+        reviews: list[Mapping[str, Any]] = []
         edit_rounds = 0
         tool_rounds = 0
         tokens_used = 0
@@ -300,6 +312,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt - 1,
+                    reviews=reviews,
                 )
             last_edits = ()
             assembled = task_context.assembler.assemble(
@@ -330,6 +343,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             except (RunCancelled, DeadlineExceeded):
                 raise
@@ -355,9 +369,40 @@ class CodingOrchestrator:
                             applied=tuple(applied),
                             verifier_runs=last_verifier,
                             attempt=attempt,
+                            reviews=reviews,
                         )
-                    failure = await self._apply_edits(task, edits, applier, applied)
+                    failure = await self._apply_edits(
+                        task,
+                        edits,
+                        applier,
+                        applied,
+                        context.workspace.root,
+                    )
                     edit_rounds += len(edits)
+                    if failure is None:
+                        try:
+                            failure = await self._review(
+                                task,
+                                context,
+                                applied,
+                                counter,
+                                reviews,
+                                attempt=attempt,
+                            )
+                        except PauseRequested as exc:
+                            point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
+                            return await self._pause(
+                                task,
+                                point,
+                                str(exc),
+                                kind="command",
+                                verdict=last_verdict,
+                                proposed=last_edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                            )
                     if failure is None:
                         verification, tool_rounds = await self._verify(task, tool_rounds)
                         last_verdict = verification.verdict
@@ -365,7 +410,7 @@ class CodingOrchestrator:
                         if verification.failure is None:
                             return TaskOutcome.committed(
                                 verifier_verdict=verification.verdict,
-                                payload=_outcome_payload(attempt, applied, verification.runs, None),
+                                payload=_outcome_payload(attempt, applied, verification.runs, None, reviews=reviews),
                             )
                         failure = verification.failure
                         tool_outputs = tuple(_render_run(run) for run in verification.runs[-_MAX_FEEDBACK_RUNS:])
@@ -382,6 +427,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             failure_counts[failure.kind] += 1
             if failure_counts[failure.kind] >= 2:
@@ -395,6 +441,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             if attempt >= self._limits.max_attempts_per_task:
                 return await self._pause(
@@ -407,6 +454,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             await self._record_rule(
                 task,
@@ -438,14 +486,101 @@ class CodingOrchestrator:
         edits: Sequence[SymbolEdit],
         applier: EditApplier,
         applied: list[_AppliedEdit],
+        root: Path,
     ) -> _Failure | None:
         for edit in edits:
+            path = root / edit.anchor.file
+            try:
+                before_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                before_text = ""
             result = applier.apply(edit)
             if not result.ok:
                 detail = f"{result.error_code or 'invalid_edit'}: {result.error_detail or 'edit rejected'}"
                 return _Failure("invalid_edit", detail)
+            try:
+                after_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                after_text = ""
             await self._record_edit(task, edit, result)
-            applied.append(_AppliedEdit(edit=edit, result=result))
+            applied.append(
+                _AppliedEdit(
+                    edit=edit,
+                    result=result,
+                    before_text=before_text,
+                    after_text=after_text,
+                )
+            )
+        return None
+
+    async def _review(
+        self,
+        task: RunTask,
+        context: RunContext,
+        applied: Sequence[_AppliedEdit],
+        counter: TaskCallCounter,
+        reviews: list[Mapping[str, Any]],
+        *,
+        attempt: int,
+    ) -> _Failure | None:
+        """Run the independent reviewer when configured; approve or feed changes back."""
+
+        reviewer = self._roles.reviewer
+        if reviewer is None or self._review_config.mode == "off":
+            return None
+        if not _should_review(self._review_config.mode, task, applied, context.run_id):
+            return None
+        diff = _render_applied_diff(applied)
+        model = self._role_model(reviewer, counter, context.run_id)
+        messages = build_reviewer_messages(reviewer, task=task, diff=diff).as_list()
+        try:
+            response = await self._invoke(model, messages, counter)
+            decision = parse_reviewer_response(_response_text(response))
+        except (PauseRequested, RunCancelled, DeadlineExceeded):
+            raise
+        except ReviewParseError as exc:
+            reviews.append(
+                {
+                    "attempt": attempt,
+                    "model": reviewer.model,
+                    "decision": "error",
+                    "rationale": str(exc),
+                    "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+                }
+            )
+            return _Failure("review_invalid", f"{exc.code}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - a reviewer transport failure is a retryable class
+            reviews.append(
+                {
+                    "attempt": attempt,
+                    "model": reviewer.model,
+                    "decision": "error",
+                    "rationale": f"{type(exc).__name__}: {exc}",
+                    "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+                }
+            )
+            return _Failure("review_error", f"{type(exc).__name__}: {exc}")
+        await self._record_rule(
+            task,
+            "review",
+            {
+                "attempt": attempt,
+                "model": reviewer.model,
+                "decision": decision.decision,
+                "rationale": _clip(decision.rationale, _SUMMARY_CHARS),
+            },
+        )
+        reviews.append(
+            {
+                "attempt": attempt,
+                "model": reviewer.model,
+                "decision": decision.decision,
+                "rationale": decision.rationale,
+                "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+            }
+        )
+        if decision.decision == "request_changes":
+            return _Failure("review_changes", decision.rationale)
         return None
 
     async def _verify(self, task: RunTask, tool_rounds: int) -> tuple[_Verification, int]:
@@ -539,6 +674,7 @@ class CodingOrchestrator:
         applied: Sequence[_AppliedEdit],
         verifier_runs: Sequence[Mapping[str, Any]],
         attempt: int,
+        reviews: Sequence[Mapping[str, Any]] = (),
     ) -> TaskOutcome:
         await self._record_rule(
             task,
@@ -579,7 +715,7 @@ class CodingOrchestrator:
             approval_id=approval_id,
             detail=effective_detail,
             verifier_verdict=verdict,
-            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed),
+            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed, reviews=reviews),
         )
 
     async def _record_manifest(self, task: RunTask, assembled: AssembledPrompt) -> None:
@@ -770,6 +906,7 @@ def _outcome_payload(
     failure_class: str | None,
     *,
     proposed: Sequence[SymbolEdit] = (),
+    reviews: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     return {
         "attempts": attempt,
@@ -796,7 +933,48 @@ def _outcome_payload(
             for edit in proposed
         ],
         "verifier": [dict(run) for run in verifier_runs],
+        "review": [dict(item) for item in reviews],
     }
+
+
+def _should_review(
+    mode: str,
+    task: RunTask,
+    applied: Sequence[_AppliedEdit],
+    run_id: str,
+) -> bool:
+    """Apply the configured review cost policy without a hidden model call."""
+
+    if mode == "always":
+        return True
+    if mode == "off":
+        return False
+    if mode == "sample":
+        digest = hashlib.sha256(f"{run_id}:{task.id}".encode()).digest()
+        return digest[0] % 4 == 0
+    risky_paths = ("auth", "security", "secret", "crypto", "permission", "login", "token")
+    if any(any(marker in edit.anchor.file.lower() for marker in risky_paths) for edit in applied):
+        return True
+    return len(_render_applied_diff(applied).splitlines()) > 100
+
+
+def _render_applied_diff(applied: Sequence[_AppliedEdit]) -> str:
+    """Render the exact before/after source for the reviewer, never a model call."""
+
+    parts: list[str] = []
+    for item in applied:
+        before = item.before_text.splitlines(keepends=True)
+        after = item.after_text.splitlines(keepends=True)
+        path = item.edit.anchor.file
+        parts.extend(
+            difflib.unified_diff(
+                before,
+                after,
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+            )
+        )
+    return "".join(parts).rstrip()
 
 
 def _usage_total(response: BaseMessage, messages: Sequence[BaseMessage]) -> int:

@@ -6,9 +6,8 @@ that every role agent's resolved primary and fallback model is a key in
 policy checks that need the resolved role models: every role has a route, a
 fallback never collapses onto its primary, and every declared limit is positive.
 
-``assert_independent`` is the v1 reviewer invariant. It exists now, with no
-reviewer role executed, so the rule and its normalisation are tested before the
-reviewer arrives.
+``assert_independent`` is the reviewer invariant. The orchestrator's reviewer
+role uses it for every primary/fallback pair at load time.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ __all__ = [
 ]
 
 _ROLE_NAMES: tuple[str, ...] = ("planner", "implementer", "verifier")
+_OPTIONAL_ROLE_NAMES: tuple[str, ...] = ("reviewer",)
 _HIGH_FREQUENCY_ROLES: frozenset[str] = frozenset({"planner", "implementer"})
 _SCARCE_TIERS: frozenset[str] = frozenset({"review", "escalation"})
 
@@ -125,8 +125,10 @@ def validate_quota_policy(
     if not quota.windows:
         raise QuotaPolicyError("coding.quota.windows must declare at least one window")
     routes: dict[str, QuotaRoute] = {}
-    for role in _ROLE_NAMES:
+    for role in (*_ROLE_NAMES, *_OPTIONAL_ROLE_NAMES):
         if role not in role_models:
+            if role in _OPTIONAL_ROLE_NAMES:
+                continue
             raise QuotaPolicyError(f"coding.roles.{role} is not resolved")
         primary, fallback = role_models[role]
         if not primary or not primary.strip():

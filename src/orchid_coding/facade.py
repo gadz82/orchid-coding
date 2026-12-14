@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Protocol, Self
 from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
-from .agents.roles import CodingRoles, resolve_roles
+from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
 from .config.loader import load_coding_config
 from .config.schema import CodingConfig
 from .edit.applier import EditApplier
@@ -120,6 +120,7 @@ EXIT_CODES: dict[str, int] = {
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
+    "reviewer_not_independent": 2,
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
 }
@@ -310,6 +311,8 @@ class OrchidCodingAgent:
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
         except CodingFacadeError:
             raise
+        except ReviewerIndependenceError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:
             raise CodingFacadeError("config_invalid", f"cannot load coding configuration: {exc}") from exc
         return cls(
@@ -672,6 +675,7 @@ class OrchidCodingAgent:
             context_config=self._config.context,
             target_config=self._config.target,
             compat_config=self._config.compat,
+            review_config=self._config.review,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 

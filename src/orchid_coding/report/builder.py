@@ -325,6 +325,24 @@ def _markdown(
 
     code_edits = [edit for edit in data.edits if edit.op != "context_write"]
     context_changes = [edit for edit in data.edits if edit.op == "context_write"]
+    lines.extend(["", "## Reviews", ""])
+    review_rows = _review_rows(data.tasks)
+    if not review_rows:
+        lines.append("(no reviews recorded)")
+    else:
+        lines.extend(
+            [
+                "| Task | Attempt | Model | Decision | Retry | Rationale |",
+                "|---|---:|---|---|---:|---|",
+            ]
+        )
+        for task, record in review_rows:
+            lines.append(
+                f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                f"{_cell(redact(str(record.get('rationale', ''))))} |"
+            )
+
     lines.extend(["", "## Edits", ""])
     if not code_edits:
         lines.append("(no edits recorded)")
@@ -539,6 +557,17 @@ def _summary(
             "detail": redact(detail) if detail else None,
         },
         "tasks": [_task_summary(task, redact) for task in data.tasks],
+        "reviews": [
+            {
+                "task_id": task.id,
+                "attempt": record.get("attempt"),
+                "model": redact(str(record.get("model", ""))),
+                "decision": redact(str(record.get("decision", ""))),
+                "rationale": redact(str(record.get("rationale", ""))),
+                "retry_count": record.get("retry_count", 0),
+            }
+            for task, record in _review_rows(data.tasks)
+        ],
         "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
         "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
         "skill_activations": [_skill_summary(activation, redact) for activation in data.activations],
@@ -550,6 +579,18 @@ def _summary(
         "counters": counters.as_dict(),
         "diff": {"text": diff, "stat": diff_stat, "truncated": truncated},
     }
+
+
+def _review_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[str, Any]]]:
+    rows: list[tuple[CodingTask, Mapping[str, Any]]] = []
+    for task in tasks:
+        records = task.payload.get("review")
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if isinstance(record, Mapping):
+                rows.append((task, record))
+    return rows
 
 
 def _task_summary(task: CodingTask, redact: _Redactor) -> dict[str, Any]:
