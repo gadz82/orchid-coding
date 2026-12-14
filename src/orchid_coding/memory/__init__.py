@@ -11,6 +11,15 @@ from .evaluator import (
     promotion_questions,
     rubric_from_config,
 )
+from .gates import (
+    MemoryAction,
+    MemoryDecision,
+    MemoryGate,
+    MemoryGateError,
+    demote_if_stale,
+    is_stale,
+    statements_conflict,
+)
 from .proposal import (
     EvidenceKind,
     EvidenceRef,
@@ -24,7 +33,11 @@ from .proposal import (
 __all__ = [
     "EvidenceKind",
     "EvidenceRef",
+    "MemoryAction",
+    "MemoryDecision",
     "MemoryEvaluationError",
+    "MemoryGate",
+    "MemoryGateError",
     "MemoryPromotionEvaluator",
     "PromotionEvaluation",
     "PromotionKind",
@@ -33,7 +46,10 @@ __all__ = [
     "PromotionScope",
     "ProposalError",
     "build_promotion_state",
+    "demote_if_stale",
+    "is_stale",
     "promotion_questions",
     "promotion_scope_allowed",
     "rubric_from_config",
+    "statements_conflict",
 ]
