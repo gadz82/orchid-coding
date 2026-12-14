@@ -78,7 +78,7 @@ class CodingDecisionBody(BaseModel):
 def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
     """Build the ``/coding`` router around a configured coding facade."""
 
-    facade = _resolve_facade(config)
+    facade = _LazyFacade(config)
     router = APIRouter(prefix="/coding", tags=["coding"])
     owners: dict[str, str] = {}
 
@@ -305,10 +305,35 @@ def _decision_edits(body: CodingDecisionBody) -> tuple[SymbolEdit, ...]:
     )
 
 
+class _LazyFacade:
+    """Resolve the facade on first use so discovery can mount the router."""
+
+    def __init__(self, config: Any) -> None:
+        self._config = config
+        self._resolved: Any | None = None
+
+    def _resolve(self) -> Any:
+        if self._resolved is None:
+            try:
+                self._resolved = _resolve_facade(self._config)
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=f"coding facade is not configured: {exc}") from exc
+        return self._resolved
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+
 def _resolve_facade(config: Any) -> Any:
+    if isinstance(config, (str, bytes)) or hasattr(config, "__fspath__"):
+        from ..facade import OrchidCodingAgent
+
+        return OrchidCodingAgent.from_config_path(config)
     if hasattr(config, "submit") and hasattr(config, "status"):
         return config
     factory = getattr(config, "facade_factory", None)
+    if not callable(factory) and isinstance(config, Mapping):
+        factory = config.get("facade_factory")
     if callable(factory):
         facade = factory()
         if facade is not None and hasattr(facade, "submit"):
@@ -325,6 +350,13 @@ def _resolve_facade(config: Any) -> Any:
         if candidate is not None and hasattr(candidate, "submit"):
             return candidate
     if isinstance(config, Mapping):
+        coding = config.get("coding")
+        if isinstance(coding, (str, bytes)) or hasattr(coding, "__fspath__"):
+            from ..facade import OrchidCodingAgent
+
+            return OrchidCodingAgent.from_config_path(coding)
+        if coding is not None and hasattr(coding, "submit"):
+            return coding
         for name in ("facade", "agent", "coding_agent"):
             candidate = config.get(name)
             if candidate is not None and hasattr(candidate, "submit"):
