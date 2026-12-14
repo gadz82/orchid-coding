@@ -20,20 +20,26 @@ surface are adapters outside the package.
 | SQLite adapter | `store/sqlite.py`, `store/migrations/` | WAL, foreign keys, idempotent migrations and compare-and-set approvals. |
 | Workspace | `workspace/git.py` | Create, load, snapshot and dispose a git worktree; keep the branch. |
 | Edit IR | `edit/ir.py` | `SymbolAnchor`, `SymbolEdit`, `EditResult` and stable error codes. |
+| Tree-sitter backend | `edit/tree_sitter_editor.py` | Optional exact byte-span edits for Go/JS/TS/TSX/Rust; a missing grammar or unsupported literal falls back visibly to the text backend. |
 | Python backend | `edit/python_editor.py`, `edit/resolver.py`, `edit/splice.py` | `ast` resolution, byte/character offsets and re-indentation. |
 | Text backend | `edit/text_editor.py` | Universal line/occurrence editing for non-Python files. |
 | Registry | `edit/registry.py` | Extension-to-backend resolution and the v1 registration seam. |
 | Applier | `edit/applier.py` | Scope, symlink and content-hash checks; atomic write; backend dispatch. |
-| Repository map | `symbols/repo_map.py`, `symbols/cache.py` | Signature-only ranked map and a content-hash cache. |
+| Compatibility | `compat/agents_md.py`, `compat/skill_md.py`, `compat/context_write.py` | Scoped `AGENTS.md` instructions, body-free `SKILL.md` catalog/loader, and approved managed-block context writes. |
+| Skills | `skills/index.py`, `skills/activation.py` | Name/description index, lazy body activation, undeclared-command audit and activation journal. |
+| Repository map | `symbols/repo_map.py`, `symbols/cache.py` | Signature-only ranked map (optional tree-sitter spans) and a content-hash cache. |
 | Context | `context/assembler.py`, `context/budget.py` | Budgeted segments, untrusted delimiters and an honest manifest. |
 | Sandbox port | `sandbox/base.py` | `start`, `execute`, `dispose`, `container_options`. |
 | Docker adapter | `sandbox/docker.py`, `sandbox/policy.py` | Locked-down container, exec-form commands, timeout restart and orphan sweep. |
 | Host tools | `host/policy.py`, `host/executor.py` | Declared argv prefixes, SHA-256 pinning, env allowlist and audit rows. |
 | Quota | `quota/ledger.py`, `quota/counting.py`, `quota/policy.py` | Window ledger, usage counting and downgrade/stop policy. |
-| Roles | `agents/roles.py`, `agents/prompts.py` | Resolve the three roles and render deterministic JSON contracts. |
-| Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal and reconciliation. |
-| Report | `report/builder.py` | Deterministic Markdown, JSON summary, redaction and counters. |
-| CLI | `cli/app.py`, `cli/repl.py`, `cli/approvals.py` | Typer commands, ask/task REPL and inline approval editing. |
+| Roles | `agents/roles.py`, `agents/prompts.py`, `agents/reviewer.py` | Resolve planner/implementer/verifier and optional independent reviewer; render deterministic JSON contracts and reviewer prompt/parser. |
+| Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, and deterministic dedup/conflict/scope/provenance/expiry/stale gates. |
+| Code RAG | `rag/chunker.py` | Opt-in one-document-per-symbol chunker and tenant-scoped `OrchidVectorWriter`/`Reader` adapter with source-hash revalidation. |
+| Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal, reconciliation, idempotent feedback signals and live-session heartbeat/polling. |
+| HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads, capped diff, async submit and store-CAS approvals. |
+| Report | `report/builder.py` | Deterministic Markdown, JSON summary, redaction, review sections and v0/v1 counters. |
+| CLI | `cli/app.py`, `cli/repl.py`, `cli/approvals.py` | Typer commands (including `feedback`), ask/task REPL with background/live feedback and resumed-run pumping, and inline approval editing. |
 
 ## One run
 
@@ -45,20 +51,39 @@ surface are adapters outside the package.
    the created worktree unless `workspace.keep_worktree` keeps it.
 3. The planner receives the run request and returns the ordered task list. The session validates
    dependencies and the task ceiling, persists every task, and only then moves the run from
-   `planning` to `running`.
-4. For each task the orchestrator assembles a budgeted prompt, calls the implementer, applies every
-   edit through the applier, and runs the acceptance commands in the sandbox. A failed verification
-   feeds the failure back into the next attempt. The verifier step is the acceptance command, not a
-   model call; the `roles.verifier` binding is required for the v1 path but is not invoked in v0.
-5. A task commits, fails or pauses. A pause writes an approval, stores the partial diff and stops
+   `planning` to `running`. An async/live run also starts a heartbeat and durable feedback poller.
+4. For each task the orchestrator builds the repo map (tree-sitter line/signature parsing when the
+   extra/grammar is available, otherwise Python `ast`/text fallback) and assembles a budgeted
+   prompt. With `compat.read_agents_md`, the provider injects scoped `AGENTS.md` as untrusted
+   instructions; with `compat.read_skill_md`, the orchestrator composes the `SkillCatalog`
+   body-free name/description index into the same instructions segment (no bodies, no activation
+   rows). Activation remains an explicit `SkillCatalog.activate` call that loads one body lazily
+   and journals `coding_skill_activations`. The implementer emits symbol-anchored edits, the
+   applier writes them through the selected backend, and the acceptance commands run in the
+   sandbox. A failed verification or reviewer `request_changes` feeds the next attempt.
+5. When `roles.reviewer` is bound and `review.mode` selects the change, the reviewer sees the
+   untrusted applied diff, returns `approve` or `request_changes`, and records its model, decision,
+   rationale and retry count in the task payload/report/usage. Independence is validated at load.
+6. A task commits, fails or pauses. A pause writes an approval, stores the partial diff and stops
    the run without disposing the branch. The facade writes a report for the paused state.
-6. A resume re-attaches to the stored worktree, rebuilds the sandbox and orchestrator, and starts
+7. A resume re-attaches to the stored worktree, rebuilds the sandbox and orchestrator, and starts
    at the first uncommitted task. The approval decision is consumed by the store compare-and-set.
-7. A terminal outcome writes the carrier task payload (or the run-outcome decision for a zero-task
+   Unconsumed durable feedback rows without a `feedback_consumed` marker are queued for the first
+   role turn, from any facade/process.
+8. A terminal outcome writes the carrier task payload (or the run-outcome decision for a zero-task
    failure) before the run row. A crash between the two leaves the previous status; the next resume
    reconciles the plan, clears stale run payload and recomputes the worktree diff.
-8. The facade writes `~/.orchid/coding/reports/<run_id>.md`, records `report_path` on the run and
+9. The facade writes `~/.orchid/coding/reports/<run_id>.md`, records `report_path` on the run and
    returns it on `CodingRunResult`.
+
+Live feedback is a typed channel on the current run id: `send_feedback` validates/audits a redacted
+`feedback` decision with the active task id and queues text for the current task's next implementer
+or reviewer turn (`RunContext.feedback_take`). Sync `run()` has no live channel and refuses with
+`feedback_not_active`. In-process async runs queue directly; another process (CLI/Bloom) writes a
+durable decision row while the live session's heartbeat is fresh and its poller delivers it. A
+`feedback_consumed` marker prevents replay on resume; `CodingJobRunner` dedupes its channel and
+`coding.feedback.requested` signals with one canonical key→decision-id mapping. Feedback never
+starts a second run/worktree or a model call by itself.
 
 The run never merges the branch. It keeps the branch, removes the worktree unless
 `workspace.keep_worktree` is true, and reports the diff and head SHA.
@@ -76,14 +101,63 @@ tests. The approved shape is `.orchid/steering/examples/orchid_coding/coding_por
 | `TaskPlanner` / `TaskExecutor` | `CodingOrchestrator` | Fake planner/executor |
 | `Clock` | `SystemClock` | Controllable clock |
 | `BudgetCounter` | `QuotaBudgetCounter` over `QuotaLedger` | `NullBudgetCounter` |
-| `EditBackend` | Python and text backends | Stub backend registered for a test extension |
-| `InstructionsProvider` | Not shipped in v0 | Stub provider in the seam tests |
+| `EditBackend` | Python backend, optional tree-sitter backend (Go/JS/TS/TSX/Rust), universal text backend | Stub backend registered for a test extension |
+| `InstructionsProvider` | `AgentsMdProvider` and the composed body-free `SkillCatalog` index | Stub provider in the seam tests |
 | `SignalEmitter` | Host-provided (Bloom) | Recording emitter |
 | `RunResumer` | Facade-backed | Pause-manager fake |
 
 The `OrchidCodingStore` port imports only the standard library so a fake or an alternate adapter
 does not pull in `aiosqlite`. The SQLite schema is package-owned; the storage plugin runner is not
 imported.
+
+## Store migrations
+
+The SQLite adapter owns an ordered, idempotent migration list recorded in `_coding_migrations`:
+
+- **v001** — the v0 run/task/edit/approval/usage/context/symbol/host-tool/heartbeat/binding/
+  decision/session schema plus reserved activation and memory tables.
+- **v002** — additive skill-activation metadata (`task_id`, `source_path`, `body_sha256`,
+  `outcome`, `skipped_commands_json`) and memory-promotion columns (`kind`, `statement`,
+  `source_scope`, `proposed_scope`, `confidence`, `evidence_json`, `provenance_json`, `status`,
+  `expires_at`, `promoted_at`, `updated_at`) with indexes.
+- **v003** — additive `coding_runs.tenant_key` for durable HTTP/Bloom tenant ownership.
+
+A v0 (v001) database opens in place, upgrades to v003 and loads old rows unchanged; no row is
+rewritten. The v0 store tests remain green.
+
+## HTTP router
+
+`orchid_coding.api:build_router(config, get_auth)` is an optional FastAPI adapter discovered by
+`orchid-api` through the `orchid_api.routers` entry point (`coding`). `get_auth` is injected; the
+router never synthesizes a token and never imports `orchid_api`. Its facade resolution is lazy so
+discovery can mount it before a facade/config is available (requests return `503` when truly
+unconfigured). Routes: `POST /coding/runs` (async submit, 202, `Location`), `GET /coding/runs`,
+`GET /coding/runs/{id}` (status + pending approval), `GET /coding/runs/{id}/diff` (capped text),
+`POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and
+`POST /coding/runs/{id}/abort`. Every run read/decision is tenant-filtered by the durable
+`tenant_key`; missing or foreign runs return 404. `orchid-api` passes a request-shaped auth adapter
+that extracts `Authorization`/`x-auth-domain` and calls `get_auth_context`; missing/bad auth never
+returns 500.
+
+## Context writes and memory promotion
+
+Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without writing,
+then apply only with a matching high-risk `agents_md_write` approval bound to the run/path; the
+write is journaled as a `context_write` edit (counted separately in the report). Memory promotion
+is an explicit API over stdlib proposals: `PromotionProposal` requires evidence/provenance,
+`MemoryPromotionEvaluator` is the only model-calling step (`memory_promotion` decision point) and
+`MemoryGate` makes deterministic dedup/merge, conflict escalation, scope/approval, expiry and stale
+decisions; the store exposes memory CRUD and v002 columns. Neither feature captures ambient knowledge
+or makes hidden model calls.
+
+## Code RAG
+
+`rag/chunker.py` is opt-in via `coding.rag` (`enabled=false` by default, dedicated namespace and
+`top_k`). `chunk_symbols` emits one slice/document per symbol with `{path, qualname, kind, lineno}`
+metadata and the file SHA-256. `CodeRagIndex` upserts through the public `OrchidVectorWriter` and
+reads through `OrchidVectorReader` with `OrchidRAGScope`, stores tenant metadata/deterministic ids
+and re-hashes worktree files on retrieval, excluding stale/missing/escaping/cross-tenant documents.
+No vector plugin or background indexing is involved; the repo map stays the deterministic baseline.
 
 ## Store compare-and-set
 
@@ -103,7 +177,7 @@ The result is one of `decided`, `already_decided`, `conflict` or `not_found`:
 - a missing approval is `not_found`.
 
 `mark_resume_requested` is a second conditional update (`resume_requested_at IS NULL`) that
-prevents a resumer from announcing the same decision twice. An HTTP approval router in v1 is a new
+prevents a resumer from announcing the same decision twice. The v1 HTTP approval router is a new
 adapter over this contract, not a rewrite of the pause manager.
 
 ## Heartbeat and Bloom
@@ -154,10 +228,14 @@ invocations, decisions and the latest heartbeat. It renders:
 - usage by window/model/role, with downgrades named;
 - context manifests with segment tokens and omissions;
 - host tool invocations with argv, cwd, exit code and duration;
-- decisions with point, provider, outcome, model and fallback;
+- decisions with point, provider, outcome, model and fallback (including `feedback` and
+  `feedback_consumed`);
+- skill activations and memory rows with v1 lifecycle metadata;
+- reviews (model/decision/rationale/retry count) from task payloads;
 - counters for edits (`applied`, `stale`, `invalid`), calls per role, heartbeats, approval latency,
-  sandbox duration/timeouts, task durations, host executions, downgrades and the
-  framework-initiated-call gauge (expected 0).
+  sandbox duration/timeouts, task durations, host executions, downgrades, skill activations,
+  context writes, memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`,
+  `stale`) and the framework-initiated-call gauge (expected 0).
 
 Free text is redacted for common credential shapes before it reaches the Markdown or the JSON. The
 diff is capped at `DEFAULT_MAX_DIFF_CHARS` (200,000 characters) with a visible marker.
@@ -173,21 +251,22 @@ Counter limitations are deliberate and visible:
 - applied edits are the journal rows; stale and invalid edits are counted from failure decisions
   and terminal task payloads, because the journal only contains writes that succeeded.
 
-## v1 seams
+## v1 features and seams
 
-The v0 seams are tests, not dormant modules:
+The v0 seams remain tests and the v1 features plug into them additively:
 
-| Seam | Proof |
+| Area | Implementation |
 |---|---|
-| Instructions provider | A stub `InstructionsProvider` renders in the instructions segment; the assembler does not change. |
-| Edit backend | A stub backend registers for a new extension and receives the same `SymbolAnchor`/`SymbolEdit` values; the result reports the stub as the resolver. |
-| HTTP approvals | The store compare-and-set is idempotent for a stub adapter and refuses a different second decision. |
-| Memory promotion | `coding_memory` and `coding_skill_activations` exist empty; `coding_memory` has no evaluator and `facade.proposals()` returns `[]`. |
-| MCP stdio | Proven in the `orchid` library (P-021) without changing the v0 HTTP/SSE call sites. |
-
-`AGENTS.md`/`SKILL.md` reading, a tree-sitter backend, the HTTP approval router, the memory
-evaluator, the reviewer role and the MCP stdio transport are v1 work. The `compat` keys validate
-and are printed with a `v1` marker, but they are inert in v0.
+| Instructions | `compat.agents_md` (`AgentsMdProvider`) plugs into the assembler's `InstructionsProvider`; `compat.read_agents_md` gates it. Nearest `AGENTS.md` wins; ancestors are elided under the cap and content is untrusted-delimited. |
+| Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; explicit activation loads the body lazily, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
+| Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
+| Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
+| Memory promotion | `memory` proposals/evaluator/gates plus store CRUD and v002 columns; explicit API, no ambient capture, disabled by default. |
+| Live feedback | Facade/session/Bloom/CLI/REPL typed active-run channel, durable cross-process delivery, consumed markers and idempotent signals; sync `run()` refuses. |
+| Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; tenant scope and stale-source exclusion; no plugin change. |
+| HTTP approvals | `api.router` optional FastAPI router mounted by `orchid-api` discovery with injected auth, tenant ownership (v003), capped diffs and store-CAS approvals. |
+| MCP stdio | In the `orchid` library: additive declared `transport: stdio` with validation and typed errors; v0 HTTP/SSE configs and call sites unchanged. |
+| Compatibility | v0 YAML/store/CLI fixtures and the framework-initiated-call gauge are covered by `tests/test_v1_compatibility.py` and `tests/test_observability.py`. |
 
 ## Boundaries and invariants
 
