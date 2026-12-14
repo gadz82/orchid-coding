@@ -367,12 +367,12 @@ class OrchidCodingAgent:
 
     # ── Run entry points ──────────────────────────────────────────────────
 
-    async def run(self, spec: CodingTaskSpec) -> CodingRunResult:
+    async def run(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> CodingRunResult:
         """Execute one task synchronously in a new run."""
 
         await self._ensure_open()
         _require_spec(spec)
-        return await self._start_run(self._new_run_id(), spec, base_ref=None)
+        return await self._start_run(self._new_run_id(), spec, base_ref=None, tenant_key=tenant_key)
 
     async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult:
         """The Bloom ``RunStarter``: start the run described by a trigger payload.
@@ -383,9 +383,15 @@ class OrchidCodingAgent:
 
         await self._ensure_open()
         spec, run_id, base_ref = _parse_coding_input(coding_input)
-        return await self._start_run(run_id or self._new_run_id(), spec, base_ref=base_ref)
+        tenant_key = coding_input.get("tenant_key")
+        return await self._start_run(
+            run_id or self._new_run_id(),
+            spec,
+            base_ref=base_ref,
+            tenant_key=str(tenant_key) if tenant_key else None,
+        )
 
-    async def submit(self, spec: CodingTaskSpec) -> str:
+    async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""
 
         _require_spec(spec)
@@ -406,10 +412,11 @@ class OrchidCodingAgent:
                 "target_paths": list(spec.target_paths),
                 "constraints": list(spec.constraints),
                 "base_ref": self._config.workspace.base_ref,
+                **({"tenant_key": tenant_key} if tenant_key else {}),
             },
             source="coding",
             occurred_at=self._now(),
-            tenant_key="default",
+            tenant_key=tenant_key or "default",
             dedupe_key=f"coding:{run_id}",
         )
         try:
@@ -529,6 +536,7 @@ class OrchidCodingAgent:
         spec: CodingTaskSpec,
         *,
         base_ref: str | None,
+        tenant_key: str | None = None,
     ) -> CodingRunResult:
         existing = await self._store.get_run(run_id)
         if existing is not None:
@@ -557,6 +565,7 @@ class OrchidCodingAgent:
                 planner=orchestrator,
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
+                tenant_key=tenant_key,
             )
         except Exception as exc:
             try:
@@ -598,6 +607,7 @@ class OrchidCodingAgent:
                 planner=None,
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
+                tenant_key=run.tenant_key,
             )
             result = await session.resume(workspace=workspace, feedback=feedback)
         except Exception as exc:
@@ -645,6 +655,7 @@ class OrchidCodingAgent:
         planner: Any | None,
         budget: BudgetCounter,
         config_hash: str | None = None,
+        tenant_key: str | None = None,
     ) -> OrchidCodingRun:
         return OrchidCodingRun(
             run_id=run_id,
@@ -659,6 +670,7 @@ class OrchidCodingAgent:
             deadline_minutes=self._config.limits.deadline_minutes,
             cancel_poll_seconds=float(self._config.runtime.cancel_poll_seconds),
             config_hash=config_hash,
+            tenant_key=tenant_key,
         )
 
     def _build_orchestrator(self, sandbox: OrchidSandbox) -> CodingOrchestrator:

@@ -100,7 +100,7 @@ async def test_migrations_create_every_table_and_are_idempotent(store: OrchidSQL
         "coding_memory",
     }
     assert expected <= tables
-    assert versions == [("001",), ("002",)]
+    assert versions == [("001",), ("002",), ("003",)]
     assert skill_rows == 0
     assert memory_rows == 0
 
@@ -156,7 +156,53 @@ async def test_a_v001_database_is_upgraded_additively(tmp_path: Path) -> None:
         versions = connection.execute("SELECT version FROM _coding_migrations ORDER BY version").fetchall()
     finally:
         connection.close()
-    assert versions == [("001",), ("002",)]
+    assert versions == [("001",), ("002",), ("003",)]
+
+
+async def test_a_run_tenant_is_persisted_and_filtered(store: OrchidSQLiteCodingStore) -> None:
+    await store.create_run(make_run("tenant-run", tenant_key="tenant-a"))
+    await store.create_run(make_run("other-run", tenant_key="tenant-b"))
+
+    loaded = await store.get_run("tenant-run")
+    runs = await store.list_runs()
+
+    assert loaded is not None
+    assert loaded.tenant_key == "tenant-a"
+    assert {run.id: run.tenant_key for run in runs} == {
+        "tenant-run": "tenant-a",
+        "other-run": "tenant-b",
+    }
+
+
+async def test_a_database_at_002_gets_the_tenant_migration(tmp_path: Path) -> None:
+    path = tmp_path / "coding.db"
+    async with aiosqlite.connect(path) as connection:
+        await v001_initial.up(connection)
+        await connection.execute(
+            """CREATE TABLE _coding_migrations (
+                version TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                applied_at TEXT NOT NULL
+            )"""
+        )
+        await connection.executemany(
+            "INSERT INTO _coding_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+            [("001", "initial", NOW), ("002", "v1 metadata", NOW)],
+        )
+        await connection.commit()
+
+    store = OrchidSQLiteCodingStore(path)
+    await store.open()
+    try:
+        await store.create_run(make_run("run-after-002", tenant_key="t1"))
+        loaded = await store.get_run("run-after-002")
+        columns = await _columns(store, "coding_runs")
+    finally:
+        await store.close()
+
+    assert loaded is not None
+    assert loaded.tenant_key == "t1"
+    assert "tenant_key" in columns
 
 
 async def test_database_uses_wal(store: OrchidSQLiteCodingStore) -> None:
@@ -852,3 +898,12 @@ async def test_open_is_idempotent(store: OrchidSQLiteCodingStore) -> None:
     await store.open()
     await store.create_run(make_run())
     assert (await store.get_run("run-1")) is not None
+
+
+async def _columns(store: OrchidSQLiteCodingStore, table: str) -> set[str]:
+    connection = await aiosqlite.connect(store.path)
+    try:
+        cursor = await connection.execute(f"PRAGMA table_info({table})")
+        return {row[1] for row in await cursor.fetchall()}
+    finally:
+        await connection.close()

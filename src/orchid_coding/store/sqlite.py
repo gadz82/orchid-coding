@@ -56,6 +56,7 @@ _RUN_COLUMNS = {
     "head_sha",
     "branch",
     "config_hash",
+    "tenant_key",
     "report_path",
     "started_at",
     "finished_at",
@@ -119,6 +120,13 @@ def _load_json(value: str | None, default: Any) -> Any:
     return json.loads(value)
 
 
+def _row_optional(row: Any, name: str) -> Any:
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return None
+
+
 def _run_from_row(row: Any) -> CodingRun:
     return CodingRun(
         id=row["id"],
@@ -130,6 +138,7 @@ def _run_from_row(row: Any) -> CodingRun:
         head_sha=row["head_sha"],
         branch=row["branch"],
         config_hash=row["config_hash"],
+        tenant_key=_row_optional(row, "tenant_key"),
         report_path=row["report_path"],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
@@ -477,9 +486,9 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             """
             INSERT INTO coding_runs (
                 id, goal, status, workspace_path, base_ref, base_sha, head_sha,
-                branch, config_hash, report_path, started_at, finished_at,
+                branch, config_hash, tenant_key, report_path, started_at, finished_at,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run.id,
@@ -491,6 +500,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 run.head_sha,
                 run.branch,
                 run.config_hash,
+                run.tenant_key,
                 run.report_path,
                 run.started_at,
                 run.finished_at,
