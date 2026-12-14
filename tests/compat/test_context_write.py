@@ -345,6 +345,48 @@ def test_a_symlinked_context_file_is_refused(tmp_path: Path) -> None:
     assert outside.read_text(encoding="utf-8") == "outside content"
 
 
+def test_a_normalized_relative_path_is_accepted(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "sub").mkdir()
+
+    proposal = _plan(root, path="sub/../AGENTS.md")
+
+    assert proposal.path == "AGENTS.md"
+    assert "managed" in proposal.after
+
+
+@pytest.mark.asyncio
+async def test_pending_restores_the_approval_path(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        run = await store.create_run(_run())
+        proposal = _plan(root)
+        manager = PauseManager(store, clock=FixedClock())
+        outcome = await manager.pause(
+            run,
+            CodingApprovalRequest(
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                kind="agents_md_write",
+                summary="write AGENTS.md",
+                diff=proposal.diff,
+                risk="high",
+                path="AGENTS.md",
+            ),
+        )
+        pending = await manager.pending(RUN_ID)
+    finally:
+        await store.close()
+
+    assert outcome.approval is not None
+    assert pending is not None
+    assert pending.path == "AGENTS.md"
+
+
 def test_targets_outside_the_repository_or_reserved_directories_are_refused(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()

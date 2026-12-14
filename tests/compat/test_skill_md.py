@@ -228,6 +228,45 @@ def test_reserved_skill_paths_are_refused(tmp_path: Path) -> None:
         discover_skills(root, [".knowledge/skills"], max_body_bytes=10_000)
 
 
+def test_a_relative_skill_symlink_cannot_escape_the_repository(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    _skill(tmp_path, "external", name="external", body="SECRET EXTERNAL BODY")
+    (root / "skills").symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="escapes repository"):
+        discover_skills(root, ["skills"], max_body_bytes=10_000)
+
+
+def test_a_nested_skill_symlink_cannot_escape_the_repository(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    skills = root / "skills"
+    skills.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    _skill(tmp_path, "external", name="external", body="SECRET EXTERNAL BODY")
+    (skills / "vendor").symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="resolves outside"):
+        discover_skills(root, ["skills"], max_body_bytes=10_000)
+
+
+def test_an_explicit_absolute_skill_path_still_works(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    _skill(tmp_path, "external", name="external", body="EXTERNAL BODY")
+
+    skills, issues = discover_skills(root, [str(external)], max_body_bytes=10_000)
+
+    assert issues == ()
+    assert [skill.name for skill in skills] == ["external"]
+
+
 def test_resource_traversal_is_refused(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()

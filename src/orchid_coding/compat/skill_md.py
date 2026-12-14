@@ -255,23 +255,32 @@ def _resources(value: Any, source: Path) -> tuple[str, ...]:
 
 def _candidate_files(root: Path, paths: Sequence[str]) -> tuple[Path, ...]:
     candidates: set[Path] = set()
+    relative_candidates: set[Path] = set()
     for raw in paths:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError("skill paths must be non-empty strings")
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = root / path
-        path = path.resolve()
+        declared = Path(raw).expanduser()
+        explicit_absolute = declared.is_absolute()
+        lexical = declared if explicit_absolute else root / declared
+        path = lexical.resolve()
         if path.is_relative_to(root):
             relative = path.relative_to(root)
             if any(part in {".orchid", ".knowledge"} for part in relative.parts):
                 raise ValueError(f"skill path {raw!r} is inside a reserved directory")
+        elif not explicit_absolute:
+            raise ValueError(f"relative skill path {raw!r} escapes repository {root}")
+        discovered: list[Path] = []
         if path.is_file():
-            candidates.add(path)
-            continue
-        if path.is_dir():
-            candidates.update(path.glob("SKILL.md"))
-            candidates.update(path.glob("*/SKILL.md"))
+            discovered.append(path)
+        elif path.is_dir():
+            discovered.extend(path.glob("SKILL.md"))
+            discovered.extend(path.glob("*/SKILL.md"))
+        candidates.update(discovered)
+        if not explicit_absolute:
+            relative_candidates.update(discovered)
+    for candidate in relative_candidates:
+        if not candidate.resolve().is_relative_to(root):
+            raise ValueError(f"skill path {candidate} resolves outside repository {root}")
     return tuple(sorted(candidates, key=lambda item: item.as_posix()))
 
 

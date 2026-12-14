@@ -113,6 +113,7 @@ def plan_context_write(
     )
 
 
+# ORCHID-MEM: 01a27437-3fef-7b53-a6c4-77b5f9057ef4 — Managed-block context writes: dry-run diff, high-risk approval and a separate context-edit journal.
 async def apply_context_write(
     proposal: ContextWriteProposal,
     *,
@@ -179,7 +180,7 @@ async def apply_context_write(
 
 def _resolve_target(root: Path, path: str | Path) -> tuple[Path, str]:
     candidate = Path(path)
-    lexical = candidate if candidate.is_absolute() else root / candidate
+    lexical = Path(os.path.abspath(candidate if candidate.is_absolute() else root / candidate))
     try:
         resolved = lexical.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
@@ -236,6 +237,8 @@ def _unified_diff(relative: str, before: str, after: str) -> str:
 
 
 def _read_text(path: Path) -> str:
+    if path.exists() and not path.is_file():
+        raise ContextWriteError(f"{path.name} is not a regular file", code="context_write_invalid")
     try:
         raw = path.read_bytes() if path.exists() else b""
     except OSError as exc:
@@ -263,6 +266,15 @@ def _write_atomic(path: Path, text: str, relative: str) -> None:
             os.fsync(handle.fileno())
         os.chmod(temporary, mode)
         os.replace(temporary, path)
+        try:
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            # A directory fsync is a durability bonus; the replace already happened.
+            pass
     except OSError as exc:
         raise ContextWriteError(f"{relative} could not be replaced atomically: {exc}") from exc
     finally:
