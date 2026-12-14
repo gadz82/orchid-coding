@@ -412,6 +412,7 @@ class OrchidCodingAgent:
                 "target_paths": list(spec.target_paths),
                 "constraints": list(spec.constraints),
                 "base_ref": self._config.workspace.base_ref,
+                "tenant_key": tenant_key or "default",
             },
             source="coding",
             occurred_at=self._now(),
