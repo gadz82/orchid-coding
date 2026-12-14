@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from orchid_coding.compat.skill_md import OrchidSkill
+from orchid_coding.compat.skill_md import OrchidSkill, SkillIndex
 from orchid_coding.config.schema import CompatConfig
 from orchid_coding.report import ReportBuilder
 from orchid_coding.skills import (
@@ -271,6 +271,35 @@ async def test_the_catalog_carries_the_workspace_management_flag(tmp_path: Path)
 
     assert catalog.allow_workspace_management is True
     assert activation.outcome == "activated"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_activation_is_journalled_but_not_counted(tmp_path: Path) -> None:
+    skill = OrchidSkill(
+        name="manager",
+        description="Writes the worktree",
+        body="Manage files.",
+        source=Path("/repo/skills/manager/SKILL.md"),
+        manages_workspace=True,
+    )
+    catalog = SkillCatalog(
+        skills=(skill,),
+        index=SkillIndex.from_skills([skill]),
+        allow_workspace_management=False,
+    )
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        await store.create_run(_run())
+        activation = await catalog.activate("manager", store=store, run_id=RUN_ID, task_id=TASK_ID)
+        rows = await store.list_skill_activations(RUN_ID)
+        report = await ReportBuilder(clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=UTC)).build(store, RUN_ID)
+    finally:
+        await store.close()
+
+    assert activation.outcome == "refused"
+    assert [row.outcome for row in rows] == ["refused"]
+    assert report.counters.skills_activated == 0
 
 
 def test_the_catalog_index_never_contains_a_body(tmp_path: Path) -> None:
