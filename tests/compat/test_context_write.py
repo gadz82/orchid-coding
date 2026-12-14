@@ -331,6 +331,18 @@ async def test_a_repository_planted_symlink_cannot_redirect_the_write(tmp_path: 
     assert (root / "AGENTS.md").is_symlink() is False
 
 
+def test_a_symlink_component_is_refused_even_with_a_parent_escape(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "sub").mkdir()
+    (root / "link").symlink_to(root / "sub", target_is_directory=True)
+
+    with pytest.raises(ContextWriteError) as caught:
+        _plan(root, path="link/../AGENTS.md")
+
+    assert caught.value.code == "context_write_out_of_scope"
+
+
 def test_a_symlinked_context_file_is_refused(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()

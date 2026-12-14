@@ -279,8 +279,12 @@ def _candidate_files(root: Path, paths: Sequence[str]) -> tuple[Path, ...]:
         if not explicit_absolute:
             relative_candidates.update(discovered)
     for candidate in relative_candidates:
-        if not candidate.resolve().is_relative_to(root):
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
             raise ValueError(f"skill path {candidate} resolves outside repository {root}")
+        relative = resolved.relative_to(root)
+        if any(part in {".orchid", ".knowledge"} for part in relative.parts):
+            raise ValueError(f"skill path {candidate} resolves inside a reserved directory")
     return tuple(sorted(candidates, key=lambda item: item.as_posix()))
 
 

@@ -180,6 +180,11 @@ async def apply_context_write(
 
 def _resolve_target(root: Path, path: str | Path) -> tuple[Path, str]:
     candidate = Path(path)
+    if _has_symlink_component(root, candidate):
+        raise ContextWriteError(
+            f"{candidate} traverses a symlink; refusing to write through it",
+            code="context_write_out_of_scope",
+        )
     lexical = Path(os.path.abspath(candidate if candidate.is_absolute() else root / candidate))
     try:
         resolved = lexical.resolve(strict=False)
@@ -202,6 +207,30 @@ def _resolve_target(root: Path, path: str | Path) -> tuple[Path, str]:
     if resolved.exists() and not resolved.is_file():
         raise ContextWriteError(f"{resolved.name} is not a regular file", code="context_write_invalid")
     return resolved, relative.as_posix()
+
+
+def _has_symlink_component(root: Path, candidate: Path) -> bool:
+    if candidate.is_absolute():
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            return False
+    else:
+        relative = candidate
+    current = root
+    for part in relative.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _replace_or_append(before: str, content: str) -> str:

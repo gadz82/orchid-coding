@@ -254,6 +254,18 @@ def test_a_nested_skill_symlink_cannot_escape_the_repository(tmp_path: Path) -> 
         discover_skills(root, ["skills"], max_body_bytes=10_000)
 
 
+@pytest.mark.parametrize("reserved", [".knowledge", ".orchid"])
+def test_a_nested_symlink_into_a_reserved_directory_is_refused(tmp_path: Path, reserved: str) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    _skill(root, reserved, name="reserved", body="SECRET RESERVED BODY")
+    (root / "skills").mkdir()
+    (root / "skills" / "kb").symlink_to(root / reserved, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="reserved directory"):
+        discover_skills(root, ["skills"], max_body_bytes=10_000)
+
+
 def test_an_explicit_absolute_skill_path_still_works(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
