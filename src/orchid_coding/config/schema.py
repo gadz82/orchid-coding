@@ -3,8 +3,8 @@
 Every model forbids unknown keys. The error message names the rejected key and
 the accepted shape, so a typo fails before a run starts. ``compat`` keys are
 accepted and printed; individual fields become active as their feature ships.
-``memory`` and top-level ``decisions`` bindings are v1 contracts and are rejected
-until their schemas ship.
+The optional ``memory`` block carries promotion policy; top-level ``decisions``
+bindings stay in the framework configuration.
 
 ``quota.models`` is keyed by model id, not by role: a model shared by several
 roles appears once, and the loader checks every role agent's resolved primary

@@ -56,8 +56,35 @@ def test_statement_kind_scope_and_confidence_are_validated() -> None:
 def test_evidence_kind_and_empty_values_are_validated() -> None:
     with pytest.raises(ProposalError, match="evidence kind"):
         EvidenceRef("guess", "x")
+    with pytest.raises(ProposalError, match="evidence kind"):
+        EvidenceRef(["path"], "x")  # type: ignore[arg-type]
     with pytest.raises(ProposalError, match="non-empty"):
         EvidenceRef("path", " ")
+
+
+def test_malformed_kinds_are_typed_errors_not_type_error() -> None:
+    with pytest.raises(ProposalError, match="proposal kind"):
+        PromotionProposal.from_dict(
+            {
+                "kind": ["convention"],
+                "statement": "x",
+                "evidence": [{"kind": "path", "value": "Makefile"}],
+                "source_scope": "run",
+                "proposed_scope": "tenant",
+                "confidence": 0.5,
+            }
+        )
+    with pytest.raises(ProposalError, match="evidence kind"):
+        PromotionProposal.from_dict(
+            {
+                "kind": "convention",
+                "statement": "x",
+                "evidence": [{"kind": ["path"], "value": "Makefile"}],
+                "source_scope": "run",
+                "proposed_scope": "tenant",
+                "confidence": 0.5,
+            }
+        )
 
 
 def test_a_scope_ceiling_is_ordered_run_tenant_global() -> None:

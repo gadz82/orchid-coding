@@ -40,7 +40,7 @@ _SCORE_RUBRIC = (
 class MemoryEvaluationError(RuntimeError):
     """The promotion decision point returned no usable answer."""
 
-    code: ClassVar[str] = "memory_promotion_invalid"
+    code: ClassVar[str] = "promotion_invalid"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +62,13 @@ class PromotionRubric:
             evidence_strength=config.evidence_strength,
             cost_of_being_wrong=config.cost_of_being_wrong,
         )
+
+    def __post_init__(self) -> None:
+        total = (
+            self.durability + self.generality + self.non_obviousness + self.evidence_strength + self.cost_of_being_wrong
+        )
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"promotion rubric weights must sum to 1.0 (got {total:.6f})")
 
     def as_dict(self) -> dict[str, float]:
         return {
@@ -165,9 +172,10 @@ def _score(answer: OrchidDecisionAnswer) -> float:
     if isinstance(answer.value, bool) or not isinstance(answer.value, (int, float)):
         raise MemoryEvaluationError("memory_promotion answer must be numeric")
     value = float(answer.value)
-    if not 0.0 <= value <= 1.0:
-        raise MemoryEvaluationError("memory_promotion score must be within [0, 1]")
-    return value
+    upper = float(len(_SCORE_RUBRIC) - 1)
+    if not 0.0 <= value <= upper:
+        raise MemoryEvaluationError(f"memory_promotion score index must be within [0, {upper:g}]")
+    return value / upper
 
 
 def _scope(answer: OrchidDecisionAnswer) -> PromotionScope:

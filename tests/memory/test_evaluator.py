@@ -12,6 +12,7 @@ from orchid_ai.core.decision import (
     OrchidDecisionResult,
     OrchidDecisionState,
 )
+from orchid_ai.decision import StubDecisionModel
 
 from orchid_coding.config.schema import CodingConfig, MemoryConfig, PromotionConfig, PromotionRubricConfig
 from orchid_coding.memory.evaluator import (
@@ -57,7 +58,7 @@ def _proposal() -> PromotionProposal:
 
 def _result(
     *,
-    score: float = 0.84,
+    score: float = 3.0,
     scope: str = "tenant",
     refusal: str | None = None,
 ) -> OrchidDecisionResult:
@@ -96,14 +97,15 @@ async def test_evaluation_returns_score_scope_rationale_and_usage() -> None:
 
     evaluation = await evaluator.evaluate(_proposal())
 
-    assert evaluation.score == pytest.approx(0.84)
+    assert evaluation.score == pytest.approx(0.75)
     assert evaluation.scope == "tenant"
     assert "evidence=1" in evaluation.rationale
     assert evaluation.model == "bulk-model"
     assert evaluation.provider == "fake"
     assert evaluation.usage == {"calls": 1, "prompt_tokens": 12}
     assert evaluation.latency_ms == 3
-    assert evaluation.meets_threshold(0.8) is True
+    assert evaluation.meets_threshold(0.7) is True
+    assert evaluation.meets_threshold(0.8) is False
 
 
 @pytest.mark.asyncio
@@ -123,11 +125,26 @@ async def test_the_decision_state_contains_the_proposal_and_rubric() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "result", [_result(score=1.5), _result(scope="planet"), _result(refusal="not enough evidence")]
+    "result", [_result(score=5.0), _result(scope="planet"), _result(refusal="not enough evidence")]
 )
 async def test_unusable_decision_answers_are_typed_errors(result: OrchidDecisionResult) -> None:
     with pytest.raises(MemoryEvaluationError):
         await MemoryPromotionEvaluator(FakeDecisionModel(result)).evaluate(_proposal())
+
+
+@pytest.mark.asyncio
+async def test_a_stub_provider_score_index_normalises() -> None:
+    model = StubDecisionModel(
+        answers={
+            "memory_promotion": {"score": 3.0},
+            "promotion_scope": {"choice": "tenant"},
+        }
+    )
+
+    evaluation = await MemoryPromotionEvaluator(model).evaluate(_proposal())
+
+    assert evaluation.score == pytest.approx(0.75)
+    assert evaluation.scope == "tenant"
 
 
 @pytest.mark.asyncio
@@ -167,6 +184,8 @@ def test_memory_config_is_optional_and_strict() -> None:
 def test_rubric_weights_must_sum_to_one() -> None:
     with pytest.raises(ValueError, match="sum to 1.0"):
         PromotionRubricConfig(durability=0.5, generality=0.5, non_obviousness=0.5)
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        PromotionRubric(durability=0.5, generality=0.5, non_obviousness=0.5)
 
 
 @pytest.mark.parametrize("field", ["auto_approve_confidence", "dedup_threshold"])

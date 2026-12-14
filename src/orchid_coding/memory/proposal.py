@@ -45,7 +45,7 @@ class EvidenceRef:
     run_id: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in _EVIDENCE_KINDS:
+        if not isinstance(self.kind, str) or self.kind not in _EVIDENCE_KINDS:
             raise ProposalError(f"unknown evidence kind {self.kind!r}; accepted: {', '.join(sorted(_EVIDENCE_KINDS))}")
         if not isinstance(self.value, str) or not self.value.strip():
             raise ProposalError("evidence value must be a non-empty string")
@@ -69,7 +69,7 @@ class PromotionProposal:
     confidence: float
 
     def __post_init__(self) -> None:
-        if self.kind not in _KINDS:
+        if not isinstance(self.kind, str) or self.kind not in _KINDS:
             raise ProposalError(f"unknown proposal kind {self.kind!r}; accepted: {', '.join(sorted(_KINDS))}")
         if not isinstance(self.statement, str) or not self.statement.strip():
             raise ProposalError("proposal statement must be a non-empty string")
@@ -88,6 +88,7 @@ class PromotionProposal:
         if not math.isfinite(value) or not 0.0 <= value <= 1.0:
             raise ProposalError("proposal confidence must be finite and within [0, 1]")
         object.__setattr__(self, "evidence", evidence)
+        object.__setattr__(self, "confidence", value)
 
     def as_dict(self) -> dict[str, Any]:
         return {
