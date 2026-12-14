@@ -32,6 +32,7 @@ __all__ = [
     "QuotaConfig",
     "QuotaModelConfig",
     "QuotaRole",
+    "ReviewConfig",
     "RoleConfig",
     "RolesConfig",
     "RuntimeConfig",
@@ -135,6 +136,13 @@ class RolesConfig(StrictModel):
     planner: RoleConfig
     implementer: RoleConfig
     verifier: RoleConfig
+    reviewer: RoleConfig | None = None
+
+
+class ReviewConfig(StrictModel):
+    """Reviewer cost policy; the reviewer role is optional for v0 configs."""
+
+    mode: Literal["off", "always", "risky", "sample"] = "always"
 
 
 class LimitsConfig(StrictModel):
@@ -401,6 +409,7 @@ class CodingConfig(StrictModel):
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     target: TargetConfig = Field(default_factory=TargetConfig)
     roles: RolesConfig | None = None
+    review: ReviewConfig = Field(default_factory=ReviewConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
@@ -415,7 +424,7 @@ class CodingConfig(StrictModel):
     def _enabled_requires_roles(self) -> CodingConfig:
         if self.enabled and self.roles is None:
             raise ValueError(
-                "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier"
+                "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
             )
         return self
 

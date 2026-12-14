@@ -30,6 +30,7 @@ __all__ = [
 ]
 
 _ROLE_NAMES: tuple[str, ...] = ("planner", "implementer", "verifier")
+_OPTIONAL_ROLE_NAMES: tuple[str, ...] = ("reviewer",)
 _HIGH_FREQUENCY_ROLES: frozenset[str] = frozenset({"planner", "implementer"})
 _SCARCE_TIERS: frozenset[str] = frozenset({"review", "escalation"})
 
@@ -125,8 +126,10 @@ def validate_quota_policy(
     if not quota.windows:
         raise QuotaPolicyError("coding.quota.windows must declare at least one window")
     routes: dict[str, QuotaRoute] = {}
-    for role in _ROLE_NAMES:
+    for role in (*_ROLE_NAMES, *_OPTIONAL_ROLE_NAMES):
         if role not in role_models:
+            if role in _OPTIONAL_ROLE_NAMES:
+                continue
             raise QuotaPolicyError(f"coding.roles.{role} is not resolved")
         primary, fallback = role_models[role]
         if not primary or not primary.strip():

@@ -672,6 +672,7 @@ class OrchidCodingAgent:
             context_config=self._config.context,
             target_config=self._config.target,
             compat_config=self._config.compat,
+            review_config=self._config.review,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 
