@@ -326,6 +326,33 @@ async def test_memory_status_and_counter_are_visible() -> None:
 
 
 @pytest.mark.asyncio
+async def test_memory_lifecycle_counters_cover_every_status() -> None:
+    statuses = ("proposed", "merged", "conflicted", "active", "rejected", "stale")
+    store = make_store(
+        memory=tuple(
+            CodingMemory(
+                id=f"memory-{status}",
+                scope="tenant",
+                statement=f"{status} statement",
+                created_at=NOW,
+                status=status,
+            )
+            for status in statuses
+        )
+    )
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert report.counters.memory_proposed == 1
+    assert report.counters.memory_merged == 1
+    assert report.counters.memory_conflicted == 1
+    assert report.counters.memory_promoted == 1
+    assert report.counters.memory_rejected == 1
+    assert report.counters.memory_stale == 1
+    assert "memory proposed: 1" in report.markdown
+
+
+@pytest.mark.asyncio
 async def test_the_json_summary_is_machine_readable() -> None:
     report = await ReportBuilder(clock=fixed_clock).build(make_store(), RUN_ID)
     summary = json.loads(report.to_json())

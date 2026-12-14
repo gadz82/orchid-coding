@@ -8,6 +8,7 @@ demotion are deterministic policy that the caller can test and audit.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -28,8 +29,24 @@ __all__ = [
 ]
 
 MemoryAction = Literal["promote", "merge", "escalate", "reject"]
-_NEGATIONS = frozenset({"not", "never", "no", "cannot", "cant", "dont", "doesnt", "isnt", "without"})
-_WORD = re.compile(r"[a-z0-9_]+")
+_NEGATIONS = frozenset(
+    {
+        "not",
+        "never",
+        "no",
+        "cannot",
+        "can't",
+        "cant",
+        "don't",
+        "dont",
+        "doesn't",
+        "doesnt",
+        "isn't",
+        "isnt",
+        "without",
+    }
+)
+_WORD = re.compile(r"[a-z0-9_']+")
 
 
 class MemoryGateError(RuntimeError):
@@ -78,11 +95,21 @@ class MemoryGate:
         for item in active:
             if _normalise(item.statement) == normalized:
                 merged = tuple(_unique_evidence((*item_evidence(item), *proposal.evidence)))
+                now_value = now or self._clock()
                 return MemoryDecision(
                     "merge",
                     f"exact duplicate of {item.id}; evidence merged",
                     requires_human=proposal.proposed_scope == "global",
-                    item=replace(item, evidence=tuple(entry.as_dict() for entry in merged)),
+                    item=replace(
+                        item,
+                        evidence=tuple(entry.as_dict() for entry in merged),
+                        provenance=tuple(
+                            dict.fromkeys(
+                                (*item.provenance, *(entry.run_id for entry in proposal.evidence if entry.run_id))
+                            )
+                        ),
+                        updated_at=now_value.astimezone(UTC).isoformat(),
+                    ),
                     merged_into=item.id,
                     evidence=merged,
                 )
@@ -99,11 +126,12 @@ class MemoryGate:
             proposal.proposed_scope == "tenant" and proposal.confidence < self._config.auto_approve_confidence
         )
         expires_at = _expires_at(now or self._clock(), self._config.expiry_days)
+        now_value = (now or self._clock()).astimezone(UTC)
         item = CodingMemory(
-            id="",
+            id=uuid.uuid4().hex,
             scope=proposal.proposed_scope,
             statement=proposal.statement,
-            created_at="",
+            created_at=now_value.isoformat(),
             kind=proposal.kind,
             source_scope=proposal.source_scope,
             proposed_scope=proposal.proposed_scope,
@@ -112,7 +140,8 @@ class MemoryGate:
             provenance=tuple(entry.run_id for entry in proposal.evidence if entry.run_id is not None),
             status="proposed" if requires_human else "active",
             expires_at=expires_at,
-            promoted_at=None if requires_human else (now or self._clock()).astimezone(UTC).isoformat(),
+            promoted_at=None if requires_human else now_value.isoformat(),
+            updated_at=now_value.isoformat(),
         )
         return MemoryDecision(
             "escalate" if requires_human else "promote",
@@ -128,6 +157,7 @@ def is_stale(
     *,
     now: datetime,
     path_exists: Callable[[str], bool] | None = None,
+    symbol_exists: Callable[[str], bool] | None = None,
 ) -> bool:
     """An expired or missing-evidence item is stale and must leave prompts."""
 
@@ -148,6 +178,12 @@ def is_stale(
                 value = evidence.get("value")
                 if isinstance(value, str) and not path_exists(value):
                     return True
+    if symbol_exists is not None:
+        for evidence in item.evidence:
+            if isinstance(evidence, dict) and evidence.get("kind") == "symbol":
+                value = evidence.get("value")
+                if isinstance(value, str) and not symbol_exists(value):
+                    return True
     return False
 
 
@@ -156,12 +192,13 @@ def demote_if_stale(
     *,
     now: datetime,
     path_exists: Callable[[str], bool] | None = None,
+    symbol_exists: Callable[[str], bool] | None = None,
 ) -> CodingMemory | None:
     """Return the stale row to persist, or ``None`` when the item is healthy."""
 
-    if not is_stale(item, now=now, path_exists=path_exists):
+    if not is_stale(item, now=now, path_exists=path_exists, symbol_exists=symbol_exists):
         return None
-    return replace(item, status="stale")
+    return replace(item, status="stale", updated_at=now.astimezone(UTC).isoformat())
 
 
 def statements_conflict(left: str, right: str) -> bool:
@@ -171,8 +208,12 @@ def statements_conflict(left: str, right: str) -> bool:
     the heuristic intentionally errs toward human escalation, never auto-merge.
     """
 
-    left_tokens = {token for token in _WORD.findall(left.lower()) if len(token) > 2}
-    right_tokens = {token for token in _WORD.findall(right.lower()) if len(token) > 2}
+    left_tokens = {
+        token for token in _WORD.findall(left.lower().replace("’", "'")) if len(token) > 2 or token in _NEGATIONS
+    }
+    right_tokens = {
+        token for token in _WORD.findall(right.lower().replace("’", "'")) if len(token) > 2 or token in _NEGATIONS
+    }
     shared = left_tokens & right_tokens
     if len(shared) < 2:
         return False
@@ -208,7 +249,8 @@ def _unique_evidence(evidence: Iterable[EvidenceRef]) -> tuple[EvidenceRef, ...]
 
 
 def _normalise(statement: str) -> str:
-    return " ".join(_WORD.findall(statement.lower()))
+    normalized = " ".join(_WORD.findall(statement.lower()))
+    return normalized or statement.casefold().strip()
 
 
 def _expires_at(now: datetime, days: int) -> str:

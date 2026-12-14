@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import aiosqlite
 import pytest
 
@@ -39,6 +41,12 @@ async def test_recording_and_updating_a_memory_item(tmp_path) -> None:
     await store.open()
     try:
         await store.record_memory(_item())
+        await store.record_memory(
+            replace(
+                _item(),
+                evidence=({"kind": "command", "value": "make test", "run_id": "run-1"},),
+            )
+        )
         loaded = await store.get_memory("memory-1")
         updated = await store.update_memory(
             "memory-1",
@@ -52,7 +60,7 @@ async def test_recording_and_updating_a_memory_item(tmp_path) -> None:
 
     assert loaded is not None
     assert loaded.statement.startswith("The repository builds")
-    assert loaded.evidence[0]["value"] == "Makefile"
+    assert loaded.evidence[0]["value"] == "make test"
     assert updated.status == "stale"
     assert updated.statement == "The repository builds with make."
     assert updated.updated_at == "2026-12-15T10:00:00+00:00"
@@ -108,6 +116,12 @@ async def test_the_redacting_store_redacts_memory_text_before_persistence(tmp_pa
                 statement=f"remember the token {SECRET}",
                 evidence=({"kind": "command", "value": f"deploy --token={SECRET}", "run_id": "run-1"},),
             )
+        )
+        await store.update_memory(
+            "memory-1",
+            at=NOW,
+            statement=f"updated token {SECRET}",
+            evidence=({"kind": "command", "value": f"test --token={SECRET}", "run_id": "run-1"},),
         )
         loaded = await store.get_memory("memory-1")
     finally:

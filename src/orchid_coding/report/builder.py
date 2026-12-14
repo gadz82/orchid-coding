@@ -95,7 +95,10 @@ class RunCounters:
     skills_activated: int = 0
     context_writes: int = 0
     memory_proposed: int = 0
+    memory_merged: int = 0
+    memory_conflicted: int = 0
     memory_promoted: int = 0
+    memory_rejected: int = 0
     memory_stale: int = 0
 
     def as_dict(self) -> dict[str, Any]:
@@ -117,7 +120,10 @@ class RunCounters:
             "skills_activated": self.skills_activated,
             "context_writes": self.context_writes,
             "memory_proposed": self.memory_proposed,
+            "memory_merged": self.memory_merged,
+            "memory_conflicted": self.memory_conflicted,
             "memory_promoted": self.memory_promoted,
+            "memory_rejected": self.memory_rejected,
             "memory_stale": self.memory_stale,
         }
 
@@ -537,6 +543,12 @@ def _markdown(
             f"- downgrades: {counters.downgrades}",
             f"- skill activations: {counters.skills_activated}",
             f"- context writes: {counters.context_writes}",
+            f"- memory proposed: {counters.memory_proposed}",
+            f"- memory merged: {counters.memory_merged}",
+            f"- memory conflicted: {counters.memory_conflicted}",
+            f"- memory promoted: {counters.memory_promoted}",
+            f"- memory rejected: {counters.memory_rejected}",
+            f"- memory stale: {counters.memory_stale}",
         ]
     )
 
@@ -780,7 +792,10 @@ def _counters(data: _ReportData) -> RunCounters:
         skills_activated=sum(1 for activation in data.activations if activation.outcome != "refused"),
         context_writes=sum(1 for edit in data.edits if edit.op == "context_write"),
         memory_proposed=sum(1 for item in data.memory if item.status == "proposed"),
+        memory_merged=sum(1 for item in data.memory if item.status == "merged"),
+        memory_conflicted=sum(1 for item in data.memory if item.status == "conflicted"),
         memory_promoted=sum(1 for item in data.memory if item.status == "active"),
+        memory_rejected=sum(1 for item in data.memory if item.status == "rejected"),
         memory_stale=sum(1 for item in data.memory if item.status == "stale"),
     )
 

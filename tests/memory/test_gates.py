@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,6 +59,28 @@ def test_promotion_is_disabled_by_default() -> None:
     assert "disabled" in decision.reason
 
 
+def test_run_scope_is_never_persisted() -> None:
+    decision = MemoryGate(PromotionConfig(enabled=True)).evaluate(_proposal(proposed_scope="run"), now=NOW)
+
+    assert decision.action == "reject"
+    assert "scratch" in decision.reason
+
+
+def test_provenance_is_required_even_for_a_duck_typed_proposal() -> None:
+    proposal = SimpleNamespace(
+        statement="x",
+        evidence=(),
+        proposed_scope="tenant",
+        source_scope="run",
+        confidence=0.9,
+    )
+
+    decision = MemoryGate(PromotionConfig(enabled=True)).evaluate(proposal, now=NOW)  # type: ignore[arg-type]
+
+    assert decision.action == "reject"
+    assert "provenance" in decision.reason
+
+
 def test_scope_ceiling_rejects_global_when_tenant_is_the_ceiling() -> None:
     decision = MemoryGate(PromotionConfig(enabled=True)).evaluate(_proposal(proposed_scope="global"), now=NOW)
 
@@ -67,16 +90,17 @@ def test_scope_ceiling_rejects_global_when_tenant_is_the_ceiling() -> None:
 
 def test_exact_duplicate_merges_evidence() -> None:
     decision = MemoryGate(PromotionConfig(enabled=True)).evaluate(
-        _proposal(evidence=(EvidenceRef("path", "Makefile"), EvidenceRef("command", "make test"))),
+        _proposal(evidence=(EvidenceRef("path", "Makefile", run_id="run-1"), EvidenceRef("command", "make test"))),
         (_memory(),),
         now=NOW,
     )
 
     assert decision.action == "merge"
     assert decision.merged_into == "memory-1"
-    assert len(decision.evidence) == 2
+    assert len(decision.evidence) == 3
     assert decision.item is not None
-    assert len(decision.item.evidence) == 2
+    assert len(decision.item.evidence) == 3
+    assert "run-1" in decision.item.provenance
 
 
 def test_a_contradiction_escalates_never_merges() -> None:
@@ -90,6 +114,25 @@ def test_a_contradiction_escalates_never_merges() -> None:
         "The repository uses tabs for indentation.",
         "The repository does not use tabs for indentation.",
     )
+    assert statements_conflict(
+        "The repository uses tabs for indentation.",
+        "The repository uses no tabs for indentation.",
+    )
+    assert statements_conflict(
+        "The repository is configured for tabs.",
+        "The repository isn't configured for tabs.",
+    )
+    assert decision.action == "escalate"
+    assert decision.requires_human is True
+
+
+def test_a_contracted_no_contradiction_escalates_in_the_gate() -> None:
+    decision = MemoryGate(PromotionConfig(enabled=True)).evaluate(
+        _proposal(statement="The repository doesn't use tabs for indentation."),
+        (_memory("The repository uses tabs for indentation."),),
+        now=NOW,
+    )
+
     assert decision.action == "escalate"
     assert decision.requires_human is True
 
@@ -104,6 +147,8 @@ def test_tenant_auto_approval_uses_the_confidence_threshold() -> None:
     assert promoted.requires_human is False
     assert promoted.item is not None
     assert promoted.item.status == "active"
+    assert promoted.item.id
+    assert promoted.item.created_at
     assert escalated.action == "escalate"
     assert escalated.requires_human is True
 
@@ -129,6 +174,23 @@ def test_expiry_and_missing_paths_demote_to_stale() -> None:
     assert stale is not None
     assert stale.status == "stale"
     assert demote_if_stale(_memory(), now=NOW, path_exists=lambda _path: False) is not None
+
+
+def test_a_missing_symbol_is_stale_too() -> None:
+    item = _memory()
+    symbol_item = replace(item, evidence=({"kind": "symbol", "value": "Writer.write"},))
+
+    assert is_stale(symbol_item, now=NOW, symbol_exists=lambda _symbol: False) is True
+
+
+def test_promotion_does_not_touch_knowledge_or_orchid_state(tmp_path) -> None:
+    (tmp_path / ".knowledge").mkdir()
+    (tmp_path / ".orchid").mkdir()
+    before = {path.name for path in tmp_path.iterdir()}
+
+    MemoryGate(PromotionConfig(enabled=True)).evaluate(_proposal(), now=NOW)
+
+    assert {path.name for path in tmp_path.iterdir()} == before
 
 
 def test_an_invalid_expiry_is_a_typed_gate_error() -> None:

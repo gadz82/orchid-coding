@@ -853,7 +853,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         connection = self._conn()
         await connection.execute(
             """
-            INSERT INTO coding_memory (
+            INSERT OR REPLACE INTO coding_memory (
                 id, scope, content, statement, kind, source_scope, proposed_scope,
                 confidence, evidence_json, provenance_json, status, expires_at,
                 promoted_at, created_at, updated_at
