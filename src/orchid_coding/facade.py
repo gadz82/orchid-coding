@@ -120,6 +120,7 @@ EXIT_CODES: dict[str, int] = {
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
+    "reviewer_not_independent": 2,
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
 }

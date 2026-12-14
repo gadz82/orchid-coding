@@ -14,6 +14,7 @@ from orchid_coding.agents.reviewer import (
 )
 from orchid_coding.agents.roles import CodingRole, assert_reviewer_independence
 from orchid_coding.config.schema import CodingConfig, RoleConfig, RolesConfig
+from orchid_coding.facade import CodingFacadeError, exit_code_for
 from orchid_coding.run.task import CodingTaskSpec
 
 
@@ -27,6 +28,11 @@ def _agent(prompt: str, model: str, fallback: str | None = None) -> OrchidAgentC
         prompt=prompt,
         llm=OrchidLLMConfig(model=model, fallback_model=fallback),
     )
+
+
+def test_reviewer_independence_is_a_configuration_exit() -> None:
+    assert exit_code_for("reviewer_not_independent") == 2
+    assert CodingFacadeError("reviewer_not_independent").exit_code == 2
 
 
 def test_reviewer_independence_rejects_primary_and_fallback_collisions() -> None:

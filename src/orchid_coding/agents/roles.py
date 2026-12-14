@@ -6,9 +6,9 @@ temperature, retry policy and prompt. Resolution fails at load time with a typed
 error that names both the role and the unknown agent, so a typo never becomes a
 run that starts and then cannot plan.
 
-The reviewer independence helper is re-exported from the quota policy: v0 has no
-reviewer role, but the invariant and its provider-alias normalisation are tested
-now so the v1 reviewer cannot silently run on the implementer's model.
+The reviewer role is optional for v0 configurations. When present, its primary
+and fallback models are checked against every implementer model at load time, so
+a same-model reviewer fails before a run starts.
 """
 
 from __future__ import annotations

@@ -140,7 +140,12 @@ class RolesConfig(StrictModel):
 
 
 class ReviewConfig(StrictModel):
-    """Reviewer cost policy; the reviewer role is optional for v0 configs."""
+    """Reviewer cost policy; the reviewer role is optional for v0 configs.
+
+    ``always`` reviews every applied change, ``risky`` reviews diffs touching
+    auth/security-like paths or more than 100 diff lines, and ``sample`` reviews
+    a deterministic 25% sample keyed by run/task. ``off`` keeps the v0 flow.
+    """
 
     mode: Literal["off", "always", "risky", "sample"] = "always"
 

@@ -6,9 +6,8 @@ that every role agent's resolved primary and fallback model is a key in
 policy checks that need the resolved role models: every role has a route, a
 fallback never collapses onto its primary, and every declared limit is positive.
 
-``assert_independent`` is the v1 reviewer invariant. It exists now, with no
-reviewer role executed, so the rule and its normalisation are tested before the
-reviewer arrives.
+``assert_independent`` is the reviewer invariant. The orchestrator's reviewer
+role uses it for every primary/fallback pair at load time.
 """
 
 from __future__ import annotations
