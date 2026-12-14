@@ -419,10 +419,11 @@ def _parse_file(path: str, text: str, head: bytes) -> FileEntry:
             symbols = backend.symbols(text, path)  # type: ignore[attr-defined]
         except (EditError, ValueError, RuntimeError):
             return _parse_lexical(path, text, resolved_by=_RESOLVED_TEXT)
+        lexical = _parse_lexical(path, text, resolved_by=resolved_by)
         return FileEntry(
             path=path,
-            module_doc="",
-            imports=(),
+            module_doc=lexical.module_doc,
+            imports=lexical.imports,
             symbols=tuple(symbols),
             resolved_by=resolved_by,
         )

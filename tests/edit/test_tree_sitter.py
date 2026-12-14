@@ -127,6 +127,29 @@ def test_an_unknown_extension_still_uses_text() -> None:
     assert ".go" in TREE_SITTER_EXTENSIONS
 
 
+def test_binary_source_is_refused() -> None:
+    backend = backend_for("main.go")
+
+    with pytest.raises(EditError) as caught:
+        backend.validate("package main\n\x00", "main.go")
+
+    assert caught.value.code == "unsupported_file_type"
+
+
+def test_a_stale_hash_is_refused_through_the_tree_sitter_applier(tmp_path: Path) -> None:
+    source = GO_SOURCE
+    path = tmp_path / "main.go"
+    path.write_text(source, encoding="utf-8")
+    anchor = _anchor("main.go", "Serve", "function", content_hash="0" * 64)
+
+    result = EditApplier(tmp_path, backend_selector=backend_for).apply(SymbolEdit(anchor, "replace", "x"))
+
+    assert result.ok is False
+    assert result.error_code == "stale_anchor"
+    assert result.resolved_by == "tree_sitter:go"
+    assert path.read_text(encoding="utf-8") == source
+
+
 def test_invalid_syntax_is_refused() -> None:
     backend = backend_for("main.go")
 
@@ -134,6 +157,38 @@ def test_invalid_syntax_is_refused() -> None:
         backend.validate("func Broken( {", "main.go")
 
     assert caught.value.code == INVALID_EDIT
+
+
+def test_append_module_requires_a_module_anchor() -> None:
+    backend = backend_for("main.go")
+    anchor = _anchor("main.go", "Serve", "function")
+
+    with pytest.raises(EditError) as caught:
+        backend.apply(GO_SOURCE, SymbolEdit(anchor, "append_module", "// appended\n"), "main.go")
+
+    assert caught.value.code == INVALID_EDIT
+
+
+def test_module_anchor_supports_insert_before_and_after() -> None:
+    backend = backend_for("main.go")
+    anchor = _anchor("main.go", "", "module")
+
+    before = backend.apply(GO_SOURCE, SymbolEdit(anchor, "insert_before", "// before\n"), "main.go")
+    after = backend.apply(GO_SOURCE, SymbolEdit(anchor, "insert_after", "// after\n"), "main.go")
+
+    assert before.startswith("// before\npackage main")
+    assert after.endswith("// after\n")
+
+
+def test_a_single_line_bound_falls_back_to_text() -> None:
+    source = "package main\n\nfunc Serve() {\n    return\n}\n"
+    backend = backend_for("main.go")
+    anchor = _anchor("main.go", "", "function", line_start=4)
+
+    current = backend.anchor_text(source, SymbolEdit(anchor, "replace", "x"), "main.go")
+
+    assert current == "    return\n"
+    assert backend.resolved_by == "text"
 
 
 def test_a_literal_line_anchor_falls_back_to_text_and_is_named() -> None:

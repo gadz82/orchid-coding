@@ -41,6 +41,32 @@ async def test_the_repo_map_uses_tree_sitter_for_go(tmp_path: Path) -> None:
     assert "return" not in entry.symbols[0].signature
 
 
+async def test_signatures_do_not_leak_a_one_line_body(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "main.go").write_text("package main\n\nfunc Add(a int, b int) int { return a + b }\n", encoding="utf-8")
+
+    entry = (await RepoMapBuilder(root).build()).files[0]
+
+    assert entry.symbols[0].signature == "func Add(a int, b int) int"
+    assert "return" not in entry.symbols[0].signature
+
+
+async def test_tree_sitter_entries_keep_imports_for_ranking(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "popular.go").write_text("package main\n\nfunc Popular() {}\n", encoding="utf-8")
+    (root / "a.go").write_text('package main\n\nimport "popular"\n\nfunc A() {}\n', encoding="utf-8")
+    (root / "b.go").write_text('package main\n\nimport "popular"\n\nfunc B() {}\n', encoding="utf-8")
+
+    repo_map = await RepoMapBuilder(root).build()
+    rendered = repo_map.render(token_budget=10_000)
+
+    assert next(entry for entry in repo_map.files if entry.path == "popular.go").imports == ()
+    assert next(entry for entry in repo_map.files if entry.path == "a.go").imports == ("popular",)
+    assert rendered.index("popular.go") < rendered.index("a.go")
+
+
 async def test_tree_sitter_symbols_render_with_the_resolver(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()

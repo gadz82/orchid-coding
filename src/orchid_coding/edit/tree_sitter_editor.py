@@ -154,6 +154,7 @@ class TreeSitterEditor:
     def anchor_text(self, source: str, edit: SymbolEdit, file: str = "<memory>") -> str:
         """Return the exact bytes of the resolved node (or the module source)."""
 
+        self._resolved_by = self.name
         self._validate_anchor(edit)
         _require_text(source, file)
         if edit.anchor.kind == "module":
@@ -179,18 +180,21 @@ class TreeSitterEditor:
     def apply(self, source: str, edit: SymbolEdit, file: str = "<memory>") -> str:
         """Return the complete new source after a byte-span splice."""
 
+        self._resolved_by = self.name
         self._validate_edit(edit)
         _require_text(source, file)
         raw = source.encode("utf-8")
         if edit.anchor.kind == "module":
-            if edit.op == "append_module":
+            if edit.op in {"append_module", "insert_after"}:
                 new_source = source + edit.new_text
+            elif edit.op == "insert_before":
+                new_source = edit.new_text + source
             elif edit.op == "replace":
                 new_source = edit.new_text
             elif edit.op == "delete":
                 new_source = ""
             else:
-                raise EditError(INVALID_EDIT, "a module anchor supports replace, delete and append_module")
+                raise EditError(INVALID_EDIT, "a module anchor supports replace, insert, delete and append_module")
             self.validate(new_source, file)
             return new_source
         if not edit.anchor.symbol:
@@ -335,11 +339,13 @@ class TreeSitterEditor:
         if anchor.kind == "module":
             if anchor.symbol:
                 raise EditError(INVALID_EDIT, "a module anchor uses an empty symbol")
-        elif not anchor.symbol and (anchor.line_start is None or anchor.line_end is None):
+        elif not anchor.symbol and anchor.line_start is None and anchor.line_end is None:
             raise EditError(INVALID_EDIT, "a non-module tree-sitter anchor needs a symbol or a line range")
 
     def _validate_edit(self, edit: SymbolEdit) -> None:
         self._validate_anchor(edit)
+        if edit.op == "append_module" and (edit.anchor.kind != "module" or edit.anchor.symbol):
+            raise EditError(INVALID_EDIT, "append_module requires a module anchor with an empty symbol")
         if edit.op == "delete":
             if edit.new_text:
                 raise EditError(INVALID_EDIT, "a delete edit carries no new_text")
@@ -449,9 +455,13 @@ def _ancestors(node: Any) -> Any:
 
 
 def _signature(source: str, node: Any) -> str:
-    text = _node_text(source, node)
-    first = text.splitlines()[0].strip() if text else ""
-    return first or text.strip()
+    body = node.child_by_field_name("body")
+    if body is not None:
+        raw = source.encode("utf-8")[node.start_byte : body.start_byte].decode("utf-8").strip()
+        if raw:
+            return raw
+    first = _node_text(source, node).splitlines()[0].strip()
+    return first.split("{", 1)[0].rstrip() or _node_text(source, node).strip()
 
 
 def _first_error(node: Any) -> Any:
