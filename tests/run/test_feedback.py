@@ -557,6 +557,186 @@ async def test_cli_feedback_refuses_a_sync_run_without_a_live_channel(
         await other.close()
 
 
+@pytest.mark.asyncio
+async def test_signal_and_direct_feedback_share_one_idempotency_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    emitter = _RecordingEmitter()
+    facade, _ = _build_facade(tmp_path, monkeypatch, signal_emitter=emitter)
+    try:
+        run_id, running, orchestrator = await _start_live_run(facade, run_id="run-idem")
+        dedupe = await facade.submit_feedback(run_id, "steer same", idempotency_key="k-1")
+        envelope = emitter.envelopes[0]
+        assert dedupe == envelope.dedupe_key
+        runner = CodingJobRunner(facade.store, run_starter=facade)
+        assert await runner.handle_feedback_signal(envelope) == "delivered"
+        await facade.send_feedback(run_id, "steer same", idempotency_key="k-1")
+        assert await runner.handle_feedback_signal(envelope) == "duplicate"
+        orchestrator.release.set()
+        await running
+        assert orchestrator.feedback == ["steer same"]
+        decisions = await facade.store.list_decisions(run_id)
+        feedback = [decision for decision in decisions if decision.point == "feedback"]
+        assert len(feedback) == 1
+    finally:
+        await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_unconsumed_feedback_survives_a_resume_from_a_new_facade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    BlockingOrchestrator.pause_first = True
+    facade, config_path = _build_facade(tmp_path, monkeypatch)
+    other = OrchidCodingAgent.from_config_path(config_path, sandbox=FakeSandbox())
+    try:
+        run_id, running, first = await _start_live_run(facade, run_id="run-carry")
+        await facade.send_feedback(run_id, "carry across processes")
+        first.release.set()
+        paused = await running
+        assert paused.status == "paused"
+
+        resume_task = asyncio.create_task(other.resume(run_id, CodingApprovalDecision(decision="approve")))
+        await _wait_for(
+            lambda: len(BlockingOrchestrator.instances) >= 2 and BlockingOrchestrator.instances[1].started.is_set()
+        )
+        second = BlockingOrchestrator.instances[1]
+        second.release.set()
+        resumed = await resume_task
+        assert resumed.status == "completed"
+        assert second.feedback == ["carry across processes"]
+    finally:
+        await facade.close()
+        await other.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_planning_cleans_up_the_live_feedback_channel(tmp_path: Path) -> None:
+    from orchid_coding.store import OrchidSQLiteCodingStore
+
+    class RaisingPlanner:
+        async def plan(self, context: Any) -> Any:
+            raise RuntimeError("planner exploded")
+
+        async def execute(self, task: RunTask, context: Any) -> TaskOutcome:
+            raise AssertionError("execute must not run after a planning failure")
+
+        async def dispose(self) -> None:
+            return None
+
+    class Workspace:
+        def create(self, run_id: str) -> Any:
+            return SimpleNamespace(
+                run_id=run_id,
+                root=tmp_path,
+                base_ref="main",
+                base_sha="a" * 40,
+                branch=f"feat/{run_id}",
+            )
+
+        def load(self, run: Any) -> Any:
+            return self.create(run.id)
+
+        def snapshot(self, workspace: Any) -> Any:
+            return SimpleNamespace(diff="", head_sha=None)
+
+        def dispose(self, workspace: Any) -> None:
+            return None
+
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    session = OrchidCodingRun(
+        run_id="run-plan-fail",
+        spec=CodingTaskSpec(goal="Fix"),
+        store=store,
+        workspace=Workspace(),
+        executor=RaisingPlanner(),
+        planner=RaisingPlanner(),
+        live_feedback=True,
+        feedback_poll_seconds=0.01,
+        heartbeat_interval_seconds=0.01,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="planner exploded"):
+            await session.start()
+        await asyncio.sleep(0.05)
+        assert session._active is False
+        assert session._live_tasks == []
+        assert all(task.done() for task in session._marker_tasks) is True
+        stored = await store.get_run("run-plan-fail")
+        assert stored is not None
+        assert stored.status == "failed"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_planning_cleans_up_the_live_feedback_channel(tmp_path: Path) -> None:
+    from orchid_coding.store import OrchidSQLiteCodingStore
+
+    started = asyncio.Event()
+
+    class BlockingPlanner:
+        async def plan(self, context: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+        async def execute(self, task: RunTask, context: Any) -> TaskOutcome:
+            raise AssertionError("execute must not run after a cancelled planning")
+
+        async def dispose(self) -> None:
+            return None
+
+    class Workspace:
+        def create(self, run_id: str) -> Any:
+            return SimpleNamespace(
+                run_id=run_id,
+                root=tmp_path,
+                base_ref="main",
+                base_sha="a" * 40,
+                branch=f"feat/{run_id}",
+            )
+
+        def load(self, run: Any) -> Any:
+            return self.create(run.id)
+
+        def snapshot(self, workspace: Any) -> Any:
+            return SimpleNamespace(diff="", head_sha=None)
+
+        def dispose(self, workspace: Any) -> None:
+            return None
+
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    session = OrchidCodingRun(
+        run_id="run-plan-cancel",
+        spec=CodingTaskSpec(goal="Fix"),
+        store=store,
+        workspace=Workspace(),
+        executor=BlockingPlanner(),
+        planner=BlockingPlanner(),
+        live_feedback=True,
+        feedback_poll_seconds=0.01,
+        heartbeat_interval_seconds=0.01,
+    )
+    try:
+        running = asyncio.create_task(session.start())
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        await asyncio.sleep(0.05)
+        assert session._active is False
+        assert session._live_tasks == []
+        stored = await store.get_run("run-plan-cancel")
+        assert stored is not None
+        assert stored.status == "failed"
+        assert await store.latest_heartbeat("run-plan-cancel") is not None
+        await asyncio.sleep(0.05)
+    finally:
+        await store.close()
+
+
 class _GatedModel(ScriptedChatModel):
     _gate_started: asyncio.Event | None = PrivateAttr(default=None)
     _gate_release: asyncio.Event | None = PrivateAttr(default=None)

@@ -166,6 +166,21 @@ class RepositoryAskResponder:
 
 
 _UNCHANGED = object()
+_RESUME_STARTED = object()
+
+
+class _ResumeProxy:
+    """Forward approval decisions while starting the resumed run in the background."""
+
+    def __init__(self, repl: CodingRepl, facade: Any) -> None:
+        self._repl = repl
+        self._facade = facade
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._facade, name)
+
+    async def resume(self, run_id: str, decision: Any) -> Any:
+        return await self._repl._start_resume_task(run_id, decision)
 
 
 # ORCHID-MEM: 01a26996-01af-7d36-90b6-59009d7b6399 — Interactive REPL: ask/task lanes, launch-directory config, approvals and quit.
@@ -885,7 +900,7 @@ class CodingRepl:
         workspace_path = await self._workspace_for_run(run_id)
         try:
             result = await approvals.handle(
-                self._facade,
+                _ResumeProxy(self, self._facade),
                 run_id,
                 request,
                 workspace_path=workspace_path,
@@ -894,12 +909,31 @@ class CodingRepl:
             code = getattr(exc, "code", None) or "internal_error"
             self._output(f"approval handling failed ({code}): {exc}; run {run_id} remains paused")
             return
+        if result is _RESUME_STARTED:
+            return
         if result is None:
             self._output(f"run {run_id} remains paused; nothing was discarded")
             return
         await self._apply_run_result(result)
         if result.status == "paused":
             self._output("the run paused again; use /approvals for the next decision")
+
+    async def _start_resume_task(self, run_id: str, decision: Any) -> Any:
+        assert self._facade is not None
+        await self._switch_lane("task")
+        await self._update_session(current_run_id=run_id)
+
+        async def resume() -> CodingRunResult:
+            return await self._facade.resume(run_id, decision)
+
+        task = asyncio.create_task(resume())
+        self._run_task = task
+        self._running = True
+        self._task_run_id = run_id
+        self._current_run_id = run_id
+        self._active_run_id = run_id
+        self._output(f"resuming run {run_id}; type feedback while it is active")
+        return _RESUME_STARTED
 
     def _approvals_or_default(self) -> InlineApprovals:
         if self._approvals is not None:

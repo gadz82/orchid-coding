@@ -402,9 +402,13 @@ class OrchidCodingRun:
         self._workspace_handle: OrchidWorkspace | None = None
         self._resume_feedback: str | None = None
         self._feedback: str | None = None
+        self._feedback_decision_ids: list[str] = []
+        self._queued_feedback_ids: set[str] = set()
         self._active = False
         self._active_task_id: str | None = None
         self._seen_feedback_ids: set[str] = set()
+        self._recorded_consumed: set[str] = set()
+        self._marker_tasks: set[asyncio.Task[Any]] = set()
         self._live_stop: asyncio.Event | None = None
         self._live_tasks: list[asyncio.Task[Any]] = []
 
@@ -597,7 +601,12 @@ class OrchidCodingRun:
 
     def take_feedback(self) -> str | None:
         value = self._feedback
+        ids, self._feedback_decision_ids = self._feedback_decision_ids, []
         self._feedback = None
+        self._queued_feedback_ids.clear()
+        task_id = self._active_task_id
+        for decision_id in ids:
+            self._schedule_feedback_marker(decision_id, task_id=task_id)
         return value
 
     def queue_feedback(self, text: str, *, decision_id: str | None = None) -> None:
@@ -606,9 +615,46 @@ class OrchidCodingRun:
         if not isinstance(text, str) or not text.strip():
             raise FeedbackInvalidError("feedback must be a non-empty string")
         if decision_id is not None:
+            if decision_id in self._queued_feedback_ids:
+                return
+            self._queued_feedback_ids.add(decision_id)
             self._seen_feedback_ids.add(decision_id)
+            self._feedback_decision_ids.append(decision_id)
         value = text.strip()
         self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
+
+    def _schedule_feedback_marker(self, feedback_id: str, *, task_id: str | None) -> None:
+        if not feedback_id or feedback_id in self._recorded_consumed:
+            return
+        self._recorded_consumed.add(feedback_id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        marker = loop.create_task(self._write_feedback_consumed(feedback_id, task_id=task_id))
+        self._marker_tasks.add(marker)
+        marker.add_done_callback(self._marker_tasks.discard)
+
+    async def _write_feedback_consumed(self, feedback_id: str, *, task_id: str | None) -> None:
+        try:
+            await self._store.record_decision(
+                CodingDecision(
+                    id=f"feedback-consumed-{feedback_id}",
+                    run_id=self._run_id,
+                    task_id=task_id,
+                    point="feedback_consumed",
+                    provider="(session)",
+                    outcome=feedback_id,
+                    created_at=_iso(self._now()),
+                )
+            )
+        except Exception:  # noqa: BLE001, S110 - duplicate/transient marker writes must not stop the run
+            pass
+
+    async def _flush_feedback_markers(self) -> None:
+        tasks = list(self._marker_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def send_feedback(self, text: str, *, decision_id: str | None = None) -> None:
         """Queue typed steering for the active task; never starts a run."""
@@ -643,9 +689,14 @@ class OrchidCodingRun:
         if not self._live_feedback:
             return
         decisions = await self._store.list_decisions(self._run_id)
+        consumed = {decision.outcome for decision in decisions if decision.point == "feedback_consumed"}
+        self._recorded_consumed.update(consumed)
         for decision in decisions:
-            if decision.point == "feedback":
-                self._seen_feedback_ids.add(decision.id)
+            if decision.point != "feedback":
+                continue
+            self._seen_feedback_ids.add(decision.id)
+            if decision.id not in consumed and decision.outcome.strip():
+                self.queue_feedback(decision.outcome, decision_id=decision.id)
 
     def _start_live_channel(self) -> None:
         if not self._live_feedback:
@@ -992,6 +1043,7 @@ class OrchidCodingRun:
             finally:
                 self._active = False
                 self._active_task_id = None
+                await self._flush_feedback_markers()
                 dispose_error = await self._dispose_executor()
                 if dispose_error is not None:
                     detail = _join_detail(detail, f"executor disposal failed: {dispose_error}")
@@ -1194,6 +1246,10 @@ class OrchidCodingRun:
         return None
 
     async def _abandon_start(self, run: CodingRun | None, workspace: OrchidWorkspace, error: BaseException) -> None:
+        self._active = False
+        self._active_task_id = None
+        await self._stop_live_channel()
+        await self._flush_feedback_markers()
         detail = f"{type(error).__name__}: {error}"
         dispose_error = await self._dispose_executor()
         if dispose_error is not None:

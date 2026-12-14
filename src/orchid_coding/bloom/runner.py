@@ -169,9 +169,9 @@ class CodingJobRunner(OrchidJobRunner):
             raise RunnerError("the coding feedback signal needs a non-empty run_id")
         if not isinstance(text, str) or not text.strip():
             raise FeedbackInvalidError("the coding feedback signal needs non-empty text")
-        key = getattr(signal, "dedupe_key", None)
+        key = payload.get("idempotency_key")
         if not isinstance(key, str) or not key.strip():
-            key = payload.get("idempotency_key")
+            key = getattr(signal, "dedupe_key", None)
         if not isinstance(key, str) or not key.strip():
             key = hashlib.sha256(f"{run_id}:{text.strip()}".encode()).hexdigest()
         decision_id = _feedback_decision_id(run_id, key)

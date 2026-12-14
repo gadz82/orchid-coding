@@ -271,7 +271,6 @@ class OrchidCodingAgent:
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
-        self._carried_feedback: dict[str, str] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -626,7 +625,7 @@ class OrchidCodingAgent:
                 "OrchidCodingAgent.from_config_path or call send_feedback() directly",
             )
         key = idempotency_key or uuid.uuid4().hex
-        repeated = _feedback_decision_id(run_id, key)
+        dedupe_key = f"coding-feedback:{run_id}:{key}"
         envelope = _CodingSignalEnvelope(
             type="coding.feedback.requested",
             payload={
@@ -638,13 +637,13 @@ class OrchidCodingAgent:
             source="coding",
             occurred_at=self._now(),
             tenant_key=tenant_key or "default",
-            dedupe_key=repeated,
+            dedupe_key=dedupe_key,
         )
         try:
             await self._signal_emitter.emit(envelope)
         except Exception as exc:
             raise _facade_error(exc) from exc
-        return repeated
+        return dedupe_key
 
     async def _record_feedback(
         self,
@@ -762,9 +761,6 @@ class OrchidCodingAgent:
                 pass
             raise _facade_error(exc) from exc
         finally:
-            leftover = session.take_feedback()
-            if live_feedback and result is not None and result.status == "paused" and leftover:
-                self._carried_feedback[run_id] = leftover
             self._active_sessions.pop(run_id, None)
             self._live_sessions.discard(run_id)
         return await self._write_report(result)
@@ -795,18 +791,12 @@ class OrchidCodingAgent:
             )
             self._active_sessions[run_id] = session
             self._live_sessions.add(run_id)
-            carried = self._carried_feedback.pop(run_id, None)
-            if carried:
-                session.queue_feedback(carried)
             for pending_id, pending_text in self._pending_feedback.pop(run_id, []):
                 session.queue_feedback(pending_text, decision_id=pending_id)
             result: CodingRunResult | None = None
             try:
                 result = await session.resume(workspace=workspace, feedback=feedback)
             finally:
-                leftover = session.take_feedback()
-                if result is not None and result.status == "paused" and leftover:
-                    self._carried_feedback[run_id] = leftover
                 self._active_sessions.pop(run_id, None)
                 self._live_sessions.discard(run_id)
         except Exception as exc:

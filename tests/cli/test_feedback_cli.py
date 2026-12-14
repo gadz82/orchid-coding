@@ -254,3 +254,53 @@ def test_the_repl_reports_an_async_pause_as_paused_not_failed(tmp_path: Path) ->
     assert "run run-live: failed" not in scripted.text
     assert "remains paused" in scripted.text
     assert approvals.calls
+
+
+class ResumingLiveFacade(LiveFacade):
+    """A paused live run whose resume stays active until another feedback arrives."""
+
+    def __init__(self, pending: CodingApprovalRequest) -> None:
+        super().__init__(feedback_to_finish=1, paused=True, pending=pending)
+        self.resume_done = asyncio.Event()
+        self.resume_calls = 0
+
+    async def resume(self, run_id: str, decision: object) -> Any:
+        self.calls.append("resume")
+        self.resume_calls += 1
+        await self.resume_done.wait()
+        return make_result(run_id=run_id, status="completed")
+
+    async def send_feedback(self, run_id: str, text: str) -> None:
+        self.calls.append("send_feedback")
+        self.feedbacks.append((run_id, text))
+        if len(self.feedbacks) == 1:
+            self.done.set()
+        elif len(self.feedbacks) >= 2:
+            self.resume_done.set()
+
+
+def test_the_repl_accepts_feedback_while_a_resumed_run_is_active(tmp_path: Path) -> None:
+    pending = CodingApprovalRequest(
+        run_id="run-live",
+        task_id="task-1",
+        kind="command",
+        summary="approve the verification command",
+        risk="high",
+    )
+    facade = ResumingLiveFacade(pending)
+    repl, scripted, _repository = _repl_harness(
+        tmp_path,
+        ["/task Fix", "y", "steer", "a", "feedback during resume", "/quit", "k"],
+        facade,
+    )
+
+    assert repl.run() == 0
+    assert facade.start_calls == 1
+    assert facade.resume_calls == 1
+    assert facade.feedbacks == [
+        ("run-live", "steer"),
+        ("run-live", "feedback during resume"),
+    ]
+    assert "resuming run run-live" in scripted.text
+    assert "feedback sent to run run-live" in scripted.text
+    assert "run run-live: completed" in scripted.text
