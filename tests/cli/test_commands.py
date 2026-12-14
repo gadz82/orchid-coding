@@ -978,6 +978,10 @@ async def test_submit_emits_the_run_id_for_the_async_path(tmp_path: Path, monkey
     assert envelope.payload["target_paths"] == ["src/app.py"]
     assert envelope.payload["constraints"] == ["no deps"]
     assert envelope.payload["base_ref"] == "main"
+    assert "tenant_key" not in envelope.payload
+
+    await facade.submit(spec, tenant_key="tenant-a")
+    assert emitter.envelopes[-1].payload["tenant_key"] == "tenant-a"
     assert envelope.source == "coding"
     assert envelope.tenant_key == "default"
     assert envelope.dedupe_key == f"coding:{run_id}"

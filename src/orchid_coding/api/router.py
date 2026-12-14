@@ -38,6 +38,31 @@ class CodingRunCreate(BaseModel):
     depends_on: list[int] = Field(default_factory=list)
 
 
+class EditAnchorBody(BaseModel):
+    """A validated human-corrected anchor; malformed values are rejected at 422."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: str = Field(min_length=1)
+    symbol: str = ""
+    kind: Literal["module", "type", "function", "method"]
+    occurrence: int = Field(default=0, ge=0)
+    content_hash: str = ""
+    line_start: int | None = Field(default=None, ge=1)
+    line_end: int | None = Field(default=None, ge=1)
+
+
+class EditBody(BaseModel):
+    """One corrected edit supplied with an ``edit`` approval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    anchor: EditAnchorBody
+    op: Literal["replace", "insert_before", "insert_after", "delete", "append_module"] = "replace"
+    new_text: str = ""
+    rationale: str = ""
+
+
 class CodingDecisionBody(BaseModel):
     """One human approval decision; the store CAS remains the only decider."""
 
@@ -46,7 +71,7 @@ class CodingDecisionBody(BaseModel):
     decision: Literal["approve", "reject", "edit"]
     feedback: str = ""
     remember: bool = False
-    edits: list[dict[str, Any]] = Field(default_factory=list)
+    edits: list[EditBody] = Field(default_factory=list)
 
 
 # ORCHID-MEM: 01a2752a-cd8b-7df5-b575-72cceafaa079 — Optional coding HTTP router: injected auth, tenant-filtered reads, capped diffs and store-CAS approvals.
@@ -261,30 +286,23 @@ def _decision_edits(body: CodingDecisionBody) -> tuple[SymbolEdit, ...]:
         return ()
     if not body.edits:
         raise ValueError("an edit decision needs at least one corrected edit")
-    edits: list[SymbolEdit] = []
-    for item in body.edits:
-        if not isinstance(item, Mapping):
-            raise TypeError("each corrected edit must be an object")
-        anchor = item.get("anchor")
-        if not isinstance(anchor, Mapping):
-            raise TypeError("each corrected edit needs an anchor object")
-        edits.append(
-            SymbolEdit(
-                anchor=SymbolAnchor(
-                    file=str(anchor.get("file", "")),
-                    symbol=str(anchor.get("symbol", "")),
-                    kind=anchor.get("kind"),
-                    occurrence=int(anchor.get("occurrence", 0)),
-                    content_hash=str(anchor.get("content_hash", "")),
-                    line_start=anchor.get("line_start"),
-                    line_end=anchor.get("line_end"),
-                ),
-                op=item.get("op", "replace"),
-                new_text=str(item.get("new_text", "")),
-                rationale=str(item.get("rationale", "")),
-            )
+    return tuple(
+        SymbolEdit(
+            anchor=SymbolAnchor(
+                file=item.anchor.file,
+                symbol=item.anchor.symbol,
+                kind=item.anchor.kind,
+                occurrence=item.anchor.occurrence,
+                content_hash=item.anchor.content_hash,
+                line_start=item.anchor.line_start,
+                line_end=item.anchor.line_end,
+            ),
+            op=item.op,
+            new_text=item.new_text,
+            rationale=item.rationale,
         )
-    return tuple(edits)
+        for item in body.edits
+    )
 
 
 def _resolve_facade(config: Any) -> Any:

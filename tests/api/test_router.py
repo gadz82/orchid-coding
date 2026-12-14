@@ -250,6 +250,32 @@ def test_an_edit_decision_carries_corrected_edits() -> None:
     assert facade.resumed[0][1].edits[0].anchor.symbol == "build"
 
 
+def test_malformed_edit_payloads_are_422() -> None:
+    store = FakeStore([_run()], [_approval()])
+    client, facade = _client(store, tenants={"run-1": "t1"})
+
+    bad_kind = client.post(
+        "/coding/runs/run-1/approve",
+        json={"decision": "edit", "edits": [{"anchor": {"file": "a.py", "kind": "bogus"}}]},
+    )
+    bad_op = client.post(
+        "/coding/runs/run-1/approve",
+        json={
+            "decision": "edit",
+            "edits": [{"anchor": {"file": "a.py", "kind": "function"}, "op": "rename"}],
+        },
+    )
+    missing_file = client.post(
+        "/coding/runs/run-1/approve",
+        json={"decision": "edit", "edits": [{"anchor": {"kind": "function"}}]},
+    )
+
+    assert bad_kind.status_code == 422
+    assert bad_op.status_code == 422
+    assert missing_file.status_code == 422
+    assert facade.resumed == []
+
+
 def test_missing_auth_or_tenant_is_refused() -> None:
     store = FakeStore([_run()], [])
     no_auth, _ = _client(store, auth=lambda: None)
