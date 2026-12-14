@@ -790,9 +790,9 @@ def test_a_rust_file_edits_through_the_text_backend_and_reports_text(tmp_path: P
 
 def test_a_stale_hash_is_refused_through_the_text_backend(tmp_path: Path) -> None:
     source = "fn main() {}\n"
-    path = tmp_path / "main.rs"
+    path = tmp_path / "main.custom"
     path.write_text(source, encoding="utf-8")
-    anchor = SymbolAnchor("main.rs", "", "module", content_hash="0" * 64)
+    anchor = SymbolAnchor("main.custom", "", "module", content_hash="0" * 64)
 
     result = EditApplier(tmp_path, backend_selector=backend_for).apply(SymbolEdit(anchor, "replace", "fn main() { }\n"))
 

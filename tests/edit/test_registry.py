@@ -62,7 +62,7 @@ def test_python_files_use_the_python_backend() -> None:
         assert backend.name == "python"
 
 
-@pytest.mark.parametrize("path", ["main.rs", "app.ts", "config.yaml", "notes.unknown", "Makefile.am"])
+@pytest.mark.parametrize("path", ["config.yaml", "notes.unknown", "Makefile.am", "data.toml"])
 def test_every_other_extension_uses_the_text_backend(path: str) -> None:
     backend = backend_for(path)
 
@@ -77,6 +77,13 @@ def test_a_path_without_an_extension_is_refused(path: str) -> None:
 
     assert caught.value.code == UNSUPPORTED_FILE_TYPE
     assert "no file extension" in caught.value.detail
+
+
+@pytest.mark.parametrize("path", ["main.go", "main.rs", "app.ts", "app.js"])
+def test_tree_sitter_extensions_select_the_optional_backend(path: str) -> None:
+    backend = backend_for(path)
+
+    assert backend.name == "text" or backend.name.startswith("tree_sitter:")
 
 
 def test_a_binary_probe_is_refused_before_a_backend_is_chosen() -> None:

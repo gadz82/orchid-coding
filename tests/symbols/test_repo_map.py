@@ -7,9 +7,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 import pytest_asyncio
 
 from orchid_coding.edit.registry import register_backend, unregister_backend
+from orchid_coding.edit.text_editor import TextEditor
 from orchid_coding.store import OrchidSQLiteCodingStore
 from orchid_coding.symbols import RepoMapBuilder, SymbolCache, search
 
@@ -105,7 +107,8 @@ async def test_python_signatures_without_bodies(tmp_path: Path) -> None:
         assert "self.size" not in symbol.signature
 
 
-async def test_lexical_map_covers_go_and_rust(tmp_path: Path) -> None:
+async def test_lexical_map_covers_go_and_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("orchid_coding.symbols.repo_map.backend_for", lambda path, head=None: TextEditor())
     root = tmp_path / "repo"
     _write(root, "go/main.go", GO_SOURCE)
     _write(root, "rust/lib.rs", RUST_SOURCE)
@@ -237,7 +240,8 @@ async def test_c_header_guards_do_not_pollute_docs(tmp_path: Path) -> None:
     assert entry.symbols[0].doc_first_line == "Adds numbers."
 
 
-async def test_go_grouped_imports_with_aliases_are_parsed(tmp_path: Path) -> None:
+async def test_go_grouped_imports_with_aliases_are_parsed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("orchid_coding.symbols.repo_map.backend_for", lambda path, head=None: TextEditor())
     root = tmp_path / "repo"
     _write(
         root,
@@ -305,7 +309,8 @@ async def test_the_map_reports_the_backend_for_every_file(tmp_path: Path) -> Non
     repo_map = await RepoMapBuilder(root).build()
 
     by_path = {entry.path: entry.resolved_by for entry in repo_map.files}
-    assert by_path == {"go/main.go": "text", "src/app.py": "python"}
+    assert by_path["src/app.py"] == "python"
+    assert by_path["go/main.go"] in {"text", "tree_sitter:go"}
 
 
 async def test_binary_and_undecodable_files_are_skipped(tmp_path: Path) -> None:
