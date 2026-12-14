@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Protocol, Self
 from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
-from .agents.roles import CodingRoles, resolve_roles
+from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
 from .config.loader import load_coding_config
 from .config.schema import CodingConfig
 from .edit.applier import EditApplier
@@ -310,6 +310,8 @@ class OrchidCodingAgent:
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
         except CodingFacadeError:
             raise
+        except ReviewerIndependenceError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:
             raise CodingFacadeError("config_invalid", f"cannot load coding configuration: {exc}") from exc
         return cls(
