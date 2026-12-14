@@ -675,13 +675,16 @@ class OrchidCodingRun:
         if not self._live_feedback or not self._active:
             return 0
         decisions = await self._store.list_decisions(self._run_id)
+        consumed = {decision.outcome for decision in decisions if decision.point == "feedback_consumed"}
         delivered = 0
         for decision in decisions:
-            if decision.point != "feedback" or decision.id in self._seen_feedback_ids:
+            if decision.point != "feedback":
+                continue
+            if decision.id in self._seen_feedback_ids or decision.id in consumed:
                 continue
             self._seen_feedback_ids.add(decision.id)
             if decision.outcome.strip():
-                self.queue_feedback(decision.outcome)
+                self.queue_feedback(decision.outcome, decision_id=decision.id)
                 delivered += 1
         return delivered
 

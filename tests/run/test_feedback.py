@@ -737,6 +737,105 @@ async def test_cancelled_planning_cleans_up_the_live_feedback_channel(tmp_path: 
         await store.close()
 
 
+@pytest.mark.asyncio
+async def test_polled_feedback_is_not_replayed_after_consumption_and_resume(tmp_path: Path) -> None:
+    from orchid_coding.store import CodingDecision, OrchidSQLiteCodingStore
+
+    class Workspace:
+        def create(self, run_id: str) -> Any:
+            return SimpleNamespace(
+                run_id=run_id,
+                root=tmp_path,
+                base_ref="main",
+                base_sha="a" * 40,
+                branch=f"feat/{run_id}",
+            )
+
+        def load(self, run: Any) -> Any:
+            return self.create(run.id)
+
+        def snapshot(self, workspace: Any) -> Any:
+            return SimpleNamespace(diff="", head_sha=None)
+
+        def dispose(self, workspace: Any) -> None:
+            return None
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    first_seen: list[str | None] = []
+    second_seen: list[str | None] = []
+
+    class FirstExecutor:
+        async def execute(self, task: RunTask, context: Any) -> TaskOutcome:
+            started.set()
+            await release.wait()
+            first_seen.append(context.feedback_take() if context.feedback_take is not None else context.feedback)
+            return TaskOutcome.paused(approval_id="approval-1", detail="approval required")
+
+        async def dispose(self) -> None:
+            return None
+
+    class SecondExecutor:
+        async def execute(self, task: RunTask, context: Any) -> TaskOutcome:
+            second_seen.append(context.feedback_take() if context.feedback_take is not None else context.feedback)
+            return TaskOutcome.committed(verifier_verdict="pass")
+
+        async def dispose(self) -> None:
+            return None
+
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    try:
+        first = OrchidCodingRun(
+            run_id="run-polled",
+            spec=CodingTaskSpec(goal="Fix"),
+            store=store,
+            workspace=Workspace(),
+            executor=FirstExecutor(),
+            live_feedback=True,
+            feedback_poll_seconds=10.0,
+            heartbeat_interval_seconds=10.0,
+        )
+        running = asyncio.create_task(first.start(tasks=[CodingTaskSpec(goal="Fix")]))
+        await asyncio.wait_for(started.wait(), timeout=3.0)
+        await store.record_decision(
+            CodingDecision(
+                id="fb-external-1",
+                run_id="run-polled",
+                task_id="run-polled-task-001",
+                point="feedback",
+                provider="(human)",
+                outcome="steer from another process",
+                created_at="2026-12-14T10:00:00+00:00",
+            )
+        )
+        assert await first.poll_feedback() == 1
+        assert first._feedback_decision_ids == ["fb-external-1"]
+        release.set()
+        paused = await running
+        assert paused.status == "paused"
+        assert first_seen == ["steer from another process"]
+        decisions = await store.list_decisions("run-polled")
+        markers = [decision for decision in decisions if decision.point == "feedback_consumed"]
+        assert [marker.outcome for marker in markers] == ["fb-external-1"]
+
+        second = OrchidCodingRun(
+            run_id="run-polled",
+            spec=CodingTaskSpec(goal="Fix"),
+            store=store,
+            workspace=Workspace(),
+            executor=SecondExecutor(),
+            live_feedback=True,
+            feedback_poll_seconds=10.0,
+            heartbeat_interval_seconds=10.0,
+        )
+        resumed = await second.resume()
+        assert resumed.status == "completed"
+        assert second_seen == [None]
+    finally:
+        await store.close()
+
+
 class _GatedModel(ScriptedChatModel):
     _gate_started: asyncio.Event | None = PrivateAttr(default=None)
     _gate_release: asyncio.Event | None = PrivateAttr(default=None)

@@ -304,3 +304,42 @@ def test_the_repl_accepts_feedback_while_a_resumed_run_is_active(tmp_path: Path)
     assert "resuming run run-live" in scripted.text
     assert "feedback sent to run run-live" in scripted.text
     assert "run run-live: completed" in scripted.text
+
+
+class FailingResumeFacade(LiveFacade):
+    """A paused live run whose approval resume fails with a conflict."""
+
+    def __init__(self, pending: CodingApprovalRequest) -> None:
+        super().__init__(feedback_to_finish=1, paused=True, pending=pending)
+        self.resume_calls = 0
+
+    async def resume(self, run_id: str, decision: object) -> Any:
+        self.calls.append("resume")
+        self.resume_calls += 1
+        raise CodingFacadeError("approval_conflict", "decision conflict")
+
+
+def test_a_failed_repl_resume_keeps_the_run_paused_and_resumable(tmp_path: Path) -> None:
+    pending = CodingApprovalRequest(
+        run_id="run-live",
+        task_id="task-1",
+        kind="command",
+        summary="approve the verification command",
+        risk="high",
+    )
+    facade = FailingResumeFacade(pending)
+    repl, scripted, _repository = _repl_harness(
+        tmp_path,
+        ["/task Fix", "y", "steer", "a", "/task Second", "/quit", "k"],
+        facade,
+    )
+
+    assert repl.run() == 0
+    assert facade.start_calls == 1
+    assert facade.resume_calls == 1
+    assert "resume failed (approval_conflict): decision conflict" in scripted.text
+    assert "remains paused" in scripted.text
+    assert "nothing was discarded" in scripted.text
+    assert "run failed" not in scripted.text
+    assert "a run is already active" in scripted.text
+    assert repl._active_run_id == "run-live"

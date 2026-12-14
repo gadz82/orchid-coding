@@ -241,6 +241,7 @@ class CodingRepl:
         self._task_run_id: str | None = None
         self._pending_input: asyncio.Task[str] | None = None
         self._buffered_inputs: list[str] = []
+        self._resuming_run_id: str | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -696,14 +697,25 @@ class CodingRepl:
         self._run_task = None
         self._running = False
         self._task_run_id = None
+        resuming_run_id = self._resuming_run_id
+        self._resuming_run_id = None
         try:
             result = await task
         except asyncio.CancelledError:
             self._active_run_id = None
             raise
         except Exception as exc:  # noqa: BLE001 - a run failure returns to the ask lane
-            self._active_run_id = None
             code = getattr(exc, "code", None) or "internal_error"
+            if resuming_run_id is not None:
+                self._current_run_id = resuming_run_id
+                self._active_run_id = resuming_run_id
+                await self._switch_lane("task")
+                self._output(
+                    f"resume failed ({code}): {exc}; run {resuming_run_id} remains paused; nothing was discarded"
+                )
+                self._output("use /approvals when you are ready to try again")
+                return
+            self._active_run_id = None
             self._output(f"run failed ({code}): {exc}")
             await self._switch_lane("ask")
             return
@@ -930,6 +942,7 @@ class CodingRepl:
         self._run_task = task
         self._running = True
         self._task_run_id = run_id
+        self._resuming_run_id = run_id
         self._current_run_id = run_id
         self._active_run_id = run_id
         self._output(f"resuming run {run_id}; type feedback while it is active")
