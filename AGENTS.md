@@ -7,9 +7,10 @@ an ordered task list, applies symbol-anchored edits to a git worktree, verifies 
 in a Docker sandbox and pauses for human approval at the risky moments. It keeps its own SQLite
 store and writes an audit report; it never merges the branch.
 
-This is a **separate, local-only repository** during the v0 iteration. The package depends only on
-`orchid-ai`; the CLI is a plugin of `orchid-cli`, the HTTP surface is v1 and the storage plugins
-only gained additive coding fields.
+This is a **separate repository**, published at
+[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding); the reviewed v0
+snapshot is on `main`. The package depends only on `orchid-ai`; the CLI is a plugin of `orchid-cli`,
+the HTTP surface is v1 and the storage plugins only gained additive coding fields.
 
 ## Boundaries
 
@@ -101,7 +102,6 @@ MCP stdio and full live feedback. The `compat` keys validate and are inert.
 
 ## Repository flow
 
-Use `feat/<feature>` (or `fix/<feature>`) branches from an up-to-date `feat/orchid-coding`, one
-prompt/outcome per branch, a fresh-context review, then `--no-ff` merge. Do not merge to `main`
-during the v0 build. Remove the prompt worktree and branch after the review; keep the run branches
-that a coding run itself created.
+Use `feat/<feature>` (or `fix/<feature>`) branches from an up-to-date `main`, one prompt/outcome per
+branch, a fresh-context review, then a reviewed merge. Remove the prompt worktree and branch after
+the review; keep the run branches that a coding run itself created. The v0 snapshot is on `main`.

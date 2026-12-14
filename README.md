@@ -6,8 +6,9 @@ symbol-anchored edits, a verifier runs the acceptance command in a Docker sandbo
 approves the risky moments. The run persists its own store, keeps its branch, and writes an audit
 report; merging stays a human decision.
 
-Status: **v0**. The package is a separate repository and is intentionally not merged into `main`
-while the v0 iteration is open.
+Status: **v0**. The package is a separate repository published at
+[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). The reviewed v0
+snapshot is on `main`; feature work continues on reviewed branches from `main`.
 
 ## What v0 does
 
