@@ -32,6 +32,7 @@ from ..store.base import (
     CodingEdit,
     CodingHeartbeat,
     CodingRun,
+    CodingSkillActivation,
     CodingTask,
     HostToolInvocation,
     OrchidCodingStore,
@@ -90,6 +91,8 @@ class RunCounters:
     host_executions: int = 0
     framework_initiated_calls: int = 0
     downgrades: int = 0
+    skills_activated: int = 0
+    context_writes: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +110,8 @@ class RunCounters:
             "host_executions": self.host_executions,
             "framework_initiated_calls": self.framework_initiated_calls,
             "downgrades": self.downgrades,
+            "skills_activated": self.skills_activated,
+            "context_writes": self.context_writes,
         }
 
 
@@ -136,6 +141,7 @@ class _ReportData:
     manifests: tuple[CodingContextManifest, ...]
     host_tools: tuple[HostToolInvocation, ...]
     decisions: tuple[CodingDecision, ...]
+    activations: tuple[CodingSkillActivation, ...]
     heartbeat: CodingHeartbeat | None
 
 
@@ -171,6 +177,7 @@ class ReportBuilder:
             manifests=tuple(await store.list_context_manifests(run_id)),
             host_tools=tuple(await store.list_host_tool_invocations(run_id)),
             decisions=tuple(await store.list_decisions(run_id)),
+            activations=tuple(await store.list_skill_activations(run_id)),
             heartbeat=await store.latest_heartbeat(run_id),
         )
         return _render(data, generated_at=_now(self._clock), max_diff_chars=self._max_diff_chars, extra=self._extra)
@@ -316,8 +323,10 @@ def _markdown(
                     f"{verdict_text}{detail_text}"
                 )
 
+    code_edits = [edit for edit in data.edits if edit.op != "context_write"]
+    context_changes = [edit for edit in data.edits if edit.op == "context_write"]
     lines.extend(["", "## Edits", ""])
-    if not data.edits:
+    if not code_edits:
         lines.append("(no edits recorded)")
     else:
         lines.extend(
@@ -326,10 +335,27 @@ def _markdown(
                 "|---|---|---|---|---|---|---|",
             ]
         )
-        for edit in data.edits:
+        for edit in code_edits:
             lines.append(
                 f"| {_cell(redact(edit.path))} | {edit.op} | {edit.author} | "
                 f"{_short(edit.before_hash)} | {_short(edit.after_hash)} | {edit.task_id or '-'} | "
+                f"{_cell(redact(edit.rationale or ''))} |"
+            )
+
+    lines.extend(["", "## Context changes", ""])
+    if not context_changes:
+        lines.append("(no context-file changes recorded)")
+    else:
+        lines.extend(
+            [
+                "| Path | Task | Before | After | Rationale |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for edit in context_changes:
+            lines.append(
+                f"| {_cell(redact(edit.path))} | {edit.task_id or '-'} | "
+                f"{_short(edit.before_hash)} | {_short(edit.after_hash)} | "
                 f"{_cell(redact(edit.rationale or ''))} |"
             )
 
@@ -373,6 +399,24 @@ def _markdown(
     lines.extend(["", f"Downgrades: {len(downgrades)}"])
     for decision in downgrades:
         lines.append(f"- {decision.point}: {redact(decision.outcome)}")
+
+    lines.extend(["", "## Skill activations", ""])
+    if not data.activations:
+        lines.append("(no skill activations recorded)")
+    else:
+        lines.extend(
+            [
+                "| Skill | Task | Source | Outcome | Skipped commands | Activated |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for activation in data.activations:
+            skipped = ", ".join(redact(command) for command in activation.skipped_commands) or "-"
+            lines.append(
+                f"| {_cell(redact(activation.skill))} | {activation.task_id or '-'} | "
+                f"{_cell(redact(activation.source_path or ''))} | {_cell(redact(activation.outcome or ''))} | "
+                f"{_cell(skipped)} | {activation.activated_at} |"
+            )
 
     lines.extend(["", "## Context manifests", ""])
     if not data.manifests:
@@ -448,6 +492,8 @@ def _markdown(
             f"- host executions: {counters.host_executions}",
             f"- framework-initiated calls: {counters.framework_initiated_calls} (expected 0)",
             f"- downgrades: {counters.downgrades}",
+            f"- skill activations: {counters.skills_activated}",
+            f"- context writes: {counters.context_writes}",
         ]
     )
 
@@ -493,7 +539,9 @@ def _summary(
             "detail": redact(detail) if detail else None,
         },
         "tasks": [_task_summary(task, redact) for task in data.tasks],
-        "edits": [_edit_summary(edit, redact) for edit in data.edits],
+        "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
+        "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
+        "skill_activations": [_skill_summary(activation, redact) for activation in data.activations],
         "approvals": [_approval_summary(approval, redact) for approval in data.approvals],
         "usage": [_usage_summary(window) for window in data.usage],
         "context_manifests": [_manifest_summary(manifest, redact) for manifest in data.manifests],
@@ -545,6 +593,20 @@ def _edit_summary(edit: CodingEdit, redact: _Redactor) -> dict[str, Any]:
         "after_hash": edit.after_hash,
         "rationale": redact(edit.rationale) if edit.rationale else None,
         "applied_at": edit.applied_at,
+    }
+
+
+def _skill_summary(activation: CodingSkillActivation, redact: _Redactor) -> dict[str, Any]:
+    return {
+        "id": activation.id,
+        "run_id": activation.run_id,
+        "task_id": activation.task_id,
+        "skill": redact(activation.skill),
+        "source_path": redact(activation.source_path) if activation.source_path else None,
+        "body_sha256": activation.body_sha256,
+        "outcome": redact(activation.outcome) if activation.outcome else None,
+        "skipped_commands": [redact(command) for command in activation.skipped_commands],
+        "activated_at": activation.activated_at,
     }
 
 
@@ -635,6 +697,8 @@ def _counters(data: _ReportData) -> RunCounters:
         host_executions=len(data.host_tools),
         framework_initiated_calls=calls.get("framework", 0),
         downgrades=sum(1 for decision in data.decisions if decision.fallback or decision.point == "quota_downgrade"),
+        skills_activated=len(data.activations),
+        context_writes=sum(1 for edit in data.edits if edit.op == "context_write"),
     )
 
 

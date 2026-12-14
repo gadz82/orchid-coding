@@ -97,7 +97,7 @@ async def test_migrations_create_every_table_and_are_idempotent(store: OrchidSQL
         "coding_memory",
     }
     assert expected <= tables
-    assert versions == [("001",)]
+    assert versions == [("001",), ("002",)]
     assert skill_rows == 0
     assert memory_rows == 0
 

@@ -18,6 +18,7 @@ from orchid_coding.store.base import (
     CodingEdit,
     CodingHeartbeat,
     CodingRun,
+    CodingSkillActivation,
     CodingTask,
     HostToolInvocation,
     UsageWindow,
@@ -53,6 +54,7 @@ class FakeStore:
         manifests: tuple[CodingContextManifest, ...] = (),
         host_tools: tuple[HostToolInvocation, ...] = (),
         decisions: tuple[CodingDecision, ...] = (),
+        activations: tuple[CodingSkillActivation, ...] = (),
         heartbeat: CodingHeartbeat | None = None,
     ) -> None:
         self.run = run
@@ -63,6 +65,7 @@ class FakeStore:
         self.manifests = manifests
         self.host_tools = host_tools
         self.decisions = decisions
+        self.activations = activations
         self.heartbeat = heartbeat
         self.updates: list[tuple[str, str, dict[str, Any]]] = []
 
@@ -89,6 +92,9 @@ class FakeStore:
 
     async def list_decisions(self, run_id: str) -> list[CodingDecision]:
         return [decision for decision in self.decisions if decision.run_id == run_id]
+
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        return [activation for activation in self.activations if activation.run_id == run_id]
 
     async def latest_heartbeat(self, run_id: str) -> CodingHeartbeat | None:
         return self.heartbeat if self.heartbeat is not None and self.heartbeat.run_id == run_id else None

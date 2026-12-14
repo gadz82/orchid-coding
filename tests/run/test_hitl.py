@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -310,6 +311,17 @@ async def test_pause_refuses_a_terminal_run(store: OrchidSQLiteCodingStore) -> N
 
     with pytest.raises(ApprovalInvalidError, match="only an active run"):
         await manager.pause(run, _request(kind="command"))
+
+
+async def test_agents_md_write_must_be_high_risk(store: OrchidSQLiteCodingStore) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+
+    with pytest.raises(ApprovalInvalidError, match="high-risk"):
+        await manager.pause(run, replace(_request(kind="agents_md_write"), risk="medium"))
+
+    outcome = await manager.pause(run, replace(_request(kind="agents_md_write"), risk="high"))
+    assert outcome.required is True
 
 
 # ── Decisions: idempotence, conflict, feedback and edits ─────────────────

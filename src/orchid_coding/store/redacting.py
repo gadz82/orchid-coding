@@ -24,6 +24,7 @@ from .base import (
     CodingJobBinding,
     CodingRun,
     CodingSession,
+    CodingSkillActivation,
     CodingSymbolCache,
     CodingTask,
     CodingUsage,
@@ -154,6 +155,20 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         return await self._inner.list_context_manifests(run_id)
+
+    async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
+        return await self._inner.record_skill_activation(
+            replace(
+                activation,
+                skill=redact_value(activation.skill),
+                source_path=redact_value(activation.source_path) if activation.source_path else None,
+                outcome=redact_value(activation.outcome) if activation.outcome else None,
+                skipped_commands=redact_value(activation.skipped_commands),
+            )
+        )
+
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        return await self._inner.list_skill_activations(run_id)
 
     async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
         return await self._inner.get_symbol_cache(repo_root, path, sha256)

@@ -27,6 +27,7 @@ from .base import (
     CodingJobBinding,
     CodingRun,
     CodingSession,
+    CodingSkillActivation,
     CodingSymbolCache,
     CodingTask,
     CodingUsage,
@@ -221,6 +222,20 @@ def _symbol_cache_from_row(row: Any) -> CodingSymbolCache:
         sha256=row["sha256"],
         symbols=payload if isinstance(payload, Mapping) else {"value": payload},
         updated_at=row["updated_at"],
+    )
+
+
+def _skill_activation_from_row(row: Any) -> CodingSkillActivation:
+    return CodingSkillActivation(
+        id=row["id"],
+        run_id=row["run_id"] or "",
+        task_id=row["task_id"],
+        skill=row["skill"],
+        source_path=row["source_path"],
+        body_sha256=row["body_sha256"],
+        outcome=row["outcome"],
+        skipped_commands=tuple(_load_json(row["skipped_commands_json"], [])),
+        activated_at=row["activated_at"],
     )
 
 
@@ -788,6 +803,41 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             (run_id,),
         )
         return [_manifest_from_row(row) for row in rows]
+
+    # ── Skill activations ────────────────────────────────────────────────
+
+    async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
+        if not activation.skill.strip():
+            raise ValueError("skill name must be non-empty")
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_skill_activations (
+                id, run_id, task_id, skill, source_path, body_sha256,
+                outcome, skipped_commands_json, activated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                activation.id,
+                activation.run_id,
+                activation.task_id,
+                activation.skill,
+                activation.source_path,
+                activation.body_sha256,
+                activation.outcome,
+                _dump_json(list(activation.skipped_commands)),
+                activation.activated_at,
+            ),
+        )
+        await connection.commit()
+        return activation
+
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_skill_activations WHERE run_id = ? ORDER BY activated_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_skill_activation_from_row(row) for row in rows]
 
     # ── Symbol cache ─────────────────────────────────────────────────────
 

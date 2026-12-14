@@ -394,6 +394,8 @@ class PauseManager:
             raise ApprovalInvalidError(f"unknown approval kind {request.kind!r}; accepted: {', '.join(sorted(_KINDS))}")
         if request.risk not in _RISKS:
             raise ApprovalInvalidError(f"unknown approval risk {request.risk!r}; accepted: {', '.join(sorted(_RISKS))}")
+        if request.kind == "agents_md_write" and request.risk != "high":
+            raise ApprovalInvalidError("agents_md_write is a high-risk approval")
         if not request.summary or not request.summary.strip():
             raise ApprovalInvalidError("the approval request needs a summary")
         if not isinstance(request.diff, str):

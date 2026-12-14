@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from types import ModuleType
 
-from . import v001_initial
+from . import v001_initial, v002_memory
 
-__all__ = ["MIGRATIONS", "v001_initial"]
+__all__ = ["MIGRATIONS", "v001_initial", "v002_memory"]
 
-MIGRATIONS: tuple[ModuleType, ...] = (v001_initial,)
+MIGRATIONS: tuple[ModuleType, ...] = (v001_initial, v002_memory)
