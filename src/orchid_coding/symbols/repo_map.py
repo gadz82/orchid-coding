@@ -39,6 +39,7 @@ __all__ = [
 
 _RESOLVED_PYTHON = "python"
 _RESOLVED_TEXT = "text"
+_TREE_SITTER_PREFIX = "tree_sitter:"
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
 _BINARY_PROBE_BYTES = 8192
 _DEFAULT_INCLUDE: tuple[str, ...] = ("**/*",)
@@ -413,6 +414,19 @@ def _parse_file(path: str, text: str, head: bytes) -> FileEntry:
         return _parse_lexical(path, text, resolved_by=_RESOLVED_TEXT)
     resolved_by = backend.name or _RESOLVED_TEXT
     suffix = PurePosixPath(path).suffix.lower()
+    if resolved_by.startswith(_TREE_SITTER_PREFIX):
+        try:
+            symbols = backend.symbols(text, path)  # type: ignore[attr-defined]
+        except (EditError, ValueError, RuntimeError):
+            return _parse_lexical(path, text, resolved_by=_RESOLVED_TEXT)
+        lexical = _parse_lexical(path, text, resolved_by=resolved_by)
+        return FileEntry(
+            path=path,
+            module_doc=lexical.module_doc,
+            imports=lexical.imports,
+            symbols=tuple(symbols),
+            resolved_by=resolved_by,
+        )
     if resolved_by == _RESOLVED_PYTHON or suffix in _PYTHON_SUFFIXES:
         try:
             return _parse_python(path, text, resolved_by=resolved_by)

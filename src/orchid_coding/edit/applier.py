@@ -85,6 +85,7 @@ class EditApplier:
         anchor = edit.anchor
         relative = anchor.file
         resolved_by = ""
+        backend: EditBackend | None = None
         try:
             relative = self._relative_path(anchor.file)
             self._require_scope(relative)
@@ -135,7 +136,10 @@ class EditApplier:
             before_sha = sha256_bytes(raw)
             after_sha = sha256_bytes(new_bytes)
             self._write_atomic(path, relative, new_bytes, backend)
+            resolved_by = getattr(backend, "resolved_by", backend.name) or backend.name
         except EditError as exc:
+            if backend is not None:
+                resolved_by = getattr(backend, "resolved_by", resolved_by) or resolved_by
             return EditResult(
                 ok=False,
                 file=relative,
