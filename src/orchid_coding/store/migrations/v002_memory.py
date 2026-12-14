@@ -1,10 +1,9 @@
 """Additive v002 metadata for v1 skill activations and memory promotion.
 
 The migration is intentionally idempotent at the column level: a v0 database
-created by :mod:`v001_initial` has the reserved activation table but not the
-task/source/outcome columns. Fresh databases and upgraded v0 databases converge
-on the same schema. The memory-promotion fields are added by the P-107 prompt to
-this same additive migration before the v1 release.
+created by :mod:`v001_initial` has the reserved activation/memory tables but not
+the v1 metadata columns. Fresh databases and upgraded v0 databases converge on
+the same schema.
 """
 
 from __future__ import annotations
