@@ -6,9 +6,12 @@ from .assembler import (
     AssembledPrompt,
     ContextAssembler,
     ContextManifest,
+    InstructionsContext,
     InstructionsProvider,
     SymbolBodyReader,
     TaskSpecView,
+    neutralize_label,
+    neutralize_untrusted,
 )
 from .budget import (
     SEGMENTS,
@@ -26,6 +29,7 @@ __all__ = [
     "ContextAssembler",
     "ContextBudget",
     "ContextManifest",
+    "InstructionsContext",
     "InstructionsProvider",
     "SegmentBudget",
     "SegmentName",
@@ -34,4 +38,6 @@ __all__ = [
     "TokenCounter",
     "elide_middle",
     "estimate_tokens",
+    "neutralize_label",
+    "neutralize_untrusted",
 ]

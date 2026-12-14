@@ -1,9 +1,10 @@
 """Strict Pydantic schema for the optional ``coding:`` configuration block.
 
 Every model forbids unknown keys. The error message names the rejected key and
-the accepted shape, so a typo fails before a run starts. ``compat`` is accepted
-for forward compatibility and is inert in v0; ``memory`` and top-level
-``decisions`` bindings are v1 contracts and are therefore rejected.
+the accepted shape, so a typo fails before a run starts. ``compat`` keys are
+accepted and printed; individual fields become active as their feature ships.
+``memory`` and top-level ``decisions`` bindings are v1 contracts and are rejected
+until their schemas ship.
 
 ``quota.models`` is keyed by model id, not by role: a model shared by several
 roles appears once, and the loader checks every role agent's resolved primary
@@ -358,9 +359,10 @@ class HostToolConfig(StrictModel):
 
 
 class CompatConfig(StrictModel):
-    """v0 accepts and prints these keys; they have no behaviour until v1."""
+    """v1 compatibility keys; fields become active as their feature ships."""
 
     V1_MARKER: ClassVar[str] = "v1"
+    ACTIVE_FIELDS: ClassVar[frozenset[str]] = frozenset({"read_agents_md", "agents_md_max_bytes"})
 
     read_agents_md: bool = False
     read_skill_md: bool = False

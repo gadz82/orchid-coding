@@ -671,6 +671,7 @@ class OrchidCodingAgent:
             clock=self._clock,
             context_config=self._config.context,
             target_config=self._config.target,
+            compat_config=self._config.compat,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 
