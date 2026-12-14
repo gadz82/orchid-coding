@@ -270,7 +270,7 @@ class OrchidCodingAgent:
         self._closed = False
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
-        self._pending_feedback: dict[str, list[str]] = {}
+        self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
         self._carried_feedback: dict[str, str] = {}
         self._pause_manager = PauseManager(
             self._store,
@@ -574,7 +574,7 @@ class OrchidCodingAgent:
         if run_id in self._live_sessions:
             session = self._active_sessions.get(run_id)
             if session is None:
-                self._pending_feedback.setdefault(run_id, []).append(normalized)
+                self._pending_feedback.setdefault(run_id, []).append((resolved_id, normalized))
                 task_id: str | None = None
             else:
                 if not session.accepts_feedback:
@@ -747,8 +747,8 @@ class OrchidCodingAgent:
         self._active_sessions[run_id] = session
         if live_feedback:
             self._live_sessions.add(run_id)
-            for pending in self._pending_feedback.pop(run_id, []):
-                session.queue_feedback(pending)
+            for pending_id, pending_text in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending_text, decision_id=pending_id)
         result: CodingRunResult | None = None
         try:
             result = await session.start()
@@ -798,8 +798,8 @@ class OrchidCodingAgent:
             carried = self._carried_feedback.pop(run_id, None)
             if carried:
                 session.queue_feedback(carried)
-            for pending in self._pending_feedback.pop(run_id, []):
-                session.queue_feedback(pending)
+            for pending_id, pending_text in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending_text, decision_id=pending_id)
             result: CodingRunResult | None = None
             try:
                 result = await session.resume(workspace=workspace, feedback=feedback)

@@ -448,7 +448,6 @@ class OrchidCodingRun:
             )
             persisted = await self._store.create_run(run)
             self._active = True
-            await self._prime_feedback_baseline()
             self._start_live_channel()
             context = self._context(workspace, deadline_at=started + self._deadline)
             specs = list(tasks) if tasks is not None else list(await self._request_plan(context))
@@ -577,10 +576,10 @@ class OrchidCodingRun:
         self._cancellation = CancellationToken()
         now = self._now()
         tasks = await self._clear_run_state(tasks, stored, at=now)
+        await self._prime_feedback_baseline()
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
         context = self._context(handle, deadline_at=now + self._deadline)
         self._active = True
-        await self._prime_feedback_baseline()
         self._start_live_channel()
         try:
             return await self._run_guarded(tasks, context, run, scheduler=scheduler)
@@ -601,11 +600,13 @@ class OrchidCodingRun:
         self._feedback = None
         return value
 
-    def queue_feedback(self, text: str) -> None:
+    def queue_feedback(self, text: str, *, decision_id: str | None = None) -> None:
         """Queue typed steering without requiring the execution loop to be live yet."""
 
         if not isinstance(text, str) or not text.strip():
             raise FeedbackInvalidError("feedback must be a non-empty string")
+        if decision_id is not None:
+            self._seen_feedback_ids.add(decision_id)
         value = text.strip()
         self._feedback = f"{self._feedback}\n{value}" if self._feedback else value
 
@@ -620,7 +621,7 @@ class OrchidCodingRun:
             if decision_id in self._seen_feedback_ids:
                 return
             self._seen_feedback_ids.add(decision_id)
-        self.queue_feedback(text)
+        self.queue_feedback(text, decision_id=decision_id)
 
     async def poll_feedback(self) -> int:
         """Pull feedback rows written by another process for this live run."""
