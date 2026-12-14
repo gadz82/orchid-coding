@@ -57,8 +57,9 @@ surface are adapters outside the package.
    prompt. With `compat.read_agents_md`, the provider injects scoped `AGENTS.md` as untrusted
    instructions; with `compat.read_skill_md`, the orchestrator composes the `SkillCatalog`
    body-free name/description index into the same instructions segment (no bodies, no activation
-   rows). Activation remains an explicit `SkillCatalog.activate` call that loads one body lazily
-   and journals `coding_skill_activations`. The implementer emits symbol-anchored edits, the
+   rows). A task constraint `skill:<name>`/`activate_skill:<name>` activates that skill through
+   `SkillCatalog.activate`, loads the untrusted body into the implementer prompt and journals
+   `coding_skill_activations` + a `skill_activation` decision. The implementer emits edits, the
    applier writes them through the selected backend, and the acceptance commands run in the
    sandbox. A failed verification or reviewer `request_changes` feeds the next attempt.
 5. When `roles.reviewer` is bound and `review.mode` selects the change, the reviewer sees the
@@ -258,7 +259,7 @@ The v0 seams remain tests and the v1 features plug into them additively:
 | Area | Implementation |
 |---|---|
 | Instructions | `compat.agents_md` (`AgentsMdProvider`) plugs into the assembler's `InstructionsProvider`; `compat.read_agents_md` gates it. Nearest `AGENTS.md` wins; ancestors are elided under the cap and content is untrusted-delimited. |
-| Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; explicit activation loads the body lazily, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
+| Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer prompt, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
 | Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
 | Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
 | Memory promotion | `memory` proposals/evaluator/gates plus store CRUD and v002 columns; explicit API, no ambient capture, disabled by default. |

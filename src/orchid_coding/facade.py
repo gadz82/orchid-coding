@@ -28,6 +28,17 @@ from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
 from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
+from .compat.context_write import (
+    ContextWriteError,
+    ContextWriteProposal,
+    ContextWriteResult,
+)
+from .compat.context_write import (
+    apply_context_write as _apply_context_write,
+)
+from .compat.context_write import (
+    plan_context_write as _plan_context_write,
+)
 from .config.loader import load_coding_config
 from .config.schema import CodingConfig
 from .edit.applier import EditApplier
@@ -687,6 +698,60 @@ class OrchidCodingAgent:
 
         return []
 
+    async def plan_context_write(self, run_id: str, path: str, content: str) -> ContextWriteProposal:
+        """Return a dry-run managed-block proposal for AGENTS.md or SKILL.md."""
+
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            return _plan_context_write(
+                Path(run.workspace_path),
+                path,
+                content,
+                run_id=run_id,
+                allow_skill_workspace_management=self._config.compat.allow_skill_workspace_management,
+            )
+        except CodingFacadeError:
+            raise
+        except ContextWriteError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def apply_context_write(
+        self,
+        run_id: str,
+        proposal: ContextWriteProposal,
+        approval_id: str,
+    ) -> ContextWriteResult:
+        """Apply a planned context write only when a matching high-risk approval exists."""
+
+        await self._ensure_open()
+        if not isinstance(proposal, ContextWriteProposal) or proposal.run_id != run_id:
+            raise CodingFacadeError(
+                "context_write_invalid",
+                "the context-write proposal must belong to the requested run",
+            )
+        try:
+            approvals = await self._store.list_approvals(run_id)
+            approval = next((item for item in approvals if item.id == approval_id), None)
+            if approval is None:
+                raise CodingFacadeError("approval_not_found", f"approval {approval_id!r} was not found")
+            return await _apply_context_write(
+                proposal,
+                approval=approval,
+                store=self._store,
+                at=self._now().isoformat(),
+            )
+        except CodingFacadeError:
+            raise
+        except ContextWriteError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
 
@@ -879,6 +944,7 @@ class OrchidCodingAgent:
             target_config=self._config.target,
             compat_config=self._config.compat,
             review_config=self._config.review,
+            declared_tools={tool.name: tool for tool in self._config.host_tools},
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 
