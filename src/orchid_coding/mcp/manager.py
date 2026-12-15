@@ -7,7 +7,9 @@ import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from orchid_ai import OrchidAuthContext
 from orchid_ai.mcp import MCPStdioClient, MCPStdioRefusedError
 
 from ..config.schema import McpServerConfig
@@ -40,6 +42,7 @@ class CodingMcpManager:
         store: OrchidCodingStore,
         workspace_root: str | Path,
         clock: Callable[[], datetime] | None = None,
+        client_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._servers = {server.name: server for server in servers}
         self._run_id = run_id
@@ -47,6 +50,7 @@ class CodingMcpManager:
         self._store = store
         self._workspace_root = str(workspace_root)
         self._clock = clock
+        self._client_factory = client_factory
 
     def _now(self) -> datetime:
         if self._clock is None:
@@ -73,19 +77,26 @@ class CodingMcpManager:
             )
         return server
 
-    async def start(self, name: str) -> MCPStdioClient:
-        """Start the declared server through the sandbox launch boundary and audit it."""
+    async def start(self, name: str) -> Any:
+        """Start and initialize the declared server, then record its launch audit row."""
 
         server = self.declared(name)
         await self._sandbox.start()
         argv = self._sandbox.stdio_command(server.command, server.env)
         host_env = {key: os.environ[key] for key in _DOCKER_ENV_KEYS if key in os.environ}
-        client = MCPStdioClient(
+        factory = self._client_factory or MCPStdioClient
+        client = factory(
             argv,
             {},
             allow_stdio=True,
             server_name=server.name,
             host_env=host_env,
+        )
+        warm_cache = getattr(client, "warm_cache", None)
+        if not callable(warm_cache):
+            raise TypeError("the MCP client factory returned a client without warm_cache()")
+        await warm_cache(
+            OrchidAuthContext(access_token="coding-mcp", tenant_key="coding"),
         )
         now = self._now()
         if now.tzinfo is None:

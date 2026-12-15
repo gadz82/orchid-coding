@@ -73,7 +73,7 @@ from .run.session import (
     WorkspaceSnapshot,
 )
 from .run.task import CodingTaskSpec, RunTask, TaskOutcome
-from .sandbox.base import OrchidSandbox
+from .sandbox.base import OrchidSandbox, SandboxNotStartedError
 from .sandbox.docker import OrchidDockerSandbox
 from .store.base import CodingDecision, CodingRun, OrchidCodingStore
 from .store.redacting import redacting_store
@@ -210,6 +210,48 @@ class _NullExecutor:
 
     async def dispose(self) -> None:
         return None
+
+
+async def _dispose_best_effort(sandbox: OrchidSandbox) -> None:
+    try:
+        await sandbox.dispose()
+    except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+        pass
+
+
+class _CoordinatedSandbox(OrchidSandbox):
+    """Proxy that serializes sandbox disposal against in-flight MCP launches."""
+
+    def __init__(self, inner: OrchidSandbox, lock: asyncio.Lock) -> None:
+        self._inner = inner
+        self._lock = lock
+        self._disposed = False
+
+    async def start(self) -> None:
+        if self._disposed:
+            raise SandboxNotStartedError("the run sandbox was disposed")
+        await self._inner.start()
+
+    async def execute(self, argv, *, timeout: float | None = None):
+        return await self._inner.execute(argv, timeout=timeout)
+
+    async def read_text(self, path: str) -> str:
+        return await self._inner.read_text(path)
+
+    async def write_text(self, path: str, content: str) -> None:
+        await self._inner.write_text(path, content)
+
+    def stdio_command(self, argv, env):
+        if self._disposed:
+            raise SandboxNotStartedError("the run sandbox was disposed")
+        return self._inner.stdio_command(argv, env)
+
+    async def dispose(self) -> None:
+        async with self._lock:
+            if self._disposed:
+                return
+            self._disposed = True
+            await self._inner.dispose()
 
 
 class _GitWorkspacePort:
@@ -408,11 +450,15 @@ class OrchidCodingAgent:
             return
         self._closed = True
         sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
-        for sandbox in sandboxes.values():
-            try:
-                await sandbox.dispose()
-            except Exception:  # noqa: BLE001, S110 - closing the store still has to run
-                pass
+        for run_id, sandbox in sandboxes.items():
+            lock = self._mcp_locks.get(run_id)
+            if lock is None:
+                await _dispose_best_effort(sandbox)
+            else:
+                async with lock:
+                    await _dispose_best_effort(sandbox)
+        self._run_sandboxes.clear()
+        self._mcp_locks.clear()
         try:
             await self._store.close()
         except Exception as exc:
@@ -911,10 +957,10 @@ class OrchidCodingAgent:
                     raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
                 workspace = await asyncio.to_thread(self._workspace.load, run)
                 workspace_root = workspace.root
-                sandbox = self._sandbox
-                owned_new = False
+                sandbox = self._run_sandboxes.get(run_id)
                 if sandbox is None:
-                    sandbox = self._run_sandboxes.get(run_id)
+                    sandbox = self._sandbox
+                owned_new = False
                 if sandbox is None:
                     sandbox = self._mcp_sandboxes.get(run_id)
                     if sandbox is None:
@@ -981,8 +1027,7 @@ class OrchidCodingAgent:
             keep_worktree=self._config.workspace.keep_worktree,
         )
         try:
-            sandbox = self._sandbox_for(workspace)
-            self._run_sandboxes[run_id] = sandbox
+            sandbox = self._register_run_sandbox(run_id, self._sandbox_for(workspace))
             orchestrator = self._build_orchestrator(sandbox, workspace.root)
             session = self._build_session(
                 run_id=run_id,
@@ -1032,8 +1077,7 @@ class OrchidCodingAgent:
             if run is None:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
             workspace = await asyncio.to_thread(self._workspace.load, run)
-            sandbox = self._sandbox_for(workspace)
-            self._run_sandboxes[run_id] = sandbox
+            sandbox = self._register_run_sandbox(run_id, self._sandbox_for(workspace))
             orchestrator = self._build_orchestrator(sandbox, workspace.root)
             port = _GitWorkspacePort(
                 self._workspace,
@@ -1158,6 +1202,12 @@ class OrchidCodingAgent:
             code_rag=code_rag,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
+
+    def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:
+        lock = self._mcp_locks.setdefault(run_id, asyncio.Lock())
+        managed = sandbox if sandbox is self._sandbox else _CoordinatedSandbox(sandbox, lock)
+        self._run_sandboxes[run_id] = managed
+        return managed
 
     def _sandbox_for(self, workspace: OrchidWorkspace) -> OrchidSandbox:
         if self._sandbox is not None:
