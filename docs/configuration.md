@@ -281,7 +281,7 @@ their evidence run ids are stamped from the run, evaluator calls consume the per
 duplicate pending/conflicted statements merge evidence using gate-normalized statements without
 re-evaluating (requiring human approval; invalid/out-of-ceiling scopes are not merged), a missing
 evaluator rejects without consuming the call budget, and conflicting global proposals persist with
-`tenant_key=None`. Approving a `conflicted` row supersedes conflicting active rows of the same
+`tenant_key=None`. Approving a `conflicted` or `proposed` row supersedes conflicting active rows of the same
 scope/tenant to `stale` and records their ids (both `conflicted` and `proposed` rows); model evidence values are capped at 300 chars.
 Pending dedupe is also applied after evaluator scope resolution when the declared scope was
 skipped, and approved context-write approvals without valid stored content fail closed on resume.
