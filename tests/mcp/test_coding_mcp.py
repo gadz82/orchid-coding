@@ -535,3 +535,66 @@ async def test_teardown_waits_for_an_in_flight_launch_and_then_refuses_new_start
     with pytest.raises(SandboxNotStartedError):
         await coordinated.start()
     assert inner.disposed == 1
+
+
+@pytest.mark.asyncio
+async def test_a_factory_client_without_warm_cache_writes_no_audit(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+
+    class NoWarm:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+    manager = CodingMcpManager(
+        [McpServerConfig(name="echo", command=["python"], allow_stdio=True)],
+        run_id=RUN_ID,
+        sandbox=FakeMcpSandbox(),  # type: ignore[arg-type]
+        store=store,
+        workspace_root=tmp_path / "worktree",
+        client_factory=NoWarm,
+    )
+    try:
+        with pytest.raises(TypeError, match="warm_cache"):
+            await manager.start("echo")
+        audit = await store.list_host_tool_invocations(RUN_ID)
+    finally:
+        await store.close()
+
+    assert audit == []
+
+
+@pytest.mark.asyncio
+async def test_facade_close_waits_for_an_owned_sandbox_lock(tmp_path: Path) -> None:
+    import asyncio
+
+    class Owned(FakeMcpSandbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.disposed = 0
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    store = await _store(tmp_path)
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees"),  # type: ignore[arg-type]
+    )
+    sandbox = Owned()
+    facade._mcp_sandboxes[RUN_ID] = sandbox  # type: ignore[assignment]
+    lock = asyncio.Lock()
+    facade._mcp_locks[RUN_ID] = lock
+    await lock.acquire()
+    closing = asyncio.create_task(facade.close())
+    await asyncio.sleep(0)
+    assert sandbox.disposed == 0
+    lock.release()
+    await closing
+
+    assert sandbox.disposed == 1

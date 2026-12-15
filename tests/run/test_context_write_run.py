@@ -11,11 +11,12 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from orchid_coding.agents.roles import CodingRole, CodingRoles
+from orchid_coding.compat.context_write import plan_context_write
 from orchid_coding.config.schema import LimitsConfig, ReviewConfig
 from orchid_coding.report import ReportBuilder
 from orchid_coding.run.orchestrator import CodingOrchestrator
 from orchid_coding.run.pause import PauseManager
-from orchid_coding.store import CodingRun, OrchidSQLiteCodingStore
+from orchid_coding.store import CodingApproval, CodingRun, OrchidSQLiteCodingStore
 from tests.run.test_orchestrator import (
     IMPLEMENTER_MODEL,
     FakeApplierFactory,
@@ -23,6 +24,8 @@ from tests.run.test_orchestrator import (
     FakeModelFactory,
     FakeSandbox,
     _context,
+    _fail,
+    _implementer_json,
     _ok,
     _roles,
     _task,
@@ -272,3 +275,140 @@ async def test_reviewer_sees_context_write_diff_and_outcome_records_it(tmp_path:
     assert "FIRST_CONTEXT_RULE" in reviewer_messages[0]
     assert "SECOND_CONTEXT_RULE" in reviewer_messages[1]
     assert "SECOND_CONTEXT_RULE" in (root / "AGENTS.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_resume_applies_approved_context_write_even_when_model_omits_it(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    clock = FakeClock(NOW)
+    long_content = "A" * 5000
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [
+                AIMessage(content=_context_write_json(content=long_content)),
+                AIMessage(content=_implementer_json()),
+            ]
+        }
+    )
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_ok()]),
+        applier_factory=FakeApplierFactory(),
+        pause_manager=PauseManager(store, clock=clock),
+        limits=LimitsConfig(max_attempts_per_task=1),
+        clock=clock,
+    )
+    context = replace(_context(root), tenant_key="tenant-a")
+    try:
+        first = await orchestrator.execute(_task(1), context)
+        approval = (await store.list_approvals(RUN_ID))[0]
+        await store.decide_approval(approval.id, "approve", at=NOW_ISO)
+        # Resume returns no context_write at all; the approved write must still apply.
+        second = await orchestrator.execute(_task(1), context)
+        written = (root / "AGENTS.md").read_text(encoding="utf-8")
+        edits = await store.list_edits(RUN_ID)
+    finally:
+        await store.close()
+
+    assert first.status == "paused"
+    assert second.status == "committed"
+    assert long_content in written
+    assert edits[0].op == "context_write"
+    payload = second.payload["edits"]
+    assert payload[0]["op"] == "context_write"
+    assert len(payload[0]["new_text"]) < len(long_content)
+
+
+@pytest.mark.asyncio
+async def test_approved_context_write_is_idempotent_across_retry_attempts(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    clock = FakeClock(NOW)
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [
+                AIMessage(content=_context_write_json(content="RETRY_SAFE_RULE")),
+                AIMessage(content=_implementer_json()),
+                AIMessage(content=_implementer_json()),
+            ]
+        }
+    )
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_fail(), _ok()]),
+        applier_factory=FakeApplierFactory(),
+        pause_manager=PauseManager(store, clock=clock),
+        limits=LimitsConfig(max_attempts_per_task=2),
+        clock=clock,
+    )
+    context = replace(_context(root), tenant_key="tenant-a")
+    try:
+        first = await orchestrator.execute(_task(1), context)
+        approval = (await store.list_approvals(RUN_ID))[0]
+        await store.decide_approval(approval.id, "approve", at=NOW_ISO)
+        second = await orchestrator.execute(_task(1), context)
+        edits = await store.list_edits(RUN_ID)
+    finally:
+        await store.close()
+
+    assert first.status == "paused"
+    assert second.status == "committed"
+    assert "RETRY_SAFE_RULE" in (root / "AGENTS.md").read_text(encoding="utf-8")
+    assert len([edit for edit in edits if edit.op == "context_write"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_response_content_must_match_the_approved_stored_content(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    clock = FakeClock(NOW)
+    proposal = plan_context_write(root, "AGENTS.md", "ORIGINAL_SECRET_CONTENT", run_id=RUN_ID)
+    task = _task(1)
+    approval = await store.create_approval(
+        CodingApproval(
+            id="approval-1",
+            run_id=RUN_ID,
+            task_id=task.id,
+            kind="agents_md_write",
+            request={
+                "kind": "agents_md_write",
+                "summary": "write",
+                "risk": "high",
+                "path": "AGENTS.md",
+                "diff": proposal.diff,
+                "before_sha256": proposal.before_sha256,
+                "after_sha256": proposal.after_sha256,
+                "context_content": "REDACTED_CONTENT",
+            },
+            created_at=NOW_ISO,
+        )
+    )
+    await store.decide_approval(approval.id, "approve", at=NOW_ISO)
+    factory = FakeModelFactory(
+        {IMPLEMENTER_MODEL: [AIMessage(content=_context_write_json(content="ORIGINAL_SECRET_CONTENT"))]}
+    )
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([]),
+        applier_factory=FakeApplierFactory(),
+        pause_manager=PauseManager(store, clock=clock),
+        limits=LimitsConfig(max_attempts_per_task=1),
+        clock=clock,
+    )
+    try:
+        outcome = await orchestrator.execute(task, replace(_context(root), tenant_key="tenant-a"))
+        edits = await store.list_edits(RUN_ID)
+        written = (root / "AGENTS.md").read_text(encoding="utf-8")
+    finally:
+        await store.close()
+
+    assert outcome.status == "paused"
+    assert edits == []
+    assert "ORIGINAL_SECRET_CONTENT" not in written

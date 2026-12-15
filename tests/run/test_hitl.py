@@ -29,7 +29,7 @@ from orchid_coding.run.session import (
     WorkspaceSnapshot,
 )
 from orchid_coding.run.task import CodingTaskSpec
-from orchid_coding.store import CodingRun, OrchidSQLiteCodingStore
+from orchid_coding.store import CodingApproval, CodingRun, OrchidSQLiteCodingStore
 from orchid_coding.workspace.workspace import OrchidWorkspace
 
 NOW = datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
@@ -319,19 +319,27 @@ async def test_agents_md_write_must_be_high_risk(store: OrchidSQLiteCodingStore)
     run = await _seed_run(store)
     manager = PauseManager(store, clock=FakeClock())
 
-    with pytest.raises(ApprovalInvalidError, match="high-risk"):
-        await manager.pause(
-            run,
-            replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="medium"),
+    def bound(**changes):
+        base = _request(kind="agents_md_write", path="AGENTS.md")
+        base = replace(
+            base,
+            risk="high",
+            before_sha256="a" * 64,
+            after_sha256="b" * 64,
+            context_content="managed guidance",
         )
+        return replace(base, **changes)
 
-    with pytest.raises(ApprovalInvalidError, match="context-file path"):
-        await manager.pause(run, replace(_request(kind="agents_md_write"), risk="high"))
+    with pytest.raises(ApprovalInvalidError, match="high-risk"):
+        await manager.pause(run, bound(risk="medium"))
 
-    outcome = await manager.pause(
-        run,
-        replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="high"),
-    )
+    with pytest.raises(ApprovalInvalidError, match="agents_md_write needs"):
+        await manager.pause(run, replace(bound(before_sha256=None, after_sha256=None), path="AGENTS.md"))
+
+    with pytest.raises(ApprovalInvalidError, match="context content"):
+        await manager.pause(run, bound(context_content=None))
+
+    outcome = await manager.pause(run, bound())
     assert outcome.required is True
 
 
@@ -687,3 +695,29 @@ async def test_reject_feedback_reaches_the_next_attempt(store: OrchidSQLiteCodin
     assert decision.run_result.status == "completed"
     assert [call[1] for call in executor.calls] == [1, 2, 2]
     assert executor.calls[2][3] == "use the existing helper"
+
+
+async def test_reading_a_malformed_agents_md_approval_is_refused(store: OrchidSQLiteCodingStore) -> None:
+    run = await _seed_run(store)
+    manager = PauseManager(store, clock=FakeClock())
+    await store.create_approval(
+        CodingApproval(
+            id="bad-approval",
+            run_id=run.id,
+            task_id="task-1",
+            kind="agents_md_write",
+            request={
+                "kind": "agents_md_write",
+                "summary": "write",
+                "risk": "high",
+                "path": "AGENTS.md",
+                "before_sha256": "a" * 64,
+                "after_sha256": "b" * 64,
+                "context_content": "",
+            },
+            created_at="2026-12-11T09:00:00+00:00",
+        )
+    )
+
+    with pytest.raises(ApprovalInvalidError, match="context content"):
+        await manager.pending(run.id)

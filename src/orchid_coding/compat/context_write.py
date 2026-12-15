@@ -147,12 +147,17 @@ async def apply_context_write(
         )
     approved_before = _request_value(approval, "before_sha256")
     approved_after = _request_value(approval, "after_sha256")
-    if approved_before is not None and approved_before != proposal.before_sha256:
+    if approved_before is None or approved_after is None:
+        raise ContextWriteError(
+            "the agents_md_write approval must bind before_sha256 and after_sha256",
+            code="context_write_approval_mismatch",
+        )
+    if approved_before != proposal.before_sha256:
         raise ContextWriteError(
             "the context file no longer matches the baseline the approval covered",
             code="context_write_stale",
         )
-    if approved_after is not None and approved_after != proposal.after_sha256:
+    if approved_after != proposal.after_sha256:
         raise ContextWriteError(
             "the proposed context write does not match the approved plan",
             code="context_write_approval_mismatch",

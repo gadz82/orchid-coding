@@ -230,12 +230,14 @@ matching high-risk `agents_md_write` approval bound to the run and path; the wri
 as the agent-facing API over the same guardrails. Implementer responses may also carry an optional
 `context_write` object (`path` plus non-empty `content`, max 20,000 chars) with empty or populated
 `edits`: the orchestrator plans the managed block, pauses with a high-risk `agents_md_write`
-approval bound to run/task/path and the planned before/after SHA-256 hashes, and applies/journals
-it on resume only for the approved hashes (content or file changes require re-approval; each
-approved hash applies once per task, so a later distinct write needs a new approval); the applied
-context edit is part of reviewer diff input and the task outcome payload. A refused target becomes
-a failed attempt without writing or requesting an `agents_md_write` approval (after max attempts
-the task may pause with the generic edit approval).
+approval binding run/task/path, the planned before/after SHA-256 hashes and the approved content,
+and applies/journals it on resume deterministically even when the implementer omits
+`context_write` (content or file changes require re-approval; approvals without hashes/content are
+refused; each approved hash applies once per task, so a later distinct write needs a new
+approval); the applied context edit is part of reviewer diff input and the task outcome payload
+(context `new_text` clipped to 4000 chars). A refused target becomes a failed attempt without
+writing or requesting an `agents_md_write` approval (after max attempts the task may pause with the
+generic edit approval).
 
 ## `memory`
 
@@ -278,7 +280,8 @@ their evidence run ids are stamped from the run, evaluator calls consume the per
 duplicate pending/conflicted statements merge evidence using gate-normalized statements without
 re-evaluating (requiring human approval; invalid/out-of-ceiling scopes are not merged), a missing
 evaluator rejects without consuming the call budget, and conflicting global proposals persist with
-`tenant_key=None`.
+`tenant_key=None`. Approving a `conflicted` row supersedes conflicting active rows of the same
+scope/tenant to `stale` and records their ids; model evidence values are capped at 300 chars.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,
@@ -310,7 +313,7 @@ enabled and a writer is present the orchestrator reindexes the repo map whenever
 content fingerprint changes between tasks (so files edited by a task are reindexed rather than
 left stale until a new run/resume) and retrieves `top_k` results for each task's goal with the
 run's tenant scope, over-fetching in bounded rounds when stale rows occupy the top results
-(deduplicating results and capped; may return fewer than `top_k`) and appending them to the
+(deduplicating results and capped; may return fewer than `top_k` at the round/cap bound) and appending them to the
 instructions segment as `[UNTRUSTED CODE RAG RESULTS]` (neutralized against delimiter escapes,
 metadata including `lineno` clipped). Stale, escaping, invalid-path or cross-tenant documents are
 excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are made, and file

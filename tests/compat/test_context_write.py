@@ -39,6 +39,7 @@ class FixedClock:
 
 
 def _approval(
+    proposal=None,
     *,
     decision: str | None = "approve",
     kind: str = "agents_md_write",
@@ -47,12 +48,19 @@ def _approval(
     run_id: str = RUN_ID,
     decided_at: str | None = NOW,
 ) -> CodingApproval:
+    request = {
+        "summary": "write the agent instructions",
+        "risk": risk,
+        "path": path,
+        "before_sha256": proposal.before_sha256 if proposal is not None else "a" * 64,
+        "after_sha256": proposal.after_sha256 if proposal is not None else "b" * 64,
+    }
     return CodingApproval(
         id="approval-1",
         run_id=run_id,
         task_id=TASK_ID,
         kind=kind,
-        request={"summary": "write the agent instructions", "risk": risk, "path": path},
+        request=request,
         created_at=NOW,
         decision=decision,
         decided_at=decided_at,
@@ -121,7 +129,7 @@ async def test_crlf_outside_the_block_is_preserved(tmp_path: Path) -> None:
     target.write_bytes(original)
 
     proposal = _plan(root, "managed")
-    result = await apply_context_write(proposal, approval=_approval())
+    result = await apply_context_write(proposal, approval=_approval(proposal))
 
     raw = target.read_bytes()
     assert result.applied is True
@@ -155,21 +163,21 @@ async def test_applying_requires_a_high_risk_agents_md_write_approval(tmp_path: 
     with pytest.raises(ContextWriteError) as missing:
         await apply_context_write(proposal, approval=None)
     with pytest.raises(ContextWriteError) as wrong_kind:
-        await apply_context_write(proposal, approval=_approval(kind="edit"))
+        await apply_context_write(proposal, approval=_approval(proposal, kind="edit"))
     with pytest.raises(ContextWriteError) as low_risk:
-        await apply_context_write(proposal, approval=_approval(risk="medium"))
+        await apply_context_write(proposal, approval=_approval(proposal, risk="medium"))
     with pytest.raises(ContextWriteError) as rejected:
-        await apply_context_write(proposal, approval=_approval(decision="reject"))
+        await apply_context_write(proposal, approval=_approval(proposal, decision="reject"))
     with pytest.raises(ContextWriteError) as pending:
-        await apply_context_write(proposal, approval=_approval(decided_at=None))
+        await apply_context_write(proposal, approval=_approval(proposal, decided_at=None))
     with pytest.raises(ContextWriteError) as mismatch:
-        await apply_context_write(proposal, approval=_approval(path="SKILL.md"))
+        await apply_context_write(proposal, approval=_approval(proposal, path="SKILL.md"))
     with pytest.raises(ContextWriteError) as missing_path:
-        await apply_context_write(proposal, approval=_approval(path=None))
+        await apply_context_write(proposal, approval=_approval(proposal, path=None))
     with pytest.raises(ContextWriteError) as other_run:
-        await apply_context_write(proposal, approval=_approval(run_id="run-2"))
+        await apply_context_write(proposal, approval=_approval(proposal, run_id="run-2"))
     with pytest.raises(ContextWriteError) as no_risk:
-        await apply_context_write(proposal, approval=_approval(risk=""))
+        await apply_context_write(proposal, approval=_approval(proposal, risk=""))
 
     assert missing.value.code == "context_write_approval_required"
     assert wrong_kind.value.code == "context_write_approval_required"
@@ -194,7 +202,7 @@ async def test_applying_writes_the_file_and_journals_a_context_edit(tmp_path: Pa
         proposal = _plan(root)
         result = await apply_context_write(
             proposal,
-            approval=_approval(),
+            approval=_approval(proposal),
             store=store,
             at=NOW,
         )
@@ -238,6 +246,9 @@ async def test_a_pause_manager_approval_is_bound_to_the_proposal(tmp_path: Path)
                 diff=proposal.diff,
                 risk="high",
                 path="AGENTS.md",
+                before_sha256=proposal.before_sha256,
+                after_sha256=proposal.after_sha256,
+                context_content="managed",
             ),
         )
         assert outcome.approval is not None
@@ -277,7 +288,7 @@ async def test_the_report_keeps_code_and_context_edits_apart(tmp_path: Path) -> 
             )
         )
         proposal = _plan(root)
-        await apply_context_write(proposal, approval=_approval(), store=store)
+        await apply_context_write(proposal, approval=_approval(proposal), store=store)
         report = await ReportBuilder(clock=lambda: datetime(2026, 12, 14, 12, 0, tzinfo=UTC)).build(store, RUN_ID)
     finally:
         await store.close()
@@ -293,10 +304,10 @@ async def test_a_second_apply_is_a_no_op(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     root.mkdir()
     first = _plan(root)
-    await apply_context_write(first, approval=_approval())
+    await apply_context_write(first, approval=_approval(first))
     second = _plan(root)
 
-    result = await apply_context_write(second, approval=_approval())
+    result = await apply_context_write(second, approval=_approval(second))
 
     assert second.changed is False
     assert result.applied is False
@@ -313,7 +324,7 @@ async def test_apply_refuses_a_file_that_changed_after_planning(tmp_path: Path) 
     target.write_text("changed by the operator\n", encoding="utf-8")
 
     with pytest.raises(ContextWriteError) as caught:
-        await apply_context_write(proposal, approval=_approval())
+        await apply_context_write(proposal, approval=_approval(proposal))
 
     assert caught.value.code == "context_write_stale"
     assert target.read_text(encoding="utf-8") == "changed by the operator\n"
@@ -329,7 +340,7 @@ async def test_a_repository_planted_symlink_cannot_redirect_the_write(tmp_path: 
     (root / ".AGENTS.md.orchid-tmp").symlink_to(outside)
 
     proposal = _plan(root)
-    result = await apply_context_write(proposal, approval=_approval())
+    result = await apply_context_write(proposal, approval=_approval(proposal))
 
     assert result.applied is True
     assert outside.read_text(encoding="utf-8") == "outside content"
@@ -393,6 +404,9 @@ async def test_pending_restores_the_approval_path(tmp_path: Path) -> None:
                 diff=proposal.diff,
                 risk="high",
                 path="AGENTS.md",
+                before_sha256=proposal.before_sha256,
+                after_sha256=proposal.after_sha256,
+                context_content="managed",
             ),
         )
         pending = await manager.pending(RUN_ID)
@@ -459,8 +473,9 @@ async def test_applying_preserves_the_existing_file_mode(tmp_path: Path) -> None
     target = root / "AGENTS.md"
     target.write_text("existing\n", encoding="utf-8")
     target.chmod(0o600)
+    proposal = _plan(root)
 
-    await apply_context_write(_plan(root), approval=_approval())
+    await apply_context_write(proposal, approval=_approval(proposal))
 
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
@@ -518,7 +533,7 @@ async def test_the_facade_plans_dry_run_and_applies_only_with_a_high_risk_approv
         assert target.read_text(encoding="utf-8") == "existing rule\n"
         assert "managed facade rule" in proposal.after
 
-        approval = await store.create_approval(_approval(decision=None, decided_at=None))
+        approval = await store.create_approval(_approval(proposal, decision=None, decided_at=None))
         with pytest.raises(CodingFacadeError) as pending:
             await facade.apply_context_write(RUN_ID, proposal, approval.id)
         assert pending.value.code == "context_write_approval_denied"
@@ -645,15 +660,7 @@ async def test_approval_hashes_reject_content_swap_and_stale_baseline(tmp_path: 
     target = root / "AGENTS.md"
     target.write_text("# Rules\n", encoding="utf-8")
     approved = _plan(root, "approved content")
-    approval = _approval()
-    approval = replace(
-        approval,
-        request={
-            **approval.request,
-            "before_sha256": approved.before_sha256,
-            "after_sha256": approved.after_sha256,
-        },
-    )
+    approval = _approval(approved)
     swapped = _plan(root, "unreviewed content")
     with pytest.raises(ContextWriteError) as content_swap:
         await apply_context_write(swapped, approval=approval)
@@ -665,3 +672,21 @@ async def test_approval_hashes_reject_content_swap_and_stale_baseline(tmp_path: 
     assert content_swap.value.code == "context_write_approval_mismatch"
     assert stale_baseline.value.code == "context_write_stale"
     assert target.read_text(encoding="utf-8") == "# Rules changed by operator\n"
+
+
+@pytest.mark.asyncio
+async def test_approval_without_hashes_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    proposal = _plan(root)
+    unbound = _approval(proposal)
+    unbound = replace(
+        unbound,
+        request={"summary": "write", "risk": "high", "path": "AGENTS.md"},
+    )
+
+    with pytest.raises(ContextWriteError) as caught:
+        await apply_context_write(proposal, approval=unbound)
+
+    assert caught.value.code == "context_write_approval_mismatch"
+    assert not (root / "AGENTS.md").exists()
