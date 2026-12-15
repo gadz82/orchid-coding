@@ -347,6 +347,14 @@ async def test_a_real_path_config_submits_asynchronously_with_local_dispatcher(t
         assert response is not None
         assert response.status_code == 200
         assert response.json()["run_id"] == run_id
+        for _ in range(100):
+            response = await client.get(f"/coding/runs/{run_id}")
+            if response.status_code == 200 and response.json().get("status") == "completed":
+                break
+            await asyncio.sleep(0.01)
+        assert response is not None
+        assert response.status_code == 200
+        assert response.json()["status"] == "completed"
     for facade in created:
         await facade.close()
 
@@ -398,3 +406,74 @@ def _capture_facades(monkeypatch, facade_module):
 
     monkeypatch.setattr(facade_module.OrchidCodingAgent, "from_config_path", classmethod(capture))
     return created
+
+
+@pytest.mark.asyncio
+async def test_a_background_failure_before_the_run_row_is_logged_with_the_run_id(tmp_path, monkeypatch, caplog) -> None:
+    import asyncio
+
+    import httpx
+
+    import orchid_coding.facade as facade_module
+    from tests.cli.test_commands import _write_config
+
+    class FailingGit:
+        base_ref = "main"
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def create(self, run_id):
+            raise RuntimeError("git create exploded")
+
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FailingGit)
+    created = _capture_facades(monkeypatch, facade_module)
+    config = SimpleNamespace(coding=str(config_path))
+    auth = lambda: SimpleNamespace(tenant_key="t1", user_id="u1")
+    app = FastAPI()
+    app.include_router(build_router(config, auth))
+    caplog.set_level("ERROR")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        accepted = await client.post("/coding/runs", json={"goal": "Fix", "acceptance": []})
+        run_id = accepted.json()["run_id"]
+        assert accepted.status_code == 202
+        for _ in range(100):
+            if run_id in caplog.text:
+                break
+            await asyncio.sleep(0.01)
+        missing = await client.get(f"/coding/runs/{run_id}")
+    assert missing.status_code == 404
+    assert run_id in caplog.text
+    assert "git create exploded" in caplog.text
+    for facade in created:
+        await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_the_local_dispatcher_ignores_non_task_signals(caplog) -> None:
+    from orchid_coding.api.router import _LocalSignalEmitter
+
+    class Facade:
+        def __init__(self) -> None:
+            self.starts = []
+
+        async def start(self, payload):
+            self.starts.append(payload)
+
+        async def submit(self, spec, **kwargs):
+            return "x"
+
+        async def status(self, run_id):
+            return None
+
+    facade = Facade()
+    emitter = _LocalSignalEmitter()
+    emitter.attach(facade)
+    caplog.set_level("WARNING")
+
+    await emitter.emit(SimpleNamespace(type="coding.feedback.requested", payload={"run_id": "r"}))
+
+    assert facade.starts == []
+    assert "unsupported signal type" in caplog.text

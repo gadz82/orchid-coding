@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from ..run.task import CodingTaskSpec
 __all__ = ["CodingDecisionBody", "CodingRunCreate", "build_router"]
 
 _DEFAULT_DIFF_CAP = 200_000
+logger = logging.getLogger(__name__)
 
 
 class CodingRunCreate(BaseModel):
@@ -339,13 +341,18 @@ class _LocalSignalEmitter:
         facade = self._facade
         if facade is None:
             raise RuntimeError("the coding facade is not configured")
+        signal_type = getattr(envelope, "type", None)
+        if signal_type not in {None, "coding.task.requested"}:
+            logger.warning("coding local dispatcher ignored unsupported signal type %r", signal_type)
+            return envelope
         payload = dict(getattr(envelope, "payload", {}) or {})
+        run_id = payload.get("run_id")
 
         async def run() -> None:
             try:
                 await facade.start(payload)
-            except Exception:  # noqa: BLE001, S110 - the run row records the failure; the HTTP request already returned 202
-                pass
+            except Exception:
+                logger.exception("coding background run %s failed before completion", run_id)
 
         task = asyncio.create_task(run())
         self._tasks.add(task)
