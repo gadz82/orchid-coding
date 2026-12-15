@@ -334,9 +334,12 @@ fingerprinting runs only when a writer is configured.
   in-process background dispatcher (so the 202 submission still starts asynchronously in that
   process); pass `signal_emitter` on the router config to use the host emitter instead. Before the
   run row exists, tenant-filtered `GET /coding/runs/{id}`/`GET /coding/runs` report the submission
-  as `queued`; a background failure before row creation is persisted as a failed tenant-owned run
-  with its detail, and `facade.close()` cancels/awaits local dispatcher tasks before closing the
-  store.
+  as `queued` (storeless list included; newest-first combined rows with durable fields); a
+  background failure/cancellation before row creation is persisted as a failed tenant-owned run
+  with its detail (failure logs redact secrets), POST after close returns 503, and `facade.close()`
+  is single-shot (rejecting new work with `facade_closed` while closing) and cancels/awaits local
+  dispatcher tasks (excluding a task closing itself) before closing the store.
+  Injected and owned sandbox teardown both share the per-run lock with MCP launches.
 - **Live feedback:** facade `send_feedback(run_id, text, *, idempotency_key=None)` for live async
   runs (`start`/`start_run_task`/live resume), `submit_feedback` signal
   `coding.feedback.requested`, Bloom runner idempotent `send_feedback`/`handle_feedback_signal`,

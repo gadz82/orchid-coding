@@ -598,3 +598,45 @@ async def test_facade_close_waits_for_an_owned_sandbox_lock(tmp_path: Path) -> N
     await closing
 
     assert sandbox.disposed == 1
+
+
+@pytest.mark.asyncio
+async def test_injected_sandbox_dispose_waits_for_the_run_mcp_lock(tmp_path: Path) -> None:
+    import asyncio
+
+    class Injected(FakeMcpSandbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.disposed = 0
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    store = await _store(tmp_path)
+    sandbox = Injected()
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees"),  # type: ignore[arg-type]
+        sandbox=sandbox,  # type: ignore[arg-type]
+    )
+    try:
+        registered = facade._register_run_sandbox(RUN_ID, sandbox)
+        lock = facade._mcp_locks[RUN_ID]
+        orchestrator = facade._build_orchestrator(registered, tmp_path, dispose_lock=lock)
+        assert registered is sandbox
+        await lock.acquire()
+        disposing = asyncio.create_task(orchestrator.dispose())
+        await asyncio.sleep(0)
+        assert sandbox.disposed == 0
+        lock.release()
+        await disposing
+    finally:
+        await store.close()
+
+    assert sandbox.disposed == 1
