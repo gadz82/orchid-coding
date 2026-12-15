@@ -2,6 +2,31 @@
 
 <!-- version list -->
 
+## v1.0.1 (2026-12-15)
+
+### Bug Fixes
+
+- **hardening**: Close v1 residual edges R-16..R-20
+  ([`fa27486`](https://github.com/gadz82/orchid-coding/commit/fa274862a484ec3260771b16c17799f222f70ca2))
+
+- **hardening**: Correct post-evaluation dedupe audit and docs binding wording
+  ([`7a6b25f`](https://github.com/gadz82/orchid-coding/commit/7a6b25fdd9f16add6f717171a6919d9c33c848d4))
+
+### Documentation
+
+- **context**: Record P-125 hardening guidance
+  ([`beeae77`](https://github.com/gadz82/orchid-coding/commit/beeae778fa5a45c155d1b958de320291f361aa55))
+
+- **hardening**: Align proposed supersede wording
+  ([`e637101`](https://github.com/gadz82/orchid-coding/commit/e637101f33ba2af776048f09893b11d997dfc4d1))
+
+- **hardening**: Align remaining supersede wording
+  ([`17fae4a`](https://github.com/gadz82/orchid-coding/commit/17fae4ad168df4b5d92f343c56d85662b9491dce))
+
+- **hardening**: Finish binding and clip notice alignment
+  ([`3380063`](https://github.com/gadz82/orchid-coding/commit/338006354e20be5d38f2fee04eb8870a633938f5))
+
+
 ## v1.0.0 (2026-12-15)
 
 - Initial Release
