@@ -276,3 +276,100 @@ def test_facade_builds_the_index_only_when_rag_is_enabled_and_injected(tmp_path:
     assert index is not None and index.enabled and index.has_reader and index.has_writer
     assert index.namespace == "code-ns"
     assert index.top_k == 3
+
+
+@pytest.mark.asyncio
+async def test_retrieval_overfetches_when_top_results_are_stale(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    stale_symbol = SymbolEntry(
+        path="src/stale.py",
+        qualname="stale",
+        kind="function",
+        lineno=1,
+        end_lineno=2,
+        signature="def stale()",
+    )
+    fresh_symbol = SymbolEntry(
+        path="src/app.py",
+        qualname="build",
+        kind="function",
+        lineno=1,
+        end_lineno=2,
+        signature="def build()",
+    )
+    (root / "src" / "stale.py").write_text("def stale():\n    return 1\n", encoding="utf-8")
+    stale_chunk = chunk_symbols(root / "src" / "stale.py", [stale_symbol])[0]
+    fresh_chunk = chunk_symbols(root / "src" / "app.py", [fresh_symbol])[0]
+    writer = MemoryWriter()
+    scope = OrchidRAGScope(tenant_id="tenant-a")
+    index = CodeRagIndex(root=root, writer=writer, enabled=True, namespace="code-ns", top_k=1)
+    await index.index_chunks([stale_chunk, fresh_chunk], scope=scope)
+    (root / "src" / "stale.py").write_text("def stale():\n    return 999\n", encoding="utf-8")
+    reader = MemoryReader(writer.documents)
+    index = CodeRagIndex(
+        root=root,
+        reader=reader,
+        writer=writer,
+        enabled=True,
+        namespace="code-ns",
+        top_k=1,
+    )
+
+    results = await index.retrieve("build", scope=scope)
+
+    assert len(results) == 1
+    assert results[0].document.metadata["path"] == "src/app.py"
+    assert [call[2] for call in reader.calls] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_code_changed_between_tasks_is_reindexed_before_retrieval(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    store = await _store(tmp_path)
+    writer = MemoryWriter()
+    reader = MemoryReader(writer.documents)
+    index = CodeRagIndex(
+        root=root,
+        reader=reader,
+        writer=writer,
+        enabled=True,
+        namespace="code-ns",
+        top_k=2,
+    )
+    orchestrator, factory = _orchestrator(store, root, index, responses=2)
+    try:
+        first = await orchestrator.execute(_task(1), replace(_context(root), tenant_key="tenant-a"))
+        (root / "src" / "app.py").write_text("def build():\n    return 99\n", encoding="utf-8")
+        second = await orchestrator.execute(_task(2), replace(_context(root), tenant_key="tenant-a"))
+        messages = "\n".join(str(message.content) for call in factory.calls(IMPLEMENTER_MODEL) for message in call)
+    finally:
+        await store.close()
+
+    assert first.status == "committed"
+    assert second.status == "committed"
+    assert len(writer.calls) >= 2
+    assert "return 99" in messages
+
+
+@pytest.mark.asyncio
+async def test_invalid_metadata_path_is_excluded_without_crashing(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    reader = MemoryReader(
+        [
+            OrchidDocument(
+                id="bad-path",
+                page_content="def bad():\n    return 1\n",
+                metadata={
+                    "path": "src/\x00a.py",
+                    "qualname": "bad",
+                    "source_hash": "a" * 64,
+                    "tenant_id": "tenant-a",
+                },
+            )
+        ]
+    )
+    index = CodeRagIndex(root=root, reader=reader, enabled=True, namespace="code-ns", top_k=5)
+
+    results = await index.retrieve("bad", scope=OrchidRAGScope(tenant_id="tenant-a"))
+
+    assert results == ()

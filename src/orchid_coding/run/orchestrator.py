@@ -39,6 +39,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
 from ..agents.prompts import (
+    ContextWriteRequest,
     PromptParseError,
     build_implementer_messages,
     build_planner_messages,
@@ -52,6 +53,7 @@ from ..agents.reviewer import (
 )
 from ..agents.roles import CodingRole, CodingRoles
 from ..compat.agents_md import build_instructions_provider
+from ..compat.context_write import ContextWriteError, apply_context_write, plan_context_write
 from ..config.schema import (
     CompatConfig,
     ContextConfig,
@@ -70,7 +72,7 @@ from ..context.assembler import (
 )
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
-from ..edit.ir import EditResult, SymbolEdit
+from ..edit.ir import EditResult, SymbolAnchor, SymbolEdit
 from ..memory.evaluator import MemoryPromotionEvaluator
 from ..memory.gates import MemoryGate
 from ..memory.service import MemoryPromotionService
@@ -194,6 +196,7 @@ class _AppliedEdit:
     result: EditResult
     before_text: str = ""
     after_text: str = ""
+    context_write: bool = False
 
 
 # ORCHID-MEM: 01a26996-0078-7bf6-bfd2-d241c42b07db — Planner, implementer, edit application, sandbox verification and pause requests.
@@ -247,7 +250,7 @@ class CodingOrchestrator:
         self._review_config = review_config or ReviewConfig()
         self._declared_tools = dict(declared_tools or {})
         self._code_rag = code_rag
-        self._code_rag_indexed: set[str] = set()
+        self._code_rag_indexed: dict[str, tuple[str, ...]] = {}
         self._memory_service: MemoryPromotionService | None = None
         if promotion_config is not None and promotion_config.enabled:
             self._memory_service = MemoryPromotionService(
@@ -405,7 +408,36 @@ class CodingOrchestrator:
                 else:
                     last_edits = edits
                     last_memory_proposals = parsed.memory_proposals
-                    if edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
+                    context_failure: _Failure | None = None
+                    if parsed.context_write is not None:
+                        try:
+                            write_result = await self._process_context_write(task, context, parsed.context_write)
+                        except ContextWriteError as exc:
+                            context_failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
+                        else:
+                            if isinstance(write_result, tuple):
+                                detail, diff_text, path, before_sha, after_sha = write_result
+                                return await self._pause(
+                                    task,
+                                    "agents_md_write",
+                                    detail,
+                                    kind="agents_md_write",
+                                    verdict=last_verdict,
+                                    proposed=edits,
+                                    applied=tuple(applied),
+                                    verifier_runs=last_verifier,
+                                    attempt=attempt,
+                                    reviews=reviews,
+                                    diff=diff_text,
+                                    path=path,
+                                    before_sha256=before_sha,
+                                    after_sha256=after_sha,
+                                )
+                            if write_result is not None:
+                                applied.append(write_result)
+                    if context_failure is not None:
+                        failure = context_failure
+                    elif edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
                         return await self._pause(
                             task,
                             "edit_ceiling",
@@ -419,14 +451,15 @@ class CodingOrchestrator:
                             attempt=attempt,
                             reviews=reviews,
                         )
-                    failure = await self._apply_edits(
-                        task,
-                        edits,
-                        applier,
-                        applied,
-                        context.workspace.root,
-                    )
-                    edit_rounds += len(edits)
+                    else:
+                        failure = await self._apply_edits(
+                            task,
+                            edits,
+                            applier,
+                            applied,
+                            context.workspace.root,
+                        )
+                        edit_rounds += len(edits)
                     if failure is None:
                         try:
                             failure = await self._review(
@@ -600,17 +633,14 @@ class CodingOrchestrator:
     ) -> str:
         """Index on demand when a writer is configured, then retrieve tenant-scoped chunks."""
 
-        del root
         results: Sequence[Any] = ()
         try:
             tenant_key = context.tenant_key
-            if (
-                getattr(self._code_rag, "has_writer", False)
-                and repo_map is not None
-                and context.run_id not in self._code_rag_indexed
-            ):
-                await self._code_rag.index_repo_map_for_tenant(repo_map, tenant_key=tenant_key)
-                self._code_rag_indexed.add(context.run_id)
+            if getattr(self._code_rag, "has_writer", False) and repo_map is not None:
+                fingerprint = _repo_fingerprint(root, repo_map)
+                if self._code_rag_indexed.get(context.run_id) != fingerprint:
+                    await self._code_rag.index_repo_map_for_tenant(repo_map, tenant_key=tenant_key)
+                    self._code_rag_indexed[context.run_id] = fingerprint
             if getattr(self._code_rag, "has_reader", False):
                 results = await self._code_rag.retrieve_for_tenant(query, tenant_key=tenant_key)
         except Exception as exc:  # noqa: BLE001 - optional RAG failure is audited, never blocks the run
@@ -628,10 +658,102 @@ class CodingOrchestrator:
             metadata = getattr(document, "metadata", {}) or {}
             path = _clip(neutralize_label(str(metadata.get("path", "?"))), _SUMMARY_CHARS)
             qualname = _clip(neutralize_label(str(metadata.get("qualname", "?"))), _SUMMARY_CHARS)
-            lineno = metadata.get("lineno", "?")
+            lineno = _clip(neutralize_label(str(metadata.get("lineno", "?"))), _SUMMARY_CHARS)
             body = _clip(str(getattr(document, "page_content", "")), _FEEDBACK_OUTPUT_CHARS)
             rendered.append(f"[{path}:{lineno}] {qualname}\n{body}")
         return "\n\n".join(rendered)
+
+    async def _process_context_write(
+        self,
+        task: RunTask,
+        context: RunContext,
+        request: ContextWriteRequest,
+    ) -> _AppliedEdit | tuple[str, str, str, str, str] | None:
+        """Apply an approved managed-block write or return a pause description."""
+
+        proposal = plan_context_write(
+            context.workspace.root,
+            request.path,
+            request.content,
+            run_id=task.run_id,
+            allow_skill_workspace_management=self._compat_config.allow_skill_workspace_management,
+        )
+        edits = await self._store.list_edits(task.run_id)
+        already = any(
+            edit.op == "context_write"
+            and edit.task_id == task.id
+            and edit.path == proposal.path
+            and edit.before_hash == proposal.before_sha256
+            and edit.after_hash == proposal.after_sha256
+            for edit in edits
+        )
+        if already or not proposal.changed:
+            return None
+        approvals = await self._store.list_approvals(task.run_id)
+        matching = []
+        for approval in approvals:
+            if (
+                approval.kind != "agents_md_write"
+                or approval.task_id != task.id
+                or not isinstance(approval.request, Mapping)
+                or approval.request.get("path") != proposal.path
+            ):
+                continue
+            approved_before = approval.request.get("before_sha256")
+            approved_after = approval.request.get("after_sha256")
+            if approved_before is not None and approved_before != proposal.before_sha256:
+                continue
+            if approved_after is not None and approved_after != proposal.after_sha256:
+                continue
+            matching.append(approval)
+        approved = [
+            approval for approval in matching if approval.decision == "approve" and approval.decided_at is not None
+        ]
+        if not approved:
+            return (
+                f"context write planned for {proposal.path}; high-risk approval required",
+                proposal.diff,
+                proposal.path,
+                proposal.before_sha256,
+                proposal.after_sha256,
+            )
+        result = await apply_context_write(
+            proposal,
+            approval=approved[-1],
+            store=self._store,
+            at=self._iso(self._now()),
+        )
+        await self._record_rule(
+            task,
+            "context_write",
+            {
+                "status": "applied",
+                "path": proposal.path,
+                "applied": result.applied,
+                "edit_id": result.edit.id if result.edit is not None else None,
+            },
+        )
+        edit_anchor = SymbolAnchor(file=proposal.path, symbol="", kind="module")
+        synthetic = SymbolEdit(
+            anchor=edit_anchor,
+            op="append_module",
+            new_text=proposal.after,
+            rationale="approved managed-block context write",
+        )
+        return _AppliedEdit(
+            edit=synthetic,
+            result=EditResult(
+                ok=True,
+                file=proposal.path,
+                symbol="",
+                resolved_by="context_write",
+                before_sha=proposal.before_sha256,
+                applied_sha=proposal.after_sha256,
+            ),
+            before_text=proposal.before,
+            after_text=proposal.after,
+            context_write=True,
+        )
 
     async def _record_memory_proposals(
         self,
@@ -928,6 +1050,10 @@ class CodingOrchestrator:
         verifier_runs: Sequence[Mapping[str, Any]],
         attempt: int,
         reviews: Sequence[Mapping[str, Any]] = (),
+        diff: str = "",
+        path: str | None = None,
+        before_sha256: str | None = None,
+        after_sha256: str | None = None,
     ) -> TaskOutcome:
         await self._record_rule(
             task,
@@ -952,6 +1078,10 @@ class CodingOrchestrator:
                     edits=tuple(proposed),
                     risk="high",
                     remember_suppressible=False,
+                    diff=diff,
+                    path=path,
+                    before_sha256=before_sha256,
+                    after_sha256=after_sha256,
                 )
                 try:
                     outcome = await self._pause_manager.pause(run, request)
@@ -1191,12 +1321,13 @@ def _outcome_payload(
         "edits": [
             {
                 "anchor": asdict(item.edit.anchor),
-                "op": item.edit.op,
+                "op": "context_write" if item.context_write else item.edit.op,
                 "new_text": item.edit.new_text,
                 "rationale": item.edit.rationale,
                 "before_hash": item.result.before_sha or None,
                 "after_hash": item.result.after_sha or None,
                 "resolved_by": item.result.resolved_by or None,
+                "context_write": item.context_write,
             }
             for item in applied
         ],
@@ -1266,6 +1397,18 @@ def _with_memory_section(
         return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
 
     return provider
+
+
+def _repo_fingerprint(root: Path, repo_map: RepoMap) -> tuple[str, ...]:
+    entries: list[str] = []
+    for file_entry in repo_map.files:
+        digest = ""
+        try:
+            digest = hashlib.sha256((root / file_entry.path).read_bytes()).hexdigest()
+        except OSError:
+            digest = "missing"
+        entries.append(f"{file_entry.path}:{digest}")
+    return tuple(entries)
 
 
 def _with_code_rag(
