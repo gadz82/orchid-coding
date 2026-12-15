@@ -123,8 +123,10 @@ The SQLite adapter owns an ordered, idempotent migration list recorded in `_codi
   `source_scope`, `proposed_scope`, `confidence`, `evidence_json`, `provenance_json`, `status`,
   `expires_at`, `promoted_at`, `updated_at`) with indexes.
 - **v003** — additive `coding_runs.tenant_key` for durable HTTP/Bloom tenant ownership.
+- **v004** — additive `coding_memory.tenant_key` plus its index for tenant-scoped memory
+  promotion, prompt retrieval and report filtering (legacy rows stay tenant-neutral).
 
-A v0 (v001) database opens in place, upgrades to v003 and loads old rows unchanged; no row is
+A v0 (v001) database opens in place, upgrades to v004 and loads old rows unchanged; no row is
 rewritten. The v0 store tests remain green.
 
 ## HTTP router
@@ -273,11 +275,11 @@ The v0 seams remain tests and the v1 features plug into them additively:
 | Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer prompt, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
 | Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
 | Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
-| Memory promotion | `memory` proposals/evaluator/gates plus store CRUD and v002 columns; explicit API, no ambient capture, disabled by default. |
+| Memory promotion | `MemoryPromotionService` (`facade.propose_memory` / `proposals`) composes evaluator/gate audit, merge/conflict/global persistence, v004 tenant ownership, stale demotion on use and active-memory prompt injection; explicit API, no ambient capture, disabled by default. |
 | Live feedback | Facade/session/Bloom/CLI/REPL typed active-run channel, durable cross-process delivery, consumed markers and idempotent signals; sync `run()` refuses. |
-| Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; tenant scope and stale-source exclusion; no plugin change. |
-| HTTP approvals | `api.router` optional FastAPI router mounted by `orchid-api` discovery with injected auth, tenant ownership (v003), capped diffs and store-CAS approvals. |
-| MCP stdio | In the `orchid` library: additive declared `transport: stdio` with validation and typed errors; v0 HTTP/SSE configs and call sites unchanged. |
+| Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; facade reader/writer injection into the orchestrator with once-per-run indexing, per-task tenant-scoped retrieval, untrusted prompt section and stale-source exclusion; no plugin change. |
+| HTTP approvals | `api.router` optional FastAPI router mounted by `orchid-api` discovery with injected auth, tenant ownership (v003), capped diffs and store-CAS approvals; path-config submissions dispatch in-process when no host emitter is injected. |
+| MCP stdio | In the `orchid` library: additive declared `transport: stdio` with env-name validation, strict `env -i` child environment and typed errors; coding runs declare `coding.mcp_servers` and launch them inside the Docker sandbox through `facade.start_mcp_server` with launch audit and strict env isolation. v0 HTTP/SSE configs and call sites unchanged. |
 | Compatibility | v0 YAML/store/CLI fixtures and the framework-initiated-call gauge are covered by `tests/test_v1_compatibility.py` and `tests/test_observability.py`. |
 
 ## Boundaries and invariants

@@ -170,9 +170,10 @@ manifest instead of being silently truncated.
 
 The SQLite adapter creates the file on first use, applies idempotent migrations, and uses WAL mode,
 foreign keys and a five-second busy timeout. Migrations are additive: v001 is the original v0
-schema, v002 adds skill-activation and memory-promotion metadata columns/indexes, and v003 adds
-`tenant_key` to `coding_runs`. A v0 database upgrades in place; existing rows load unchanged and are
-not rewritten. The PostgreSQL storage serialisers accept the same additive row shape.
+schema, v002 adds skill-activation and memory-promotion metadata columns/indexes, v003 adds
+`tenant_key` to `coding_runs`, and v004 adds tenant ownership (`tenant_key`) to `coding_memory`.
+A v0 database upgrades in place; existing rows load unchanged and are not rewritten. The
+PostgreSQL storage serialisers accept the same additive row shape.
 
 ## `runtime`
 
@@ -255,7 +256,10 @@ audits and persists it: the evaluator call writes a `memory_promotion` decision 
 model, latency, confidence, score/rationale/scope/usage) plus a `memory_promotion` usage row; the
 deterministic `MemoryGate` writes a `memory_gate` decision and persists healthy/merged items,
 `conflicted` rows for conflicts, `proposed` rows for human-required scopes, and rejects disabled/
-provenance/scope/run proposals. `facade.proposals(run_id)` lists memory visible to the run tenant.
+provenance/scope/run proposals. `evaluator` is optional: when omitted there is no
+`memory_promotion` decision/usage row and the gate uses the caller-supplied confidence, so
+embedders that want model-evaluated promotion must inject an evaluator. `facade.proposals(run_id)`
+lists memory visible to the run tenant.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,

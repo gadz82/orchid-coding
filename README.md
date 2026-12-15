@@ -35,7 +35,8 @@ keep working, and every v1 feature is opt-in or off by default.
 - Adds an optional independent reviewer role with model-independence validation, request-changes
   retries and review audit in the report/usage.
 - Adds explicit memory promotion proposals, a decision-model rubric, deterministic
-  dedup/conflict/scope/provenance/expiry/stale gates and the v002 memory/activation store fields.
+  dedup/conflict/scope/provenance/expiry/stale gates, tenant-owned memory rows (v002/v004 store
+  fields) and active-memory prompt injection with stale demotion.
 - Adds typed live feedback for active runs through the facade, Bloom runner and CLI/REPL, including
   durable cross-process delivery with idempotency and current-task steering.
 - Adds an opt-in symbol-level code RAG chunker over the existing `OrchidVectorWriter`/`Reader`
@@ -198,9 +199,11 @@ With `compat.read_agents_md: true`, scoped `AGENTS.md` files from the repository
 directory are injected into the instructions segment as untrusted data (nearest file wins under
 the byte cap); load failures become a visible instructions note rather than aborting the run. With
 `compat.read_skill_md: true`, the orchestrator renders the `SkillCatalog` body-free name/description
-index into the same instructions segment; activation is an explicit `SkillCatalog.activate` call
-that loads one body lazily, reports undeclared command references and journals one
-`coding_skill_activations` row. Managed context writes use the delimited
+index into the same instructions segment; a task constraint `skill:<name>` or
+`activate_skill:<name>` makes the orchestrator call `SkillCatalog.activate`, loads that body
+lazily into the implementer prompt, reports undeclared command references and journals one
+`coding_skill_activations` row plus a `skill_activation` decision (`SkillCatalog.activate` is
+also public for embedders). Managed context writes use the delimited
 `<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk `agents_md_write` approval before an
 `AGENTS.md`/`SKILL.md` write is journaled as `op="context_write"`.
 
@@ -267,7 +270,7 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `close`. (`proposals` remains a v0 reserved method returning `[]`; memory promotion uses `orchid_coding.memory` and the store memory CRUD.) |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
 | `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
 | `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
 | `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |
@@ -326,8 +329,9 @@ an approval/workspace conflict.
 ## v1 compatibility and release notes
 
 - **Additive migrations:** v001 schema is preserved; v002 adds skill-activation/memory metadata
-  columns and v003 adds `tenant_key` to `coding_runs`. v0 rows load unchanged and no row is
-  rewritten. `v0` YAML fixtures validate without new keys; `compat.read_agents_md`,
+  columns, v003 adds `tenant_key` to `coding_runs` and v004 adds `coding_memory.tenant_key` plus
+  its index. v0 rows load unchanged and no row is rewritten. `v0` YAML fixtures validate without
+  new keys; `compat.read_agents_md`,
   `compat.read_skill_md`, `compat.allow_skill_workspace_management`, `coding.memory`,
   `coding.rag.enabled` and the reviewer role stay off/absent by default.
 - **v0 contracts:** `run()` remains blocking and refuses live feedback with `feedback_not_active`;
