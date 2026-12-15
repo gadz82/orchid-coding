@@ -231,7 +231,8 @@ that loads one body lazily, reports undeclared command references and journals o
   the accepted submission to an in-process background facade task so `POST /coding/runs` still
   returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
-  additive declared transport (post-`v1.14.0`; includes the strict-env fix `1c53d57`) with command
+  additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes
+  `1c53d57`/`0682bea`) with command
   validation, strict `env -i` child environments (only declared variables; declared `PATH` is used
   to resolve a bare command) and `MCPStdioRefusedError`/`MCPTransportError` typed failures. A coding
   run declares local servers in `coding.mcp_servers` (`name`, absolute `command` or declared
@@ -329,7 +330,8 @@ an approval/workspace conflict.
   `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
   `feedback_invalid`/validation failures follow the same stable-code mapping.
 - **Release floor:** Python `>=3.11`; core `orchid-ai>=1.14.0`; MCP stdio requires the next
-  `orchid-ai` release after 1.14.0 (the integration containing P-104 `fe6cf9c`); the HTTP router
+  `orchid-ai` release after 1.14.0 (the integration containing P-104 `fe6cf9c` and P-116
+  `1c53d57`/`0682bea`); the HTTP router
   discovery/auth adapter requires an `orchid-api` build after `v1.10.0` (the next release
   containing P-109 `24e248f`; `v1.10.0` itself does not include it). Optional extras `docker`,
   `treesitter`, `api`. Package metadata stays `0.1.0` until

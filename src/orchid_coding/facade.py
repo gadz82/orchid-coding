@@ -291,6 +291,8 @@ class OrchidCodingAgent:
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
+        self._run_sandboxes: dict[str, OrchidSandbox] = {}
+        self._mcp_locks: dict[str, asyncio.Lock] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -844,47 +846,46 @@ class OrchidCodingAgent:
                 "mcp_stdio_refused",
                 f"stdio MCP server {name!r} requires allow_stdio=true",
             )
-        try:
-            run = await self._store.get_run(run_id)
-            if run is None:
-                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
-            sandbox = self._sandbox
-            owned_new = False
-            workspace_root: Path
-            if sandbox is None:
-                sandbox = self._mcp_sandboxes.get(run_id)
-                if sandbox is None:
-                    workspace = await asyncio.to_thread(self._workspace.load, run)
-                    sandbox = OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
-                    self._mcp_sandboxes[run_id] = sandbox
-                    owned_new = True
-                    workspace_root = workspace.root
-                else:
-                    workspace_root = Path(run.workspace_path)
-            else:
-                workspace_root = Path(run.workspace_path)
-            manager = CodingMcpManager(
-                self._config.mcp_servers,
-                run_id=run_id,
-                sandbox=sandbox,
-                store=self._store,
-                workspace_root=workspace_root,
-                clock=self._clock,
-            )
+        lock = self._mcp_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
             try:
-                return await manager.start(name)
-            except Exception:
-                if owned_new and self._mcp_sandboxes.get(run_id) is sandbox:
-                    self._mcp_sandboxes.pop(run_id, None)
-                    try:
-                        await sandbox.dispose()
-                    except Exception:  # noqa: BLE001, S110 - preserve the launch failure
-                        pass
+                run = await self._store.get_run(run_id)
+                if run is None:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+                workspace = await asyncio.to_thread(self._workspace.load, run)
+                workspace_root = workspace.root
+                sandbox = self._sandbox
+                owned_new = False
+                if sandbox is None:
+                    sandbox = self._run_sandboxes.get(run_id)
+                if sandbox is None:
+                    sandbox = self._mcp_sandboxes.get(run_id)
+                    if sandbox is None:
+                        sandbox = OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+                        self._mcp_sandboxes[run_id] = sandbox
+                        owned_new = True
+                manager = CodingMcpManager(
+                    self._config.mcp_servers,
+                    run_id=run_id,
+                    sandbox=sandbox,
+                    store=self._store,
+                    workspace_root=workspace_root,
+                    clock=self._clock,
+                )
+                try:
+                    return await manager.start(name)
+                except Exception:
+                    if owned_new and self._mcp_sandboxes.get(run_id) is sandbox:
+                        self._mcp_sandboxes.pop(run_id, None)
+                        try:
+                            await sandbox.dispose()
+                        except Exception:  # noqa: BLE001, S110 - preserve the launch failure
+                            pass
+                    raise
+            except CodingFacadeError:
                 raise
-        except CodingFacadeError:
-            raise
-        except Exception as exc:
-            raise _facade_error(exc) from exc
+            except Exception as exc:
+                raise _facade_error(exc) from exc
 
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
@@ -924,6 +925,7 @@ class OrchidCodingAgent:
         )
         try:
             sandbox = self._sandbox_for(workspace)
+            self._run_sandboxes[run_id] = sandbox
             orchestrator = self._build_orchestrator(sandbox)
             session = self._build_session(
                 run_id=run_id,
@@ -962,6 +964,8 @@ class OrchidCodingAgent:
         finally:
             self._active_sessions.pop(run_id, None)
             self._live_sessions.discard(run_id)
+            self._run_sandboxes.pop(run_id, None)
+            self._mcp_locks.pop(run_id, None)
         return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
@@ -972,6 +976,7 @@ class OrchidCodingAgent:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
             workspace = await asyncio.to_thread(self._workspace.load, run)
             sandbox = self._sandbox_for(workspace)
+            self._run_sandboxes[run_id] = sandbox
             orchestrator = self._build_orchestrator(sandbox)
             port = _GitWorkspacePort(
                 self._workspace,
@@ -998,6 +1003,8 @@ class OrchidCodingAgent:
             finally:
                 self._active_sessions.pop(run_id, None)
                 self._live_sessions.discard(run_id)
+                self._run_sandboxes.pop(run_id, None)
+                self._mcp_locks.pop(run_id, None)
         except Exception as exc:
             raise _facade_error(exc) from exc
         return await self._write_report(result)

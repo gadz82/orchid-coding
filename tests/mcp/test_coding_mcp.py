@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -330,3 +331,125 @@ async def test_missing_server_is_refused_before_loading_the_workspace(tmp_path: 
 
     assert caught.value.code == "mcp_stdio_refused"
     assert workspace.loaded == []
+
+
+@pytest.mark.asyncio
+async def test_an_injected_sandbox_still_validates_the_run_workspace(tmp_path: Path) -> None:
+    from orchid_coding.workspace.git import WorkspaceInvalidError
+
+    store = await _store(tmp_path)
+    sandbox = FakeMcpSandbox()
+
+    class MissingWorkspace:
+        def load(self, run):
+            raise WorkspaceInvalidError("worktree missing")
+
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+        mcp_servers=[McpServerConfig(name="echo", command=["python"], allow_stdio=True)],
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=MissingWorkspace(),  # type: ignore[arg-type]
+        sandbox=sandbox,  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(CodingFacadeError) as caught:
+            await facade.start_mcp_server(RUN_ID, "echo")
+    finally:
+        await facade.close()
+
+    assert caught.value.code in {"workspace_invalid", "workspace_lost"}
+    assert sandbox.starts == 0
+
+
+@pytest.mark.asyncio
+async def test_a_live_run_sandbox_is_shared_instead_of_creating_a_colliding_container(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import orchid_coding.facade as facade_module
+
+    class NeverConstructed:
+        def __init__(self, **kwargs):
+            raise AssertionError("a live run sandbox must be reused, not recreated")
+
+    monkeypatch.setattr(facade_module, "OrchidDockerSandbox", NeverConstructed)
+    store = await _store(tmp_path)
+    active = FakeMcpSandbox()
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+        mcp_servers=[McpServerConfig(name="echo", command=["python", "echo.py"], allow_stdio=True)],
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees"),  # type: ignore[arg-type]
+    )
+    facade._run_sandboxes[RUN_ID] = active
+    try:
+        client = await facade.start_mcp_server(RUN_ID, "echo")
+    finally:
+        await facade.close()
+
+    assert client.command == ("/sandbox/launcher", "python", "echo.py")
+    assert active.starts == 1
+    assert facade._mcp_sandboxes == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_server_starts_share_one_owned_sandbox(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import time
+
+    import orchid_coding.facade as facade_module
+
+    class OwnedSandbox(FakeMcpSandbox):
+        instances: ClassVar[list] = []
+
+        def __init__(self, *, workspace, config) -> None:
+            super().__init__()
+            self.disposed = 0
+            type(self).instances.append(self)
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    class SlowWorkspace:
+        def load(self, run):
+            time.sleep(0.05)
+            return SimpleNamespace(root=Path(run.workspace_path))
+
+    monkeypatch.setattr(facade_module, "OrchidDockerSandbox", OwnedSandbox)
+    store = await _store(tmp_path)
+    (tmp_path / "worktree").mkdir()
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+        mcp_servers=[
+            McpServerConfig(name="one", command=["python", "one.py"], allow_stdio=True),
+            McpServerConfig(name="two", command=["python", "two.py"], allow_stdio=True),
+        ],
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=SlowWorkspace(),  # type: ignore[arg-type]
+    )
+    try:
+        first, second = await asyncio.gather(
+            facade.start_mcp_server(RUN_ID, "one"),
+            facade.start_mcp_server(RUN_ID, "two"),
+        )
+    finally:
+        await facade.close()
+
+    assert len(OwnedSandbox.instances) == 1
+    assert first.command == ("/sandbox/launcher", "python", "one.py")
+    assert second.command == ("/sandbox/launcher", "python", "two.py")
+    assert OwnedSandbox.instances[0].disposed == 1
