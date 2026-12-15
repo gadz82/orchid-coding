@@ -273,7 +273,7 @@ pass `evaluator=` to `propose_memory` or `memory_evaluator=` to `OrchidCodingAge
 without an evaluator). `facade.proposals(run_id)` lists memory visible to the run tenant;
 `facade.decide_memory(run_id, memory_id, approve=..., feedback=...)` or
 `orchid coding memory list|approve|reject` decides pending `proposed`/`conflicted` rows (tenant
-scoped, recorded as `memory_decision`; approving a `conflicted` row supersedes conflicting active
+scoped, recorded as `memory_decision`; approving a `conflicted` or `proposed` row supersedes conflicting active
 rows of the same scope/tenant as `stale` and records their ids in the decision). Implementer
 responses may include optional
 `memory_proposals` arrays (at most 3 per response, 1000-char statements, 8 evidence entries);
