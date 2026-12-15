@@ -171,7 +171,14 @@ def test_list_includes_queued_submissions_for_the_tenant() -> None:
     )[0].get("/coding/runs")
 
     assert listed.status_code == 200
-    assert listed.json()["runs"] == [{"id": "run-new", "run_id": "run-new", "goal": "Queued goal", "status": "queued"}]
+    rows = listed.json()["runs"]
+    assert len(rows) == 1
+    assert rows[0]["id"] == "run-new"
+    assert rows[0]["goal"] == "Queued goal"
+    assert rows[0]["status"] == "queued"
+    assert rows[0]["workspace_path"] == ""
+    assert rows[0]["branch"] is None
+    assert rows[0]["created_at"]
     assert other.json()["runs"] == []
 
 
@@ -551,3 +558,128 @@ async def test_local_dispatcher_aclose_cancels_and_awaits_background_runs() -> N
     assert not emitter._tasks
     with pytest.raises(RuntimeError, match="closed"):
         await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "r-2"}))
+
+
+def test_storeless_facade_lists_queued_submissions() -> None:
+    facade = FakeFacade(FakeStore([]))
+    facade.store = None  # type: ignore[assignment]
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            SimpleNamespace(facade=facade),
+            lambda: SimpleNamespace(tenant_key="t1", user_id="u1"),
+        )
+    )
+    client = TestClient(app)
+
+    client.post("/coding/runs", json={"goal": "Queued without store", "acceptance": []})
+    listed = client.get("/coding/runs")
+
+    assert listed.status_code == 200
+    assert [row["goal"] for row in listed.json()["runs"]] == ["Queued without store"]
+
+
+def test_post_after_facade_close_maps_to_503() -> None:
+    from orchid_coding.facade import CodingFacadeError
+
+    class ClosedFacade(FakeFacade):
+        async def submit(self, spec, *, tenant_key=None):
+            raise CodingFacadeError("internal_error", "the coding facade is closed")
+
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            SimpleNamespace(facade=ClosedFacade(FakeStore([]))),
+            lambda: SimpleNamespace(tenant_key="t1", user_id="u1"),
+        )
+    )
+    client = TestClient(app)
+
+    response = client.post("/coding/runs", json={"goal": "Closed", "acceptance": []})
+
+    assert response.status_code == 503
+    assert "closed" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_local_run_persists_failure_and_redacts_log(caplog) -> None:
+    import asyncio
+
+    from orchid_coding.api.router import _LocalSignalEmitter
+
+    started = asyncio.Event()
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.failures: list[tuple[str, dict, str]] = []
+
+        async def start(self, payload):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def record_submission_failure(self, run_id, payload, detail):
+            self.failures.append((run_id, dict(payload), detail))
+
+    facade = Recorder()
+    emitter = _LocalSignalEmitter()
+    emitter.attach(facade)
+    caplog.set_level("ERROR")
+    await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "cancelled-1"}))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await emitter.aclose()
+
+    assert facade.failures
+    assert facade.failures[0][0] == "cancelled-1"
+    assert "cancelled" in facade.failures[0][2]
+
+
+@pytest.mark.asyncio
+async def test_background_failure_log_redacts_secret_text(caplog) -> None:
+    import asyncio
+
+    from orchid_coding.api.router import _LocalSignalEmitter
+
+    class Failing:
+        def __init__(self) -> None:
+            self.failures: list[str] = []
+
+        async def start(self, payload):
+            raise RuntimeError("password=supersecretvalue123")
+
+        async def record_submission_failure(self, run_id, payload, detail):
+            self.failures.append(detail)
+
+    facade = Failing()
+    emitter = _LocalSignalEmitter()
+    emitter.attach(facade)
+    caplog.set_level("ERROR")
+    await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "r-1"}))
+    tasks = list(emitter._tasks)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert "supersecretvalue123" not in caplog.text
+    assert "[REDACTED:credential]" in caplog.text
+    assert facade.failures and "supersecretvalue123" not in facade.failures[0]
+
+
+@pytest.mark.asyncio
+async def test_close_from_own_background_task_does_not_self_cancel() -> None:
+    import asyncio
+
+    from orchid_coding.api.router import _LocalSignalEmitter
+
+    done = asyncio.Event()
+    emitter = _LocalSignalEmitter()
+
+    class SelfClosing:
+        async def start(self, payload):
+            await emitter.aclose()
+            done.set()
+
+    emitter.attach(SelfClosing())
+    await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "self-1"}))
+    await asyncio.wait_for(done.wait(), timeout=1.0)
+
+    assert emitter._closed

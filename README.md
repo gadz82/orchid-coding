@@ -255,9 +255,12 @@ also public for embedders). Managed context writes use the delimited
   the accepted submission to an in-process background facade task so `POST /coding/runs` still
   returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
   Until the run row exists, tenant-filtered `GET /coding/runs/{id}` and `GET /coding/runs` report
-  the accepted run as `queued`; a background failure before row creation is persisted as a failed
-  tenant-owned run with its detail (not only logged), and `facade.close()` cancels/awaits local
-  dispatcher tasks before closing the store.
+  the accepted run as `queued` (including a storeless facade list and newest-first combined rows
+  with the durable fields); a background failure or cancellation before row creation is persisted
+  as a failed tenant-owned run with its detail, failure logs redact secrets, `facade.close()`
+  cancels/awaits local dispatcher tasks (excluding a task closing itself) before closing the store,
+  and POST after close maps to 503. Injected sandbox teardown also shares the per-run lock with
+  in-flight MCP launches while keeping the injected instance identity.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
   additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes
   `1c53d57`/`0682bea` and the P-119 declared-PATH-only resolution) with command validation,

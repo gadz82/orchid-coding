@@ -22,6 +22,7 @@ ceiling is still enforced by the orchestrator. No other component calls a model.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import hashlib
 import json
@@ -226,6 +227,7 @@ class CodingOrchestrator:
         promotion_config: PromotionConfig | None = None,
         memory_evaluator: MemoryPromotionEvaluator | None = None,
         code_rag: Any | None = None,
+        dispose_lock: asyncio.Lock | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -251,6 +253,7 @@ class CodingOrchestrator:
         self._declared_tools = dict(declared_tools or {})
         self._code_rag = code_rag
         self._code_rag_indexed: dict[str, tuple[str, ...]] = {}
+        self._dispose_lock = dispose_lock
         self._memory_evaluator = memory_evaluator
         self._memory_service: MemoryPromotionService | None = None
         if promotion_config is not None and promotion_config.enabled:
@@ -936,7 +939,11 @@ class CodingOrchestrator:
             return
         self._disposed = True
         self._sandbox_started = False
-        await self._sandbox.dispose()
+        if self._dispose_lock is None:
+            await self._sandbox.dispose()
+        else:
+            async with self._dispose_lock:
+                await self._sandbox.dispose()
 
     # ── Implement/apply/verify ────────────────────────────────────────────
 

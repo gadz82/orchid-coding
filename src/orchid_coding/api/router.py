@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -22,6 +23,7 @@ from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..facade import CodingFacadeError
 from ..run.pause import CodingApprovalDecision
 from ..run.task import CodingTaskSpec
+from ..security.redaction import redact_value
 
 __all__ = ["CodingDecisionBody", "CodingRunCreate", "build_router"]
 
@@ -168,11 +170,15 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             run_id = await facade.submit(spec, tenant_key=tenant_of(auth))
         except CodingFacadeError as exc:
-            if exc.code == "async_unavailable":
+            if exc.code == "async_unavailable" or "closed" in str(exc).lower():
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         owners[run_id] = tenant_of(auth)
-        queued[run_id] = {"tenant": tenant_of(auth), "goal": body.goal}
+        queued[run_id] = {
+            "tenant": tenant_of(auth),
+            "goal": body.goal,
+            "accepted_at": datetime.now(UTC).isoformat(),
+        }
         return JSONResponse(
             status_code=202,
             content={"run_id": run_id, "status": "queued"},
@@ -187,9 +193,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
     ) -> dict[str, Any]:
         tenant = tenant_of(auth)
         store = await open_store()
-        if store is None:
-            return {"runs": [], "limit": limit, "offset": offset}
-        rows = await store.list_runs(limit=None)
+        rows = await store.list_runs(limit=None) if store is not None else []
         known = {run.id for run in rows}
         queued_rows = []
         for run_id, entry in list(queued.items()):
@@ -197,9 +201,25 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                 queued.pop(run_id, None)
                 continue
             if entry.get("tenant") == tenant:
-                queued_rows.append({"id": run_id, "run_id": run_id, "goal": entry.get("goal"), "status": "queued"})
-        visible = [_run_row(run) for run in rows if (getattr(run, "tenant_key", None) or owner_of(run.id)) == tenant]
-        visible.extend(queued_rows)
+                accepted = entry.get("accepted_at") or ""
+                queued_rows.append(
+                    {
+                        "id": run_id,
+                        "goal": entry.get("goal"),
+                        "status": "queued",
+                        "workspace_path": "",
+                        "branch": None,
+                        "created_at": accepted,
+                        "updated_at": accepted,
+                    }
+                )
+        durable = (
+            [_run_row(run) for run in rows if (getattr(run, "tenant_key", None) or owner_of(run.id)) == tenant]
+            if store is not None
+            else []
+        )
+        visible = queued_rows + durable
+        visible.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
         return {"runs": visible[offset : offset + limit], "limit": limit, "offset": offset}
 
     @router.get("/runs/{run_id}")
@@ -373,7 +393,8 @@ class _LocalSignalEmitter:
         """Cancel and await background runs so shutdown cannot use a closed store."""
 
         self._closed = True
-        tasks = list(self._tasks)
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -397,15 +418,36 @@ class _LocalSignalEmitter:
             try:
                 await facade.start(payload)
             except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.exception("coding background run %s failed before completion", run_id)
                 recorder = getattr(facade, "record_submission_failure", None)
                 if callable(recorder):
                     try:
-                        await recorder(run_id, payload, f"{type(exc).__name__}: {exc}")
-                    except Exception:
-                        logger.exception("coding background run %s failure could not be persisted", run_id)
+                        await asyncio.shield(
+                            recorder(
+                                run_id,
+                                payload,
+                                "coding background run was cancelled before the run row was created",
+                            )
+                        )
+                    except Exception:  # noqa: BLE001 - shutdown must still re-raise cancellation
+                        logger.error(
+                            "coding background run %s cancellation could not be persisted: %s",
+                            run_id,
+                            redact_value("persistence failed"),
+                        )
+                raise
+            except Exception as exc:  # noqa: BLE001 - background boundary logs and persists every failure
+                detail = redact_value(f"{type(exc).__name__}: {exc}")
+                logger.error("coding background run %s failed before completion: %s", run_id, detail)
+                recorder = getattr(facade, "record_submission_failure", None)
+                if callable(recorder):
+                    try:
+                        await recorder(run_id, payload, detail)
+                    except Exception:  # noqa: BLE001 - persistence failure must not hide the original failure
+                        logger.error(
+                            "coding background run %s failure could not be persisted: %s",
+                            run_id,
+                            redact_value("persistence failed"),
+                        )
 
         task = asyncio.create_task(run())
         self._tasks.add(task)

@@ -138,9 +138,11 @@ discovery can mount it before a facade/config is available (requests return `503
 unconfigured). A config path without a host signal emitter dispatches accepted submissions to a
 local background facade task (202 + `Location`); a host `signal_emitter` can be passed on the
 router config. Accepted submissions are reported as tenant-filtered `queued` rows by
-`GET /coding/runs/{id}`/`GET /coding/runs` until the durable run row exists; a pre-row background
-failure is persisted as a failed tenant-owned run with detail, and `facade.close()` cancels/awaits
-the local dispatcher tasks before closing the store. Routes: `POST /coding/runs` (async submit,
+`GET /coding/runs/{id}`/`GET /coding/runs` until the durable run row exists (storeless list
+included, newest-first combined rows with durable fields); a pre-row background failure or
+cancellation is persisted as a failed tenant-owned run with detail, failure logs redact secrets,
+POST after close returns 503, and `facade.close()` cancels/awaits local dispatcher tasks (excluding
+a task closing itself) before closing the store. Routes: `POST /coding/runs` (async submit,
 202, `Location`), `GET /coding/runs`,
 `GET /coding/runs/{id}` (status + pending approval), `GET /coding/runs/{id}/diff` (capped text),
 `POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and

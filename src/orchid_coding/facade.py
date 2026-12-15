@@ -449,13 +449,13 @@ class OrchidCodingAgent:
 
         if self._closed:
             return
-        self._closed = True
         closer = getattr(self._signal_emitter, "aclose", None)
         if callable(closer):
             try:
                 await closer()
             except Exception:  # noqa: BLE001, S110 - closing the store still has to run
                 pass
+        self._closed = True
         sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
         for run_id, sandbox in sandboxes.items():
             lock = self._mcp_locks.get(run_id)
@@ -1080,8 +1080,10 @@ class OrchidCodingAgent:
             keep_worktree=self._config.workspace.keep_worktree,
         )
         try:
-            sandbox = self._register_run_sandbox(run_id, self._sandbox_for(workspace))
-            orchestrator = self._build_orchestrator(sandbox, workspace.root)
+            raw_sandbox = self._sandbox_for(workspace)
+            sandbox = self._register_run_sandbox(run_id, raw_sandbox)
+            dispose_lock = self._mcp_locks.get(run_id) if raw_sandbox is self._sandbox else None
+            orchestrator = self._build_orchestrator(sandbox, workspace.root, dispose_lock=dispose_lock)
             session = self._build_session(
                 run_id=run_id,
                 spec=spec,
@@ -1130,8 +1132,10 @@ class OrchidCodingAgent:
             if run is None:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
             workspace = await asyncio.to_thread(self._workspace.load, run)
-            sandbox = self._register_run_sandbox(run_id, self._sandbox_for(workspace))
-            orchestrator = self._build_orchestrator(sandbox, workspace.root)
+            raw_sandbox = self._sandbox_for(workspace)
+            sandbox = self._register_run_sandbox(run_id, raw_sandbox)
+            dispose_lock = self._mcp_locks.get(run_id) if raw_sandbox is self._sandbox else None
+            orchestrator = self._build_orchestrator(sandbox, workspace.root, dispose_lock=dispose_lock)
             port = _GitWorkspacePort(
                 self._workspace,
                 keep_worktree=self._config.workspace.keep_worktree,
@@ -1224,7 +1228,13 @@ class OrchidCodingAgent:
             live_feedback=live_feedback,
         )
 
-    def _build_orchestrator(self, sandbox: OrchidSandbox, root: Path | None = None) -> CodingOrchestrator:
+    def _build_orchestrator(
+        self,
+        sandbox: OrchidSandbox,
+        root: Path | None = None,
+        *,
+        dispose_lock: asyncio.Lock | None = None,
+    ) -> CodingOrchestrator:
         code_rag = self._code_rag
         if code_rag is None and root is not None and self._config.rag.enabled:
             code_rag = build_code_rag(
@@ -1253,6 +1263,7 @@ class OrchidCodingAgent:
             promotion_config=(self._config.memory.promotion if self._config.memory is not None else None),
             memory_evaluator=self._memory_evaluator,
             code_rag=code_rag,
+            dispose_lock=dispose_lock,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 
