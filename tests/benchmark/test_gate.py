@@ -19,13 +19,23 @@ from tests.benchmark.harness import (
     BENCHMARK_ALLOWLIST,
     CHECK_ARGV,
     FIXTURES_ROOT,
+    GATE_PROFILES,
     TASKS,
+    TASKS_ROOT,
     BenchmarkReport,
+    BenchmarkTask,
+    GateProfile,
     SandboxFactory,
     TaskReport,
     docker_sandbox,
     evaluate_gate,
+    evaluate_rates,
+    gate_profile,
+    render_summary,
     run_benchmark,
+)
+from tests.benchmark.harness import (
+    main as benchmark_main,
 )
 from tests.benchmark.implementer import (
     ENV_BENCHMARK_MODEL,
@@ -46,7 +56,34 @@ EXPECTED_APPLIED = {
     "task_003": ("src/index.ts", "Math.min(product.quantity, 10)"),
     "task_004": ("go/main.go", "if item.Quantity > 10 {"),
     "task_005": ("scripts/build.sh", "-trimpath"),
+    "task_006": ("app.py", 'return f"${cents // 100}.{cents % 100:02d}"'),
+    "task_007": ("inventory.py", "self.reserved = min(self.on_hand, self.reserved + quantity)"),
+    "task_008": ("inventory.py", "def commit(self, quantity: int) -> int:"),
+    "task_009": ("inventory.py", "def shortfall(self, target: int) -> int:"),
+    "task_010": ("inventory.py", "class Requisition:"),
+    "task_011": ("app.py", "def loyalty_points(items: list[LineItem]) -> int:"),
+    "task_012": ("src/catalog.ts", "Math.floor(items.reduce"),
+    "task_013": ("src/catalog.ts", "function discountedValue"),
+    "task_014": ("src/catalog.ts", "class InventoryReport"),
+    "task_015": ("src/catalog.ts", "const capped = Math.min(item.quantity, limit, 10)"),
+    "task_016": ("src/format.ts", "function parseCents"),
+    "task_017": ("go/shipping.go", "return min(units, 10) * 5"),
+    "task_018": ("go/shipping.go", "type DiscountRule struct {"),
+    "task_019": ("go/shipping.go", "func TotalWithShipping"),
+    "task_020": ("scripts/package.sh", 'GO111MODULE=off go build -ldflags="-s -w"'),
 }
+
+LITERAL_TEXT_TASKS = frozenset({"task_003", "task_004", "task_005", "task_020"})
+
+
+def expected_resolver(task: BenchmarkTask) -> str:
+    """The resolver the real applier must report for one recorded task."""
+
+    if task.fixture == "python_framework":
+        return "python"
+    if task.id in LITERAL_TEXT_TASKS:
+        return "text"
+    return backend_for(task.target_file).name
 
 
 class FakeSandbox(OrchidSandbox):
@@ -135,9 +172,9 @@ async def test_recorded_fixture_passes_the_gate_and_uses_the_applier_and_sandbox
     payload = report.to_dict()
     assert payload["mode"] == "recorded"
     assert payload["model"] is None
-    assert payload["tasks_total"] == len(TASKS) == 5
-    assert payload["first_attempt"] == 5
-    assert payload["within_three"] == 5
+    assert payload["tasks_total"] == len(TASKS) == 20
+    assert payload["first_attempt"] == 20
+    assert payload["within_three"] == 20
     assert payload["first_attempt_rate"] == 1.0
     assert payload["within_three_rate"] == 1.0
     assert payload["escaped_edits"] == 0
@@ -148,17 +185,25 @@ async def test_recorded_fixture_passes_the_gate_and_uses_the_applier_and_sandbox
         "typescript_app",
         "polyglot",
     }
+    assert {name: summary["tasks_total"] for name, summary in payload["profiles"].items()} == {
+        "python_framework": 8,
+        "typescript_app": 6,
+        "polyglot": 6,
+    }
+    assert sum(summary["tasks_total"] for summary in payload["backends"].values()) == 20
 
-    for task_report in payload["tasks"]:
+    for task, task_report in zip(TASKS, payload["tasks"], strict=True):
         assert task_report["passed"] is True
         assert task_report["first_attempt"] is True
         assert task_report["within_three"] is True
         assert task_report["duration_ms"] >= 0
+        assert task_report["resolved_by"] == expected_resolver(task)
+        assert task_report["escaped_edits"] == 0
         assert len(task_report["attempts"]) == 1
         attempt = task_report["attempts"][0]
         assert attempt["number"] == 1
         assert attempt["applied"] is True
-        assert attempt["resolved_by"] in {"python", "text"}
+        assert attempt["resolved_by"] == task_report["resolved_by"]
         assert len(attempt["applied_sha"]) == 64
         assert attempt["exit_code"] == 0
         assert attempt["duration_ms"] >= 0
@@ -262,6 +307,192 @@ def test_gate_passes_exactly_at_the_thresholds() -> None:
 
     assert decision.passed is True
     assert decision.reasons == ()
+
+
+def test_gate_profiles_publish_the_release_floor_and_target() -> None:
+    assert GATE_PROFILES["release"] == GateProfile("release")
+    assert GATE_PROFILES["target"] == GateProfile("target", 0.85, 0.98)
+    assert gate_profile().name == "release"
+    assert gate_profile("target").first_attempt_threshold == 0.85
+
+    with pytest.raises(ValueError):
+        gate_profile("unknown")
+    with pytest.raises(ValueError):
+        GateProfile("bad", first_attempt_threshold=1.1)
+    with pytest.raises(ValueError):
+        evaluate_rates(1.0, 1.0, 0, max_escaped_edits=-1)
+
+
+def test_target_gate_rejects_a_report_the_release_gate_accepts() -> None:
+    report = synthetic_report(first_attempt=80, within_three=100, total=100)
+
+    release = evaluate_gate(report, profile="release")
+    target = evaluate_gate(report, profile="target")
+
+    assert release.passed is True
+    assert target.passed is False
+    assert target.profile == "target"
+    assert any("85%" in reason for reason in target.reasons)
+    assert evaluate_gate(synthetic_report(first_attempt=85, within_three=100, total=100), profile="target").passed
+
+
+def test_summary_reports_model_identity_gate_and_resolver_groups(tmp_path: Path) -> None:
+    body = (FIXTURES_ROOT / "python_framework" / "app.py").read_text(encoding="utf-8")
+    clean = SymbolEdit(SymbolAnchor("app.py", "total", "function"), "replace", "")
+    anchor_text = backend_for("app.py").anchor_text(body, clean, "app.py")
+    edit = SymbolEdit(
+        SymbolAnchor("app.py", "total", "function", content_hash=sha256_text(anchor_text)),
+        "replace",
+        RECORDED_EDITS["task_001"].new_text,
+    )
+    report = asyncio.run(
+        run_benchmark(
+            implementer=StaticImplementer(edit),
+            sandbox_factory=fake_sandbox_factory([]),
+            mode="model",
+            model_name="fake/benchmark-model",
+            tasks=(TASKS[0],),
+            workspace_root=tmp_path / "runs",
+        )
+    )
+
+    summary = render_summary(report, profile="release")
+
+    assert "# orchid-coding benchmark report" in summary
+    assert "Model: `fake/benchmark-model`" in summary
+    assert "Gate profile: `release`" in summary
+    assert "Gate verdict: **PASS**" in summary
+    assert "## Profiles" in summary
+    assert "| `python_framework` | 1 | 1 (100%)" in summary
+    assert "## Backends" in summary
+    assert "| `python` | 1 | 1 (100%)" in summary
+    assert "| `task_001` | `python_framework` | `app.py` | `python` | yes | yes | 1 |" in summary
+
+
+def test_cli_writes_json_and_markdown_and_follows_the_selected_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = synthetic_report(first_attempt=80, within_three=100, total=100)
+
+    async def fake_run_benchmark(**_kwargs: object) -> BenchmarkReport:
+        return report
+
+    monkeypatch.setattr("tests.benchmark.harness.run_benchmark", fake_run_benchmark)
+    output = tmp_path / "benchmark.json"
+    summary = tmp_path / "benchmark.md"
+
+    release_code = benchmark_main(["--gate", "release", "--output", str(output), "--summary", str(summary)])
+    target_code = benchmark_main(["--gate", "target", "--output", str(output), "--summary", str(summary)])
+
+    assert release_code == 0
+    assert target_code == 1
+    assert json.loads(output.read_text(encoding="utf-8"))["tasks_total"] == 100
+    text = summary.read_text(encoding="utf-8")
+    assert "Gate profile: `target`" in text
+    assert "Gate verdict: **FAIL**" in text
+    assert "80% is below the 85% gate" in text
+
+
+def test_cli_model_mode_with_a_fake_model_publishes_identity_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    responses = {
+        (TASKS_ROOT / task.id / "task.md").read_text(encoding="utf-8").strip(): json.dumps(
+            {
+                "file": RECORDED_EDITS[task.id].file,
+                "symbol": RECORDED_EDITS[task.id].symbol,
+                "kind": RECORDED_EDITS[task.id].kind,
+                "op": RECORDED_EDITS[task.id].op,
+                "new_text": RECORDED_EDITS[task.id].new_text,
+                "rationale": RECORDED_EDITS[task.id].rationale,
+            }
+        )
+        for task in TASKS
+    }
+
+    class FakeModel:
+        async def ainvoke(self, prompt: str) -> object:
+            for task_text, content in responses.items():
+                if task_text in prompt:
+                    return type("Response", (), {"content": content})()
+            raise AssertionError("the fake model received an unknown benchmark prompt")
+
+    monkeypatch.setenv(ENV_BENCHMARK_MODEL, "fake/benchmark-model")
+    monkeypatch.setattr("orchid_ai.llm_factory.build_chat_model", lambda *_args, **_kwargs: FakeModel())
+    monkeypatch.setattr("tests.benchmark.harness.docker_sandbox", fake_sandbox_factory([]))
+    output = tmp_path / "benchmark.json"
+    summary = tmp_path / "benchmark.md"
+
+    exit_code = benchmark_main(
+        [
+            "--mode",
+            "model",
+            "--gate",
+            "target",
+            "--output",
+            str(output),
+            "--summary",
+            str(summary),
+            "--workspace-root",
+            str(tmp_path / "runs"),
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["mode"] == "model"
+    assert payload["model"] == "fake/benchmark-model"
+    assert payload["tasks_total"] == 20
+    assert payload["first_attempt"] == 20
+    assert payload["escaped_edits"] == 0
+    text = summary.read_text(encoding="utf-8")
+    assert "Mode: `model`" in text
+    assert "Model: `fake/benchmark-model`" in text
+    assert "Gate profile: `target`" in text
+    assert "Gate verdict: **PASS**" in text
+    assert "| 20 | 20 (100%) | 20 (100%) | 0 |" in text
+    assert "| `python_framework` | 8 | 8 (100%)" in text
+    assert "| `typescript_app` | 6 | 6 (100%)" in text
+    assert "| `polyglot` | 6 | 6 (100%)" in text
+    for resolver in {expected_resolver(task) for task in TASKS}:
+        assert f"| `{resolver}` |" in text
+
+
+def test_benchmark_manifest_is_the_fixed_twenty_task_suite() -> None:
+    assert len(TASKS) == 20
+    assert len({task.id for task in TASKS}) == 20
+    assert {task.id for task in TASKS} == set(RECORDED_EDITS)
+
+    profiles = [task.fixture for task in TASKS]
+    assert profiles.count("python_framework") == 8
+    assert profiles.count("typescript_app") == 6
+    assert profiles.count("polyglot") == 6
+    assert set(profiles) == {"python_framework", "typescript_app", "polyglot"}
+
+    assert {record.op for record in RECORDED_EDITS.values()} >= {
+        "replace",
+        "insert_before",
+        "insert_after",
+        "append_module",
+    }
+    assert {task.target_kind for task in TASKS} >= {"function", "method", "type", "module"}
+
+    for task in TASKS:
+        task_dir = TASKS_ROOT / task.id
+        task_text = (task_dir / "task.md").read_text(encoding="utf-8")
+        check_path = task_dir / "check.sh"
+        check_text = check_path.read_text(encoding="utf-8")
+        assert task_text.strip()
+        assert check_text.startswith("#!/bin/sh\nset -eu\n")
+        assert check_path.stat().st_mode & 0o111, f"{check_path} must be executable"
+        record = RECORDED_EDITS[task.id]
+        assert record.file == task.target_file
+        assert record.symbol == task.target_symbol
+        assert record.kind == task.target_kind
+        assert (FIXTURES_ROOT / task.fixture / "Dockerfile.coding").is_file()
+        lowered = check_text.lower()
+        for forbidden in ("curl ", "wget ", "pip install", "npm install", "http://", "https://"):
+            assert forbidden not in lowered
 
 
 def test_model_mode_requires_the_benchmark_model_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,10 +632,11 @@ async def test_the_recorded_gate_passes_the_real_docker_checks(tmp_path: Path) -
     )
 
     payload = report.to_dict()
-    assert payload["first_attempt"] == 5
-    assert payload["within_three"] == 5
+    assert payload["first_attempt"] == 20
+    assert payload["within_three"] == 20
     assert payload["escaped_edits"] == 0
     assert evaluate_gate(report).passed is True
+    assert evaluate_gate(report, profile="target").passed is True
 
 
 @pytest.mark.integration

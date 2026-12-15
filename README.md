@@ -381,13 +381,16 @@ an approval/workspace conflict.
 ```bash
 pytest                                   # unit tests; no Docker or model
 pytest -m integration                    # Docker sandbox integration
-pytest -m e2e                            # benchmark; needs ORCHID_BENCHMARK_MODEL
+pytest tests/benchmark -m 'not e2e'      # 20-task recorded edit-quality gate (needs Docker)
+pytest -m e2e                            # live model benchmark; needs ORCHID_BENCHMARK_MODEL
 ruff check src tests
 ruff format --check src tests
 ```
 
-The benchmark gate and its three profiles live under `tests/benchmark/`. The design and component
-map are in [`docs/architecture.md`](docs/architecture.md).
+The fixed 20-task benchmark, its per-profile/per-backend report and the calibrated `release`
+(70/98/0) and `target` (85/98/0) gates are documented in [`docs/benchmark.md`](docs/benchmark.md);
+the task suite lives under `tests/benchmark/`. The design and component map are in
+[`docs/architecture.md`](docs/architecture.md).
 
 ## Layout
 
