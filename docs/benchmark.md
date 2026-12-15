@@ -16,9 +16,10 @@ The suite contains exactly **20 tasks across three repository profiles**:
 
 Each task has a `task.md` goal and an offline `check.sh` with an objective pass condition. The
 suite covers `replace`, `insert_before`, `insert_after` and `append_module`, and kinds `function`,
-`method`, `type` and `module`. Non-Python edits use anchors that resolve through tree-sitter when
-the optional `[treesitter]` extra is installed and remain valid single-span text edits through the
-visible fallback when it is absent.
+`method`, `type` and `module`. Tree-sitter-eligible TypeScript/Go edits use anchors that resolve
+through tree-sitter when the optional `[treesitter]` extra is installed and remain valid
+single-span text edits through the visible fallback when it is absent; shell and literal-line tasks
+always use the text resolver.
 
 ## Recorded baseline and calibration
 

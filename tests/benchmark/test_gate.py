@@ -393,6 +393,71 @@ def test_cli_writes_json_and_markdown_and_follows_the_selected_gate(
     assert "80% is below the 85% gate" in text
 
 
+def test_cli_model_mode_with_a_fake_model_publishes_identity_and_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    responses = {
+        (TASKS_ROOT / task.id / "task.md").read_text(encoding="utf-8").strip(): json.dumps(
+            {
+                "file": RECORDED_EDITS[task.id].file,
+                "symbol": RECORDED_EDITS[task.id].symbol,
+                "kind": RECORDED_EDITS[task.id].kind,
+                "op": RECORDED_EDITS[task.id].op,
+                "new_text": RECORDED_EDITS[task.id].new_text,
+                "rationale": RECORDED_EDITS[task.id].rationale,
+            }
+        )
+        for task in TASKS
+    }
+
+    class FakeModel:
+        async def ainvoke(self, prompt: str) -> object:
+            for task_text, content in responses.items():
+                if task_text in prompt:
+                    return type("Response", (), {"content": content})()
+            raise AssertionError("the fake model received an unknown benchmark prompt")
+
+    monkeypatch.setenv(ENV_BENCHMARK_MODEL, "fake/benchmark-model")
+    monkeypatch.setattr("orchid_ai.llm_factory.build_chat_model", lambda *_args, **_kwargs: FakeModel())
+    monkeypatch.setattr("tests.benchmark.harness.docker_sandbox", fake_sandbox_factory([]))
+    output = tmp_path / "benchmark.json"
+    summary = tmp_path / "benchmark.md"
+
+    exit_code = benchmark_main(
+        [
+            "--mode",
+            "model",
+            "--gate",
+            "target",
+            "--output",
+            str(output),
+            "--summary",
+            str(summary),
+            "--workspace-root",
+            str(tmp_path / "runs"),
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["mode"] == "model"
+    assert payload["model"] == "fake/benchmark-model"
+    assert payload["tasks_total"] == 20
+    assert payload["first_attempt"] == 20
+    assert payload["escaped_edits"] == 0
+    text = summary.read_text(encoding="utf-8")
+    assert "Mode: `model`" in text
+    assert "Model: `fake/benchmark-model`" in text
+    assert "Gate profile: `target`" in text
+    assert "Gate verdict: **PASS**" in text
+    assert "| 20 | 20 (100%) | 20 (100%) | 0 |" in text
+    assert "| `python_framework` | 8 | 8 (100%)" in text
+    assert "| `typescript_app` | 6 | 6 (100%)" in text
+    assert "| `polyglot` | 6 | 6 (100%)" in text
+    for resolver in {expected_resolver(task) for task in TASKS}:
+        assert f"| `{resolver}` |" in text
+
+
 def test_benchmark_manifest_is_the_fixed_twenty_task_suite() -> None:
     assert len(TASKS) == 20
     assert len({task.id for task in TASKS}) == 20
@@ -415,10 +480,15 @@ def test_benchmark_manifest_is_the_fixed_twenty_task_suite() -> None:
     for task in TASKS:
         task_dir = TASKS_ROOT / task.id
         task_text = (task_dir / "task.md").read_text(encoding="utf-8")
-        check_text = (task_dir / "check.sh").read_text(encoding="utf-8")
+        check_path = task_dir / "check.sh"
+        check_text = check_path.read_text(encoding="utf-8")
         assert task_text.strip()
         assert check_text.startswith("#!/bin/sh\nset -eu\n")
-        assert RECORDED_EDITS[task.id].file == task.target_file
+        assert check_path.stat().st_mode & 0o111, f"{check_path} must be executable"
+        record = RECORDED_EDITS[task.id]
+        assert record.file == task.target_file
+        assert record.symbol == task.target_symbol
+        assert record.kind == task.target_kind
         assert (FIXTURES_ROOT / task.fixture / "Dockerfile.coding").is_file()
         lowered = check_text.lower()
         for forbidden in ("curl ", "wget ", "pip install", "npm install", "http://", "https://"):
