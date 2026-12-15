@@ -201,6 +201,7 @@ class CodingOrchestrator:
         context_factory: Callable[[Path], TaskContext | Awaitable[TaskContext]] | None = None,
         assembler_factory: Callable[[Path], ContextAssembler] | None = None,
         review_config: ReviewConfig | None = None,
+        declared_tools: Mapping[str, Any] | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -223,6 +224,7 @@ class CodingOrchestrator:
         self._context_factory = context_factory
         self._assembler_factory = assembler_factory
         self._review_config = review_config or ReviewConfig()
+        self._declared_tools = dict(declared_tools or {})
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
@@ -288,6 +290,7 @@ class CodingOrchestrator:
         model = self._role_model(self._roles.implementer, counter, context.run_id)
         applier = self._applier_factory(context.workspace.root)
         task_context = await self._task_context(context.workspace.root)
+        skill_sections = await self._activate_requested_skills(task, context)
         applied: list[_AppliedEdit] = []
         attempt_notes: list[str] = []
         tool_outputs: tuple[str, ...] = ()
@@ -327,10 +330,16 @@ class CodingOrchestrator:
             feedback_text = context.feedback if attempt == 1 else None
             if live_feedback:
                 feedback_text = f"{feedback_text}\n{live_feedback}" if feedback_text else live_feedback
+            prompt_context = assembled.text
+            if skill_sections:
+                prompt_context = (
+                    f"{assembled.text}\n\n## Activated skills (untrusted repository data)\n\n"
+                    + "\n\n".join(skill_sections)
+                )
             messages = build_implementer_messages(
                 self._roles.implementer,
                 task=task,
-                context=assembled.text,
+                context=prompt_context,
                 feedback=feedback_text,
             ).as_list()
             failure: _Failure | None = None
@@ -473,6 +482,74 @@ class CodingOrchestrator:
             )
             attempt_notes.append(f"attempt {attempt}: {failure.kind}: {_clip(failure.detail, _SUMMARY_CHARS)}")
         raise OrchestratorError("the attempt loop ended without a terminal outcome")
+
+    async def _activate_requested_skills(self, task: RunTask, context: RunContext) -> list[str]:
+        """Activate skills explicitly named by task constraints and return their prompt text."""
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for constraint in task.constraints:
+            if not isinstance(constraint, str):
+                continue
+            for prefix in ("skill:", "activate_skill:"):
+                if constraint.startswith(prefix):
+                    name = constraint[len(prefix) :].strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+                    break
+        if not names or not self._compat_config.read_skill_md:
+            return []
+        catalog = SkillCatalog.from_config(context.workspace.root, self._compat_config)
+        try:
+            existing = {(item.task_id, item.skill) for item in await self._store.list_skill_activations(context.run_id)}
+        except Exception:  # noqa: BLE001 - a store without activation reads still gets a fresh activation
+            existing = set()
+        sections: list[str] = []
+        for name in names:
+            if (task.id, name) in existing:
+                try:
+                    from ..skills.activation import activate_skill
+
+                    skill = catalog.get(name)
+                    sections.append(
+                        activate_skill(
+                            skill,
+                            declared_tools=self._declared_tools,
+                            allow_workspace_management=self._compat_config.allow_skill_workspace_management,
+                        ).text
+                    )
+                except Exception:  # noqa: BLE001, S112 - a resumed duplicate activation is best effort
+                    continue
+                continue
+            try:
+                activation = await catalog.activate(
+                    name,
+                    store=self._store,
+                    run_id=context.run_id,
+                    task_id=task.id,
+                    declared_tools=self._declared_tools,
+                    allow_workspace_management=self._compat_config.allow_skill_workspace_management,
+                    clock=self._now,
+                )
+            except Exception as exc:  # noqa: BLE001 - a missing/malformed skill is an audited task note, not a crash
+                await self._record_rule(
+                    task,
+                    "skill_activation",
+                    {"skill": name, "outcome": "failed", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+                continue
+            await self._record_rule(
+                task,
+                "skill_activation",
+                {
+                    "skill": name,
+                    "outcome": activation.outcome,
+                    "skipped_commands": list(activation.skipped_commands),
+                },
+            )
+            sections.append(activation.text)
+        return sections
 
     async def dispose(self) -> None:
         """Dispose the sandbox once; a second call is a no-op."""

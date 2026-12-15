@@ -32,6 +32,7 @@ __all__ = [
     "ContextWriteResult",
     "apply_context_write",
     "plan_context_write",
+    "resolve_context_write_target",
 ]
 
 BEGIN_MARKER = "<!-- ORCHID-CODING:BEGIN -->"
@@ -90,12 +91,11 @@ def plan_context_write(
     if not run_id or not run_id.strip():
         raise ContextWriteError("the proposal needs a run id")
     root_path = Path(root).expanduser().resolve()
-    target, relative = _resolve_target(root_path, path)
-    if target.name == "SKILL.md" and not allow_skill_workspace_management:
-        raise ContextWriteError(
-            "SKILL.md writes require compat.allow_skill_workspace_management",
-            code="context_write_skill_management_refused",
-        )
+    target, relative = resolve_context_write_target(
+        root_path,
+        path,
+        allow_skill_workspace_management=allow_skill_workspace_management,
+    )
     if BEGIN_MARKER in content or END_MARKER in content:
         raise ContextWriteError("the new content must not contain managed markers")
     before = _read_text(target)
@@ -147,7 +147,13 @@ async def apply_context_write(
         )
     if not proposal.changed:
         return ContextWriteResult(proposal=proposal, applied=False)
-    target = proposal.root / proposal.path
+    root_path = Path(proposal.root).expanduser().resolve()
+    target, relative = resolve_context_write_target(root_path, proposal.path, allow_skill_workspace_management=True)
+    if relative != proposal.path.replace("\\", "/"):
+        raise ContextWriteError(
+            "the context-write path must be the normalized repository-relative path",
+            code="context_write_out_of_scope",
+        )
     current = _read_text(target)
     if _sha256_text(current) != proposal.before_sha256:
         raise ContextWriteError(
@@ -176,6 +182,24 @@ async def apply_context_write(
     if store is not None:
         await store.record_edit(edit)
     return ContextWriteResult(proposal=proposal, applied=True, edit=edit)
+
+
+def resolve_context_write_target(
+    root: str | Path,
+    path: str | Path,
+    *,
+    allow_skill_workspace_management: bool = False,
+) -> tuple[Path, str]:
+    """Validate a managed-block target path and enforce the SKILL.md flag."""
+
+    root_path = Path(root).expanduser().resolve()
+    target, relative = _resolve_target(root_path, path)
+    if target.name == "SKILL.md" and not allow_skill_workspace_management:
+        raise ContextWriteError(
+            "SKILL.md writes require compat.allow_skill_workspace_management",
+            code="context_write_skill_management_refused",
+        )
+    return target, relative
 
 
 def _resolve_target(root: Path, path: str | Path) -> tuple[Path, str]:

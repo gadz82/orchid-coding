@@ -213,7 +213,7 @@ exit code, duration and approver; environment values are never written.
 | Key | Type | Default | Behaviour |
 |---|---|---|---|
 | `read_agents_md` | bool | `false` | When true, the orchestrator injects directory-scoped `AGENTS.md` files from repository root to the target directory into the instructions segment. The nearest file wins; under `agents_md_max_bytes` ancestors are elided with a visible note and the nearest file is kept whole. Content is rendered as untrusted repository data with delimiters. Load/cap failures become a visible instruction note, not a run failure. |
-| `read_skill_md` | bool | `false` | When true, the orchestrator builds `SkillCatalog.from_config(root, compat)` and injects its body-free name/description index into the task instructions segment. A malformed/oversized skill is reported in the index's skipped list (`skill_invalid`/`skill_workspace_management_refused` issue codes) instead of becoming a prompt body. Activation is explicit through `SkillCatalog.activate`: it loads one body lazily, reports undeclared command references as skipped commands and journals one `coding_skill_activations` row; it is not automatic on run start. |
+| `read_skill_md` | bool | `false` | When true, the orchestrator builds `SkillCatalog.from_config(root, compat)` and injects its body-free name/description index into the task instructions segment. A malformed/oversized skill is reported in the index's skipped list (`skill_invalid`/`skill_workspace_management_refused` issue codes) instead of becoming a prompt body. Activation is explicit: a task constraint `skill:<name>` or `activate_skill:<name>` makes the orchestrator call `SkillCatalog.activate` for that task, journal one `coding_skill_activations` row, record a `skill_activation` decision and inject the untrusted activation body into the implementer prompt; undeclared command references are reported as skipped commands and never executed. Embedders can call `SkillCatalog.activate` directly; it is not automatic on run start. |
 | `agents_md_max_bytes` | int > 0 | `32768` | Total byte cap for the `AGENTS.md` chain. |
 | `skill_body_max_bytes` | int > 0 | `65536` | Body byte cap for one skill. |
 | `skill_paths` | list of paths | `[]` | Explicit skill locations (repository-relative or absolute). |
@@ -223,7 +223,9 @@ Managed context writes (`orchid_coding.compat.context_write`) only touch a delim
 `<!-- ORCHID-CODING:BEGIN -->` … `<!-- ORCHID-CODING:END -->` block in `AGENTS.md` or `SKILL.md`,
 refuse symlinks/escapes and `.orchid`/`.knowledge`, produce a dry-run diff, and apply only with a
 matching high-risk `agents_md_write` approval bound to the run and path; the write is journaled as
-`op="context_write"` and counted separately from code edits.
+`op="context_write"` and counted separately from code edits. The facade exposes
+`plan_context_write(run_id, path, content)` and `apply_context_write(run_id, proposal, approval_id)`
+as the agent-facing API over the same guardrails.
 
 ## `memory`
 
