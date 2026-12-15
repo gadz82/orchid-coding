@@ -88,3 +88,26 @@ def test_memory_proposals_enforce_size_count_and_strict_keys() -> None:
         with pytest.raises(PromptParseError) as caught:
             parse_implementer_result(with_proposals(bad))
         assert caught.value.code == "invalid_memory_proposal"
+
+
+def test_context_write_is_accepted_without_edits_and_bounded() -> None:
+    payload = {
+        "edits": [],
+        "context_write": {"path": "AGENTS.md", "content": "Run pytest before committing."},
+    }
+
+    parsed = parse_implementer_result(json.dumps(payload))
+
+    assert parsed.edits == ()
+    assert parsed.context_write is not None
+    assert parsed.context_write.path == "AGENTS.md"
+    assert parsed.context_write.content == "Run pytest before committing."
+    for bad in (
+        {"path": "AGENTS.md", "content": "x" * 20001},
+        {"path": "AGENTS.md", "content": ""},
+        {"path": "", "content": "content"},
+        {"path": "AGENTS.md", "content": "ok", "extra": True},
+    ):
+        with pytest.raises(PromptParseError) as caught:
+            parse_implementer_result(json.dumps({"edits": [], "context_write": bad}))
+        assert caught.value.code == "invalid_context_write"

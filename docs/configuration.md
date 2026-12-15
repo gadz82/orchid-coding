@@ -227,7 +227,11 @@ refuse symlinks/escapes and `.orchid`/`.knowledge`, produce a dry-run diff, and 
 matching high-risk `agents_md_write` approval bound to the run and path; the write is journaled as
 `op="context_write"` and counted separately from code edits. The facade exposes
 `plan_context_write(run_id, path, content)` and `apply_context_write(run_id, proposal, approval_id)`
-as the agent-facing API over the same guardrails.
+as the agent-facing API over the same guardrails. Implementer responses may also carry an optional
+`context_write` object (`path` plus non-empty `content`, max 20,000 chars) with empty or populated
+`edits`: the orchestrator plans the managed block, pauses with a high-risk `agents_md_write`
+approval bound to run/task/path, and applies/journals it on resume when approved; a refused target
+becomes a task failure without writing or requesting approval.
 
 ## `memory`
 
@@ -294,12 +298,13 @@ same document). Retrieval re-hashes the worktree file and excludes stale, missin
 cross-tenant documents. No vector plugin or backend change is required. `build_code_rag` returns
 `None` when disabled. Run wiring: `OrchidCodingAgent.from_config_path(..., vector_reader=...,
 vector_writer=...)` (or an injected `code_rag` index) builds `CodeRagIndex` from `coding.rag`; when
-enabled and a writer is present the orchestrator indexes the repo map once per run (on demand, in
-the task-context build; files edited by later tasks are excluded as stale rather than reindexed
-until a new run/resume) and retrieves `top_k` results for each task's goal with the run's tenant
-scope, appending them to the instructions segment as `[UNTRUSTED CODE RAG RESULTS]` (neutralized
-against delimiter escapes, metadata clipped). Stale, escaping or cross-tenant documents are
-excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are made.
+enabled and a writer is present the orchestrator reindexes the repo map whenever the worktree
+content fingerprint changes between tasks (so files edited by a task are reindexed rather than
+left stale until a new run/resume) and retrieves `top_k` results for each task's goal with the
+run's tenant scope, over-fetching when stale rows occupy the top results and appending them to the
+instructions segment as `[UNTRUSTED CODE RAG RESULTS]` (neutralized against delimiter escapes,
+metadata including `lineno` clipped). Stale, escaping or cross-tenant documents are excluded;
+without a reader/writer (or with `rag.enabled=false`) no RAG calls are made.
 
 
 ## Integration surfaces (outside the `coding:` block)

@@ -222,13 +222,24 @@ class CodeRagIndex:
         limit = self.top_k if k is None else k
         if limit < 1:
             return ()
-        results = await self._reader.retrieve(
-            query,
-            namespace=self.namespace,
-            k=limit,
-            scope=scope,
-        )
-        return tuple(result for result in results if self._is_current(result.document, scope=scope))
+        requested = limit
+        cap = max(limit * 10, 100)
+        while True:
+            results = await self._reader.retrieve(
+                query,
+                namespace=self.namespace,
+                k=requested,
+                scope=scope,
+            )
+            current = [result for result in results if self._is_current(result.document, scope=scope)]
+            if len(results) > requested:
+                # A test/legacy reader ignored k and returned its whole store.
+                return tuple(current)
+            if len(current) >= limit:
+                return tuple(current[:limit])
+            if len(results) < requested or requested >= cap:
+                return tuple(current)
+            requested = min(cap, requested + limit)
 
     def _document(self, chunk: CodeChunk, *, scope: OrchidRAGScope) -> OrchidDocument:
         metadata = chunk.metadata()

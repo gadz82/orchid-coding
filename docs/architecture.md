@@ -154,7 +154,10 @@ returns 500.
 
 Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without writing,
 then apply only with a matching high-risk `agents_md_write` approval bound to the run/path; the
-write is journaled as a `context_write` edit (counted separately in the report). Memory promotion
+write is journaled as a `context_write` edit (counted separately in the report). Implementer
+responses can carry an optional `context_write` (`path`/`content`): the orchestrator plans it,
+pauses for the high-risk approval, and applies it on resume when approved; refused targets fail
+the attempt without writing. Memory promotion
 is composed by `MemoryPromotionService` (used by `facade.propose_memory` / `proposals`):
 `PromotionProposal` requires evidence/provenance, `MemoryPromotionEvaluator` is the only
 model-calling step (`memory_promotion` decision point audited with a decision + usage row) and
@@ -179,8 +182,9 @@ metadata and the file SHA-256. `CodeRagIndex` upserts through the public `Orchid
 reads through `OrchidVectorReader` with `OrchidRAGScope`, stores tenant metadata/deterministic ids
 and re-hashes worktree files on retrieval, excluding stale/missing/escaping/cross-tenant documents.
 The facade injects `vector_reader`/`vector_writer` (or a `code_rag` index) into the orchestrator;
-on task-context build the orchestrator indexes the repo map once per run when a writer is
-configured, retrieves `top_k` results for the task goal with the run tenant scope, and appends
+on task-context build the orchestrator indexes the repo map when the task's file-content
+fingerprint changes (including after task edits), retrieves `top_k` results for the task goal with
+the run tenant scope (over-fetching when stale top rows leave fewer current results), and appends
 neutralized results to the instructions segment as untrusted `[UNTRUSTED CODE RAG RESULTS]`. No
 vector plugin or background indexing is involved; disabled/unconfigured RAG makes no RAG calls and
 the repo map stays the deterministic baseline.
@@ -289,7 +293,7 @@ The v0 seams remain tests and the v1 features plug into them additively:
 | Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
 | Memory promotion | `MemoryPromotionService` (`facade.propose_memory` / `proposals` / `decide_memory`, CLI `memory list|approve|reject`) composes evaluator/gate/human-decision audit, optional implementer `memory_proposals`, merge/conflict/global persistence, v004 tenant ownership, stale demotion on use and active-memory prompt injection; explicit API, no ambient capture, disabled by default. |
 | Live feedback | Facade/session/Bloom/CLI/REPL typed active-run channel, durable cross-process delivery, consumed markers and idempotent signals; sync `run()` refuses. |
-| Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; facade reader/writer injection into the orchestrator with once-per-run indexing, per-task tenant-scoped retrieval, untrusted prompt section and stale-source exclusion; no plugin change. |
+| Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; facade reader/writer injection into the orchestrator with content-fingerprint reindexing across tasks, per-task tenant-scoped retrieval with stale over-fetch, untrusted prompt section and stale-source exclusion; no plugin change. |
 | HTTP approvals | `api.router` optional FastAPI router mounted by `orchid-api` discovery with injected auth, tenant ownership (v003), capped diffs and store-CAS approvals; path-config submissions dispatch in-process when no host emitter is injected. |
 | MCP stdio | In the `orchid` library: additive declared `transport: stdio` with env-name validation, strict `env -i` child environment, declared-PATH-only executable resolution and typed errors; coding runs declare `coding.mcp_servers` and launch them inside the Docker sandbox through `facade.start_mcp_server` with initialized-session launch audit, strict env isolation and coordinated teardown. v0 HTTP/SSE configs and call sites unchanged. |
 | Compatibility | v0 YAML/store/CLI fixtures and the framework-initiated-call gauge are covered by `tests/test_v1_compatibility.py` and `tests/test_observability.py`. |

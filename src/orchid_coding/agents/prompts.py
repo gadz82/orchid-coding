@@ -31,6 +31,7 @@ from .roles import CodingRole
 __all__ = [
     "IMPLEMENTER_SCHEMA",
     "PLANNER_SCHEMA",
+    "ContextWriteRequest",
     "ImplementerMessage",
     "ImplementerResponse",
     "PlannerMessage",
@@ -78,7 +79,11 @@ IMPLEMENTER_SCHEMA = """{
       "proposed_scope": "tenant",
       "confidence": 0.8
     }
-  ]
+  ],
+  "context_write": {
+    "path": "AGENTS.md",
+    "content": "durable repository guidance to add in the managed block"
+  }
 }"""
 
 _SYSTEM_RULES = (
@@ -98,6 +103,8 @@ _ANCHOR_KEYS = frozenset({"file", "symbol", "kind", "occurrence", "content_hash"
 _MEMORY_PROPOSAL_KEYS = frozenset({"kind", "statement", "evidence", "source_scope", "proposed_scope", "confidence"})
 _MEMORY_EVIDENCE_KEYS = frozenset({"kind", "value", "run_id"})
 _MAX_MEMORY_PROPOSALS = 3
+_MAX_CONTEXT_WRITE_CHARS = 20_000
+_CONTEXT_WRITE_KEYS = frozenset({"path", "content"})
 _MAX_MEMORY_STATEMENT_CHARS = 1000
 _MAX_MEMORY_EVIDENCE = 8
 _MAX_MEMORY_EVIDENCE_VALUE_CHARS = 300
@@ -125,11 +132,20 @@ class PlannerMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class ContextWriteRequest:
+    """One implementer request to update a managed context block after approval."""
+
+    path: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class ImplementerResponse:
-    """Parsed implementer edits plus any explicit memory proposals."""
+    """Parsed implementer edits, memory proposals and optional context write."""
 
     edits: tuple[SymbolEdit, ...]
     memory_proposals: tuple[PromotionProposal, ...] = ()
+    context_write: ContextWriteRequest | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +206,7 @@ def build_implementer_messages(
                 "- Optional memory_proposals are evidence-bound, at most 3 per response and 1000 characters "
                 "each; the framework stamps their evidence with the current run id."
             ),
+            "- Optional context_write (path/content) plans a managed-block write and pauses for a high-risk agents_md_write approval.",
         )
     )
     sections = ["## Working context", context.strip() if context.strip() else _render_task(task)]
@@ -253,7 +270,7 @@ def parse_implementer_result(text: str) -> ImplementerResponse:
     """Parse edits plus optional explicit memory proposals from one response."""
 
     data = _extract_object(text, expected_key="edits", missing_code="missing_edits")
-    unknown = set(data) - {"edits", "memory_proposals"}
+    unknown = set(data) - {"edits", "memory_proposals", "context_write"}
     if unknown:
         raise PromptParseError("invalid_edits", f"unknown top-level key(s): {', '.join(sorted(unknown))}")
     raw_edits = data["edits"]
@@ -262,7 +279,9 @@ def parse_implementer_result(text: str) -> ImplementerResponse:
     raw_proposals = data.get("memory_proposals", [])
     if not isinstance(raw_proposals, Sequence) or isinstance(raw_proposals, (str, bytes)):
         raise PromptParseError("invalid_memory_proposal", "memory_proposals must be a JSON array")
-    if not raw_edits:
+    raw_context = data.get("context_write")
+    context_write = _parse_context_write(raw_context) if raw_context is not None else None
+    if not raw_edits and context_write is None:
         raise PromptParseError("empty_edits", "the implementer returned no edits")
     if len(raw_proposals) > _MAX_MEMORY_PROPOSALS:
         raise PromptParseError(
@@ -314,7 +333,31 @@ def parse_implementer_result(text: str) -> ImplementerResponse:
     return ImplementerResponse(
         edits=tuple(_parse_edit(raw_edit, index) for index, raw_edit in enumerate(raw_edits, start=1)),
         memory_proposals=tuple(proposals),
+        context_write=context_write,
     )
+
+
+def _parse_context_write(raw: Any) -> ContextWriteRequest:
+    if not isinstance(raw, Mapping):
+        raise PromptParseError("invalid_context_write", "context_write must be an object")
+    unknown = set(raw) - _CONTEXT_WRITE_KEYS
+    if unknown:
+        raise PromptParseError(
+            "invalid_context_write",
+            f"context_write has unknown key(s): {', '.join(sorted(unknown))}",
+        )
+    path = raw.get("path")
+    content = raw.get("content")
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise PromptParseError("invalid_context_write", "context_write.path must be a non-empty path string")
+    if not isinstance(content, str) or not content.strip():
+        raise PromptParseError("invalid_context_write", "context_write.content must be a non-empty string")
+    if len(content) > _MAX_CONTEXT_WRITE_CHARS:
+        raise PromptParseError(
+            "invalid_context_write",
+            f"context_write.content exceeds {_MAX_CONTEXT_WRITE_CHARS} characters",
+        )
+    return ContextWriteRequest(path=path.strip(), content=content)
 
 
 def _parse_edit(raw_edit: Any, index: int) -> SymbolEdit:

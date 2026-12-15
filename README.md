@@ -234,9 +234,11 @@ also public for embedders). Managed context writes use the delimited
   through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace
   with tenant scope, and exclude stale or escaping documents on retrieval. `OrchidCodingAgent` /
   `from_config_path` accept optional `vector_reader`/`vector_writer` (or an injected `code_rag`
-  index); when enabled and configured, the orchestrator indexes the repo map on demand once per
-  run through the writer and retrieves `top_k` tenant-scoped results for the task goal into an
-  untrusted `[UNTRUSTED CODE RAG RESULTS]` prompt section; stale or other-tenant docs are excluded.
+  index); when enabled and configured, the orchestrator indexes the repo map through the writer
+  when the task's repo content fingerprint changes (including after task edits) and retrieves
+  `top_k` tenant-scoped results for the task goal into an untrusted `[UNTRUSTED CODE RAG RESULTS]`
+  prompt section; stale or other-tenant docs are excluded, retrieval over-fetches when top results
+  are stale to fill `top_k`, and metadata fields including `lineno` are clipped/neutralized.
   No vector plugin change or background indexing is needed, and disabled/unconfigured RAG makes no
   reader/writer call.
 - **HTTP approvals** are an optional FastAPI router at `orchid_coding.api:build_router`
