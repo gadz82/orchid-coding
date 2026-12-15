@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -72,6 +73,10 @@ def test_mcp_server_config_is_strict_and_requires_explicit_allow() -> None:
         McpServerConfig.model_validate({"name": "x", "command": ["python"], "transport": "stdio"})
     with pytest.raises(ValueError, match="command"):
         McpServerConfig.model_validate({"name": "x", "command": []})
+    with pytest.raises(ValueError, match="invalid entry"):
+        McpServerConfig.model_validate({"name": "x", "command": ["python"], "env": {"BAD KEY": "x"}})
+    with pytest.raises(ValueError, match="invalid entry"):
+        McpServerConfig.model_validate({"name": "x", "command": ["python"], "env": {"-i": "x"}})
     with pytest.raises(ValueError, match="unique"):
         CodingConfig(
             enabled=False,
@@ -108,7 +113,10 @@ async def test_the_manager_refuses_undeclared_or_disallowed_servers_before_spawn
 
 
 @pytest.mark.asyncio
-async def test_the_manager_launches_through_the_sandbox_and_audits_without_env_values(tmp_path: Path) -> None:
+async def test_the_manager_launches_through_the_sandbox_and_audits_without_env_values(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/docker.sock")
     store = await _store(tmp_path)
     sandbox = FakeMcpSandbox()
     secret = "stdio-env-secret-value"
@@ -141,6 +149,8 @@ async def test_the_manager_launches_through_the_sandbox_and_audits_without_env_v
     assert audit[0].approver == "declared"
     assert secret not in " ".join(audit[0].argv)
     assert secret not in audit[0].cwd
+    assert client._host_env.get("DOCKER_HOST") == "unix:///tmp/docker.sock"
+    assert secret not in client._host_env.values()
 
 
 @pytest.mark.asyncio
@@ -186,14 +196,137 @@ def test_docker_stdio_command_confines_the_process_in_the_container(tmp_path: Pa
     )
     sandbox = OrchidDockerSandbox(workspace=workspace, config=SandboxConfig())
     with pytest.raises(SandboxNotStartedError):
-        sandbox.stdio_command(["python", "server.py"], {"MODE": "test"})
+        sandbox.stdio_command(["/usr/local/bin/python", "server.py"], {"MODE": "test"})
     monkeypatch.setattr("orchid_coding.sandbox.docker.shutil.which", lambda name: "/usr/bin/docker")
     sandbox._container = object()
-    command = sandbox.stdio_command(["python", "server.py"], {"MODE": "test"})
+    with pytest.raises(Exception) as bare:
+        sandbox.stdio_command(["python", "server.py"], {"MODE": "test"})
+    assert getattr(bare.value, "code", None) == "sandbox_invalid"
+    command = sandbox.stdio_command(["/usr/local/bin/python", "server.py"], {"MODE": "test"})
 
     assert command[:2] == ("/usr/bin/docker", "exec")
     assert "-i" in command
     assert sandbox.container_name in command
     assert "/usr/bin/env" in command
     assert "MODE=test" in command
-    assert command[-2:] == ("python", "server.py")
+    assert command[-2:] == ("/usr/local/bin/python", "server.py")
+    with_path = sandbox.stdio_command(["python", "server.py"], {"PATH": "/usr/local/bin:/usr/bin"})
+    assert "PATH=/usr/local/bin:/usr/bin" in with_path
+
+
+@pytest.mark.asyncio
+async def test_facade_owns_one_sandbox_per_run_and_disposes_it_on_close(tmp_path: Path, monkeypatch) -> None:
+    import orchid_coding.facade as facade_module
+
+    class OwnedSandbox(FakeMcpSandbox):
+        instances: ClassVar[list] = []
+
+        def __init__(self, *, workspace, config) -> None:
+            super().__init__()
+            self.disposed = 0
+            self.workspace = workspace
+            self.config = config
+            type(self).instances.append(self)
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    monkeypatch.setattr(facade_module, "OrchidDockerSandbox", OwnedSandbox)
+    store = await _store(tmp_path)
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+        mcp_servers=[
+            McpServerConfig(name="one", command=["python", "one.py"], allow_stdio=True),
+            McpServerConfig(name="two", command=["python", "two.py"], allow_stdio=True),
+        ],
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees"),  # type: ignore[arg-type]
+    )
+    try:
+        one = await facade.start_mcp_server(RUN_ID, "one")
+        two = await facade.start_mcp_server(RUN_ID, "two")
+    finally:
+        await facade.close()
+
+    assert len(OwnedSandbox.instances) == 1
+    sandbox = OwnedSandbox.instances[0]
+    assert sandbox.starts == 2
+    assert [launch[0] for launch in sandbox.launches] == [("python", "one.py"), ("python", "two.py")]
+    assert one.command == ("/sandbox/launcher", "python", "one.py")
+    assert two.command == ("/sandbox/launcher", "python", "two.py")
+    assert sandbox.disposed == 1
+
+
+@pytest.mark.asyncio
+async def test_facade_disposes_a_new_owned_sandbox_when_launch_fails(tmp_path: Path, monkeypatch) -> None:
+    import orchid_coding.facade as facade_module
+    from orchid_coding.mcp import CodingMcpManager
+
+    class OwnedSandbox(FakeMcpSandbox):
+        instances: ClassVar[list] = []
+
+        def __init__(self, *, workspace, config) -> None:
+            super().__init__()
+            self.disposed = 0
+            type(self).instances.append(self)
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    async def fail_start(self, name):
+        await self._sandbox.start()
+        raise RuntimeError("launch audit exploded")
+
+    monkeypatch.setattr(facade_module, "OrchidDockerSandbox", OwnedSandbox)
+    monkeypatch.setattr(CodingMcpManager, "start", fail_start)
+    store = await _store(tmp_path)
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+        mcp_servers=[McpServerConfig(name="echo", command=["python"], allow_stdio=True)],
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees"),  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(CodingFacadeError) as caught:
+            await facade.start_mcp_server(RUN_ID, "echo")
+        assert facade._mcp_sandboxes == {}
+    finally:
+        await facade.close()
+
+    assert caught.value.code == "internal_error"
+    assert OwnedSandbox.instances[0].disposed == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_server_is_refused_before_loading_the_workspace(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    workspace = FakeGit(repository=tmp_path, worktree_root=tmp_path / "worktrees")
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=tmp_path, worktree_root=tmp_path / "worktrees"),
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=_roles(),
+        store=store,
+        workspace=workspace,  # type: ignore[arg-type]
+        sandbox=FakeMcpSandbox(),  # type: ignore[arg-type]
+    )
+    try:
+        with pytest.raises(CodingFacadeError) as caught:
+            await facade.start_mcp_server(RUN_ID, "missing")
+    finally:
+        await facade.close()
+
+    assert caught.value.code == "mcp_stdio_refused"
+    assert workspace.loaded == []

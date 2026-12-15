@@ -293,8 +293,12 @@ class OrchidDockerSandbox(OrchidSandbox):
         command = [str(part) for part in argv]
         if not command or any(not part or "\x00" in part for part in command):
             raise SandboxInvalidError("stdio command must be a non-empty argv list without NUL bytes")
+        if not command[0].startswith("/") and "PATH" not in env:
+            raise SandboxInvalidError(
+                "stdio command inside the Docker sandbox must use an absolute executable or declare env.PATH"
+            )
         for key, value in env.items():
-            if not key or "=" in key or "\x00" in key or "\x00" in value:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or "\x00" in value:
                 raise SandboxInvalidError(f"invalid stdio environment entry {key!r}")
         docker_bin = shutil.which("docker")
         if docker_bin is None:

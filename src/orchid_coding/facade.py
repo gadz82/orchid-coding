@@ -833,24 +833,54 @@ class OrchidCodingAgent:
         """Start one declared stdio MCP server inside the run's coding sandbox."""
 
         await self._ensure_open()
+        declared = next((server for server in self._config.mcp_servers if server.name == name), None)
+        if declared is None:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} is not declared in coding.mcp_servers",
+            )
+        if not declared.allow_stdio:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} requires allow_stdio=true",
+            )
         try:
             run = await self._store.get_run(run_id)
             if run is None:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
-            workspace = await asyncio.to_thread(self._workspace.load, run)
-            sandbox = self._sandbox or OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+            sandbox = self._sandbox
+            owned_new = False
+            workspace_root: Path
+            if sandbox is None:
+                sandbox = self._mcp_sandboxes.get(run_id)
+                if sandbox is None:
+                    workspace = await asyncio.to_thread(self._workspace.load, run)
+                    sandbox = OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+                    self._mcp_sandboxes[run_id] = sandbox
+                    owned_new = True
+                    workspace_root = workspace.root
+                else:
+                    workspace_root = Path(run.workspace_path)
+            else:
+                workspace_root = Path(run.workspace_path)
             manager = CodingMcpManager(
                 self._config.mcp_servers,
                 run_id=run_id,
                 sandbox=sandbox,
                 store=self._store,
-                workspace_root=workspace.root,
+                workspace_root=workspace_root,
                 clock=self._clock,
             )
-            client = await manager.start(name)
-            if self._sandbox is None:
-                self._mcp_sandboxes[run_id] = sandbox
-            return client
+            try:
+                return await manager.start(name)
+            except Exception:
+                if owned_new and self._mcp_sandboxes.get(run_id) is sandbox:
+                    self._mcp_sandboxes.pop(run_id, None)
+                    try:
+                        await sandbox.dispose()
+                    except Exception:  # noqa: BLE001, S110 - preserve the launch failure
+                        pass
+                raise
         except CodingFacadeError:
             raise
         except Exception as exc:

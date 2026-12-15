@@ -206,7 +206,7 @@ class McpServerConfig(StrictModel):
     @classmethod
     def _env_entries_are_plain(cls, value: dict[str, str]) -> dict[str, str]:
         for key, item in value.items():
-            if not key or "=" in key or "\x00" in key or "\x00" in item:
+            if not _ENV_NAME.fullmatch(key) or "\x00" in item:
                 raise ValueError(f"mcp_servers[].env contains an invalid entry {key!r}")
         return value
 

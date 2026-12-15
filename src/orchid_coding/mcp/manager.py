@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -14,6 +15,16 @@ from ..sandbox.base import OrchidSandbox
 from ..store.base import HostToolInvocation, OrchidCodingStore
 
 __all__ = ["CodingMcpManager"]
+
+_DOCKER_ENV_KEYS = (
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "HOME",
+    "PATH",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+)
 
 
 # ORCHID-MEM: 01a2787a-de27-761c-8879-90efab6b93d4 — Coding MCP manager: declared stdio servers launched in the sandbox with strict env and launch audit.
@@ -68,7 +79,14 @@ class CodingMcpManager:
         server = self.declared(name)
         await self._sandbox.start()
         argv = self._sandbox.stdio_command(server.command, server.env)
-        client = MCPStdioClient(argv, {}, allow_stdio=True, server_name=server.name)
+        host_env = {key: os.environ[key] for key in _DOCKER_ENV_KEYS if key in os.environ}
+        client = MCPStdioClient(
+            argv,
+            {},
+            allow_stdio=True,
+            server_name=server.name,
+            host_env=host_env,
+        )
         now = self._now()
         if now.tzinfo is None:
             now = now.replace(tzinfo=UTC)

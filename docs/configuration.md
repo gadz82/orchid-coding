@@ -305,18 +305,25 @@ cross-tenant documents. No vector plugin or backend change is required. `build_c
   appears in the report/JSON, and never starts a second run/worktree. Sync `run()` and inactive
   runs return `feedback_not_active` (exit 3); blank input returns `feedback_invalid` (exit 2).
 - **MCP:** HTTP/SSE MCP server configs in `orchid-ai` are unchanged. `transport: stdio` is
-  additive: `command`/`env`/`allow_stdio` are validated, `url`/auth are refused for stdio, child
-  processes receive only declared variables (`env -i`, no inherited HOME/PATH/USER defaults), and
-  runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). Coding runs opt in
-  through `coding.mcp_servers` entries (`name`, `command`, `env`, `allow_stdio` default false;
-  names unique); `facade.start_mcp_server(run_id, name)` refuses undeclared/disallowed servers,
-  launches the declared argv inside the run sandbox via the sandbox `stdio_command` boundary
-  (Docker `exec -i -w /workspace ... /usr/bin/env -i ...`), and records a `mcp:<name>`
-  `coding_host_tool_invocations` launch row (argv is the declared command; env values are never
-  persisted). No `coding:` key is required for the library transport.
+  additive: `command`/`env`/`allow_stdio` are validated (env names must match
+  `[A-Za-z_][A-Za-z0-9_]*`, values cannot contain NUL), `url`/auth are refused for stdio, child
+  processes receive only declared variables (`env -i`, no inherited HOME/PATH/USER defaults; a
+  declared `PATH` controls bare-command resolution), and runtime failures are typed
+  (`mcp_transport_invalid`, `mcp_stdio_refused`). Coding runs opt in through
+  `coding.mcp_servers` entries (`name`, `command`, `env`, `allow_stdio` default false; names
+  unique). Inside the Docker sandbox the command must use an absolute executable or declare
+  `env.PATH`, and the image must provide `/usr/bin/env`. `facade.start_mcp_server(run_id, name)`
+  refuses undeclared/disallowed servers before loading the worktree, keeps one sandbox per run,
+  launches the declared argv inside the container via `docker exec -i -w /workspace ...
+  /usr/bin/env -i ...` (the Docker CLI launcher keeps only Docker connection env such as
+  `DOCKER_HOST`/`DOCKER_CONFIG`/`HOME`), disposes a newly created sandbox on launch failure, and
+  records a `mcp:<name>` `coding_host_tool_invocations` launch row (argv is the declared command;
+  env values are never persisted). `mcp_stdio_refused` maps to exit 3 in the coding facade; no
+  `coding:` key is required for the library transport.
 - **Reviewer independence / error codes:** `reviewer_not_independent` maps to exit 2;
   `feedback_not_active` maps to exit 3; `feedback_invalid` maps to exit 2. Other implemented coding
   codes include `skill_invalid`, `skill_not_found`, `context_write_invalid`, `review_invalid` and
   `promotion_invalid`; a missing tree-sitter grammar falls back to the text backend (no typed
   refusal), and memory conflicts are `escalate` decisions rather than an error code.
-  `mcp_transport_invalid`/`mcp_stdio_refused` live in `orchid-ai`, not orchid-coding.
+  `mcp_stdio_refused` also maps to exit 3 in the coding facade; `mcp_transport_invalid` lives in
+  `orchid-ai` (mapped as exit 2 on the coding boundary).
