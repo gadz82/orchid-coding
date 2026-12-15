@@ -349,3 +349,27 @@ async def test_code_changed_between_tasks_is_reindexed_before_retrieval(tmp_path
     assert second.status == "committed"
     assert len(writer.calls) >= 2
     assert "return 99" in messages
+
+
+@pytest.mark.asyncio
+async def test_invalid_metadata_path_is_excluded_without_crashing(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    reader = MemoryReader(
+        [
+            OrchidDocument(
+                id="bad-path",
+                page_content="def bad():\n    return 1\n",
+                metadata={
+                    "path": "src/\x00a.py",
+                    "qualname": "bad",
+                    "source_hash": "a" * 64,
+                    "tenant_id": "tenant-a",
+                },
+            )
+        ]
+    )
+    index = CodeRagIndex(root=root, reader=reader, enabled=True, namespace="code-ns", top_k=5)
+
+    results = await index.retrieve("bad", scope=OrchidRAGScope(tenant_id="tenant-a"))
+
+    assert results == ()

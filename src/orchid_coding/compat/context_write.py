@@ -145,6 +145,18 @@ async def apply_context_write(
             f"the approval names {requested_path!r}, not {proposal.path!r}",
             code="context_write_approval_mismatch",
         )
+    approved_before = _request_value(approval, "before_sha256")
+    approved_after = _request_value(approval, "after_sha256")
+    if approved_before is not None and approved_before != proposal.before_sha256:
+        raise ContextWriteError(
+            "the context file no longer matches the baseline the approval covered",
+            code="context_write_stale",
+        )
+    if approved_after is not None and approved_after != proposal.after_sha256:
+        raise ContextWriteError(
+            "the proposed context write does not match the approved plan",
+            code="context_write_approval_mismatch",
+        )
     if not proposal.changed:
         return ContextWriteResult(proposal=proposal, applied=False)
     root_path = Path(proposal.root).expanduser().resolve()

@@ -200,7 +200,7 @@ def build_implementer_messages(
             "## JSON schema\n" + IMPLEMENTER_SCHEMA,
             "## Rules\n" + "\n".join(f"- {rule}" for rule in _SYSTEM_RULES),
             "- Anchor exactly: a stale or ambiguous anchor is rejected and the attempt is wasted.",
-            "- Emit at least one edit; an empty edit list cannot be verified.",
+            "- Emit at least one edit unless context_write is present; an empty response cannot be verified.",
             "- Never edit a path outside the task's target paths.",
             (
                 "- Optional memory_proposals are evidence-bound, at most 3 per response and 1000 characters "

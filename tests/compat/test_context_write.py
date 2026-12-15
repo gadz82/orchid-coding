@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -635,3 +636,32 @@ async def test_a_forged_context_write_proposal_is_refused_by_the_facade(tmp_path
         assert not (root / "SKILL.md").exists()
     finally:
         await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_approval_hashes_reject_content_swap_and_stale_baseline(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    target = root / "AGENTS.md"
+    target.write_text("# Rules\n", encoding="utf-8")
+    approved = _plan(root, "approved content")
+    approval = _approval()
+    approval = replace(
+        approval,
+        request={
+            **approval.request,
+            "before_sha256": approved.before_sha256,
+            "after_sha256": approved.after_sha256,
+        },
+    )
+    swapped = _plan(root, "unreviewed content")
+    with pytest.raises(ContextWriteError) as content_swap:
+        await apply_context_write(swapped, approval=approval)
+    target.write_text("# Rules changed by operator\n", encoding="utf-8")
+    stale = _plan(root, "approved content")
+    with pytest.raises(ContextWriteError) as stale_baseline:
+        await apply_context_write(stale, approval=approval)
+
+    assert content_swap.value.code == "context_write_approval_mismatch"
+    assert stale_baseline.value.code == "context_write_stale"
+    assert target.read_text(encoding="utf-8") == "# Rules changed by operator\n"

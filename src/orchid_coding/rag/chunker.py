@@ -224,22 +224,35 @@ class CodeRagIndex:
             return ()
         requested = limit
         cap = max(limit * 10, 100)
-        while True:
+        collected: list[OrchidSearchResult] = []
+        seen: set[str] = set()
+        for _ in range(6):
             results = await self._reader.retrieve(
                 query,
                 namespace=self.namespace,
                 k=requested,
                 scope=scope,
             )
-            current = [result for result in results if self._is_current(result.document, scope=scope)]
+            current: list[OrchidSearchResult] = []
+            for result in results:
+                if not self._is_current(result.document, scope=scope):
+                    continue
+                key = result.document.id or f"{result.document.page_content}:{result.document.metadata}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                current.append(result)
             if len(results) > requested:
                 # A test/legacy reader ignored k and returned its whole store.
-                return tuple(current)
-            if len(current) >= limit:
-                return tuple(current[:limit])
+                collected.extend(current)
+                return tuple(collected)
+            collected.extend(current)
+            if len(collected) >= limit:
+                return tuple(collected[:limit])
             if len(results) < requested or requested >= cap:
-                return tuple(current)
-            requested = min(cap, requested + limit)
+                return tuple(collected)
+            requested = min(cap, max(requested + limit, requested * 2))
+        return tuple(collected)
 
     def _document(self, chunk: CodeChunk, *, scope: OrchidRAGScope) -> OrchidDocument:
         metadata = chunk.metadata()
@@ -269,10 +282,10 @@ class CodeRagIndex:
             return False
         if not isinstance(digest, str) or len(digest) != 64:
             return False
-        candidate = (self._root / relative).resolve()
         try:
+            candidate = (self._root / relative).resolve()
             candidate.relative_to(self._root)
-        except ValueError:
+        except (OSError, RuntimeError, ValueError):
             return False
         try:
             raw = candidate.read_bytes()

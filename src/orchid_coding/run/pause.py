@@ -110,6 +110,8 @@ class CodingApprovalRequest:
     risk: ApprovalRisk = "high"
     remember_suppressible: bool = True
     path: str | None = None
+    before_sha256: str | None = None
+    after_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +256,8 @@ class PauseManager:
                 "edits": [_edit_to_mapping(edit) for edit in request.edits],
                 "risk": request.risk,
                 "path": request.path,
+                "before_sha256": request.before_sha256,
+                "after_sha256": request.after_sha256,
             },
             created_at=self._iso(self._now()),
         )
@@ -400,6 +404,12 @@ class PauseManager:
             raise ApprovalInvalidError("agents_md_write is a high-risk approval")
         if request.kind == "agents_md_write" and (not isinstance(request.path, str) or not request.path.strip()):
             raise ApprovalInvalidError("agents_md_write needs the context-file path it approves")
+        for name in ("before_sha256", "after_sha256"):
+            digest = getattr(request, name)
+            if digest is not None and (
+                not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise ApprovalInvalidError(f"agents_md_write {name} must be a lowercase 64-character SHA-256 digest")
         if not request.summary or not request.summary.strip():
             raise ApprovalInvalidError("the approval request needs a summary")
         if not isinstance(request.diff, str):
@@ -483,6 +493,12 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
     path = payload.get("path")
     if path is not None and not isinstance(path, str):
         raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed path")
+    hashes = {}
+    for name in ("before_sha256", "after_sha256"):
+        digest = payload.get(name)
+        if digest is not None and not isinstance(digest, str):
+            raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed {name}")
+        hashes[name] = digest
     return CodingApprovalRequest(
         run_id=approval.run_id,
         task_id=task_id,
@@ -492,4 +508,6 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
         edits=tuple(_edit_from_mapping(edit) for edit in edits_data),
         risk=risk,  # type: ignore[arg-type]
         path=path,
+        before_sha256=hashes["before_sha256"],
+        after_sha256=hashes["after_sha256"],
     )

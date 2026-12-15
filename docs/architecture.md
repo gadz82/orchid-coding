@@ -183,11 +183,12 @@ reads through `OrchidVectorReader` with `OrchidRAGScope`, stores tenant metadata
 and re-hashes worktree files on retrieval, excluding stale/missing/escaping/cross-tenant documents.
 The facade injects `vector_reader`/`vector_writer` (or a `code_rag` index) into the orchestrator;
 on task-context build the orchestrator indexes the repo map when the task's file-content
-fingerprint changes (including after task edits), retrieves `top_k` results for the task goal with
-the run tenant scope (over-fetching when stale top rows leave fewer current results), and appends
-neutralized results to the instructions segment as untrusted `[UNTRUSTED CODE RAG RESULTS]`. No
-vector plugin or background indexing is involved; disabled/unconfigured RAG makes no RAG calls and
-the repo map stays the deterministic baseline.
+fingerprint changes (including after task edits; fingerprinting only with a writer), retrieves
+`top_k` results for the task goal with the run tenant scope (bounded over-fetch with deduplication
+when stale top rows leave fewer current results), and appends neutralized results to the
+instructions segment as untrusted `[UNTRUSTED CODE RAG RESULTS]`. Invalid metadata paths/stale rows
+are excluded without raising. No vector plugin or background indexing is involved; disabled/
+unconfigured RAG makes no RAG calls and the repo map stays the deterministic baseline.
 
 ## Store compare-and-set
 
