@@ -55,12 +55,12 @@ pip install "orchid-coding[treesitter]" # optional tree-sitter Go/JS/TS/TSX/Rust
 pip install "orchid-coding[api]"       # optional FastAPI HTTP router for orchid-api
 ```
 
-The package requires Python 3.11 or newer and `orchid-ai>=1.14.0` for the coding `JobSpec` fields.
-The v1 MCP stdio transport landed in `orchid-ai` after the `v1.14.0` tag (`fe6cf9c`, P-104), so
-using `transport: stdio` requires an `orchid-ai` build containing that change (the next release
-after 1.14.0); HTTP/SSE configurations validate unchanged on 1.14.0. Likewise the optional HTTP
-router discovery/auth adapter landed in `orchid-api` after `v1.10.0` (`24e248f`, P-109; the
-minimum documented baseline is a build after `v1.10.0`), so mounting the real router requires an
+The package requires Python 3.11 or newer and `orchid-ai>=1.15.0` for the coding `JobSpec` fields
+and the v1 MCP stdio transport. `orchid-ai` 1.15.0 includes P-104 `fe6cf9c` and the P-116/P-119
+strict-env, launcher, declared-PATH-only and typed-error fixes, so `transport: stdio` works with
+the floor above; HTTP/SSE configurations validate unchanged. Likewise the optional HTTP router
+discovery/auth adapter landed in `orchid-api` after `v1.10.0` (`24e248f`, P-109; the minimum
+documented baseline is a build after `v1.10.0`), so mounting the real router requires an
 `orchid-api` build containing that change.
 
 For development:
@@ -263,7 +263,7 @@ also public for embedders). Managed context writes use the delimited
   close maps to 503. Injected sandbox teardown also shares the per-run lock with
   in-flight MCP launches while keeping the injected instance identity.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
-  additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes
+  additive declared transport (included in `orchid-ai` 1.15.0 with the strict-env/launcher fixes
   `1c53d57`/`0682bea` and the P-119 declared-PATH-only resolution) with command validation,
   strict `env -i` child environments (only declared variables; a bare command must be backed by a
   declared `env.PATH`, host PATH is never used for discovery) and
@@ -366,11 +366,10 @@ an approval/workspace conflict.
   existing CLI commands, exit codes, MCP HTTP/SSE configs and suites remain valid. New exit-3
   `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
   `feedback_invalid`/validation failures follow the same stable-code mapping.
-- **Release floor:** Python `>=3.11`; core `orchid-ai>=1.14.0`; MCP stdio requires the next
-  `orchid-ai` release after 1.14.0 (the integration containing P-104 `fe6cf9c` and P-116
-  `1c53d57`/`0682bea`); the HTTP router
-  discovery/auth adapter requires an `orchid-api` build after `v1.10.0` (the next release
-  containing P-109 `24e248f`; `v1.10.0` itself does not include it). Optional extras `docker`,
+- **Release floor:** Python `>=3.11`; core `orchid-ai>=1.15.0` (includes v1 MCP stdio P-104
+  `fe6cf9c` and P-116/P-119 fixes); the HTTP router discovery/auth adapter requires an
+  `orchid-api` build after `v1.10.0` (the next release containing P-109 `24e248f`; `v1.10.0`
+  itself does not include it). Optional extras `docker`,
   `treesitter`, `api`. Package metadata stays `0.1.0` until
   the release tag. No automatic merge to `main`.
 - **Context updates:** project and development `AGENTS.md` guidance is maintained outside build
