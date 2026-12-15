@@ -487,28 +487,41 @@ class CodingOrchestrator:
         """Activate skills explicitly named by task constraints and return their prompt text."""
 
         names: list[str] = []
+        seen: set[str] = set()
         for constraint in task.constraints:
             if not isinstance(constraint, str):
                 continue
             for prefix in ("skill:", "activate_skill:"):
                 if constraint.startswith(prefix):
                     name = constraint[len(prefix) :].strip()
-                    if name:
+                    if name and name not in seen:
+                        seen.add(name)
                         names.append(name)
                     break
-        if not names:
-            return []
-        if not self._compat_config.read_skill_md:
-            for name in names:
-                await self._record_rule(
-                    task,
-                    "skill_activation",
-                    {"skill": name, "outcome": "failed", "detail": "compat.read_skill_md is false"},
-                )
+        if not names or not self._compat_config.read_skill_md:
             return []
         catalog = SkillCatalog.from_config(context.workspace.root, self._compat_config)
+        try:
+            existing = {(item.task_id, item.skill) for item in await self._store.list_skill_activations(context.run_id)}
+        except Exception:  # noqa: BLE001 - a store without activation reads still gets a fresh activation
+            existing = set()
         sections: list[str] = []
         for name in names:
+            if (task.id, name) in existing:
+                try:
+                    from ..skills.activation import activate_skill
+
+                    skill = catalog.get(name)
+                    sections.append(
+                        activate_skill(
+                            skill,
+                            declared_tools=self._declared_tools,
+                            allow_workspace_management=self._compat_config.allow_skill_workspace_management,
+                        ).text
+                    )
+                except Exception:  # noqa: BLE001, S112 - a resumed duplicate activation is best effort
+                    continue
+                continue
             try:
                 activation = await catalog.activate(
                     name,

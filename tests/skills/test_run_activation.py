@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import AIMessage
 
-from orchid_coding.config.schema import CompatConfig
+from orchid_coding.config.schema import CompatConfig, LimitsConfig
 from orchid_coding.run.orchestrator import CodingOrchestrator
 from orchid_coding.store import CodingRun, OrchidSQLiteCodingStore
 from tests.run.test_orchestrator import (
@@ -71,7 +71,7 @@ async def _run(
         store=store,
         sandbox=FakeSandbox([_ok()]),
         applier_factory=FakeApplierFactory(),
-        limits=__import__("orchid_coding.config.schema", fromlist=["LimitsConfig"]).LimitsConfig(),
+        limits=LimitsConfig(),
         clock=FakeClock(),
         compat_config=CompatConfig(read_skill_md=True, skill_paths=["skills"]),
         declared_tools=declared_tools,
@@ -134,3 +134,18 @@ async def test_an_undeclared_command_is_reported_on_activation_not_executed(tmp_
     assert len(activations) == 1
     assert activations[0].outcome == "partial"
     assert activations[0].skipped_commands == ("pytest tests",)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_skill_constraints_activate_once(tmp_path: Path) -> None:
+    outcome, messages, activations, decisions, _task_id = await _run(
+        tmp_path,
+        constraints=("skill:build", "activate_skill:build", "skill:build"),
+        declared_tools={"pytest": object()},
+        body="Run `pytest tests` first. BODY_MARKER_SKILL",
+    )
+
+    assert outcome.status == "committed"
+    assert messages.count("BODY_MARKER_SKILL") == 1
+    assert len(activations) == 1
+    assert [decision for decision in decisions if decision.point == "skill_activation"].__len__() == 1

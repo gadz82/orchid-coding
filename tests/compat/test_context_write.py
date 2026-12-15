@@ -532,3 +532,106 @@ async def test_the_facade_plans_dry_run_and_applies_only_with_a_high_risk_approv
         assert "context writes: 1" in report.markdown
     finally:
         await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_a_forged_context_write_proposal_is_refused_by_the_facade(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    (root / "AGENTS.md").write_text("existing\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "AGENTS.md").write_text("other\n", encoding="utf-8")
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await store.create_run(
+        CodingRun(
+            id=RUN_ID,
+            goal="Update instructions",
+            status="running",
+            workspace_path=str(root),
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    config = CodingConfig(
+        workspace=WorkspaceConfig(repository=root, worktree_root=tmp_path / "worktrees"),
+        roles=RolesConfig(
+            planner=RoleConfig(agent="planner"),
+            implementer=RoleConfig(agent="implementer"),
+            verifier=RoleConfig(agent="verifier"),
+        ),
+    )
+    roles = CodingRoles(
+        planner=CodingRole(name="planner", agent="planner", model="model-p", prompt="Plan."),
+        implementer=CodingRole(name="implementer", agent="implementer", model="model-i", prompt="Implement."),
+        verifier=CodingRole(name="verifier", agent="verifier", model="model-v", prompt="Verify."),
+    )
+    facade = OrchidCodingAgent(
+        config=config,
+        roles=roles,
+        store=store,
+        workspace=WorkspaceGit(repository=root, worktree_root=tmp_path / "worktrees"),
+    )
+    try:
+        approval = await store.create_approval(_approval(decision=None, decided_at=None))
+        await store.decide_approval(approval.id, "approve", at=NOW)
+        forged_root = plan_context_write(other, "AGENTS.md", "forged", run_id=RUN_ID)
+        with pytest.raises(CodingFacadeError) as root_error:
+            await facade.apply_context_write(RUN_ID, forged_root, approval.id)
+        assert root_error.value.code == "context_write_out_of_scope"
+        assert (other / "AGENTS.md").read_text(encoding="utf-8") == "other\n"
+        assert (root / "AGENTS.md").read_text(encoding="utf-8") == "existing\n"
+
+        base = plan_context_write(root, "AGENTS.md", "safe", run_id=RUN_ID)
+        escape = type(base)(
+            run_id=RUN_ID,
+            root=base.root,
+            path="../outside/AGENTS.md",
+            before="",
+            after="x",
+            diff="",
+            before_sha256="0" * 64,
+            after_sha256="0" * 64,
+        )
+        with pytest.raises(CodingFacadeError) as escape_error:
+            await facade.apply_context_write(RUN_ID, escape, approval.id)
+        assert escape_error.value.code == "context_write_out_of_scope"
+
+        reserved = type(base)(
+            run_id=RUN_ID,
+            root=base.root,
+            path=".knowledge/AGENTS.md",
+            before="",
+            after="x",
+            diff="",
+            before_sha256="0" * 64,
+            after_sha256="0" * 64,
+        )
+        with pytest.raises(CodingFacadeError) as reserved_error:
+            await facade.apply_context_write(RUN_ID, reserved, approval.id)
+        assert reserved_error.value.code == "context_write_reserved"
+
+        symlink = root / "linked"
+        symlink.symlink_to(other, target_is_directory=True)
+        linked = type(base)(
+            run_id=RUN_ID,
+            root=base.root,
+            path="linked/AGENTS.md",
+            before="",
+            after="x",
+            diff="",
+            before_sha256="0" * 64,
+            after_sha256="0" * 64,
+        )
+        with pytest.raises(CodingFacadeError) as symlink_error:
+            await facade.apply_context_write(RUN_ID, linked, approval.id)
+        assert symlink_error.value.code == "context_write_out_of_scope"
+
+        skill = plan_context_write(root, "SKILL.md", "skill", run_id=RUN_ID, allow_skill_workspace_management=True)
+        with pytest.raises(CodingFacadeError) as skill_error:
+            await facade.apply_context_write(RUN_ID, skill, approval.id)
+        assert skill_error.value.code == "context_write_skill_management_refused"
+        assert not (root / "SKILL.md").exists()
+    finally:
+        await facade.close()

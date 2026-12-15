@@ -27,8 +27,9 @@ keep working, and every v1 feature is opt-in or off by default.
 - Offers a scriptable Typer CLI and an interactive ask/task REPL.
 - Injects directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
   delimiters) and, with `compat.read_skill_md`, a body-free `SKILL.md` index into the task prompt;
-  activation is explicit through `SkillCatalog.activate`, and managed-block context writes require
-  high-risk approval.
+  a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer
+  prompt and journals it (`SkillCatalog.activate` is also public), and managed-block context writes
+  use the facade's `plan_context_write`/`apply_context_write` with high-risk approval.
 - Uses the optional tree-sitter backend for Go/JavaScript/TypeScript/TSX/Rust edits and repo-map
   symbols, with a visible text fallback when the extra or a grammar is missing.
 - Adds an optional independent reviewer role with model-independence validation, request-changes

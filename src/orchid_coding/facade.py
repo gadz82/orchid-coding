@@ -32,6 +32,7 @@ from .compat.context_write import (
     ContextWriteError,
     ContextWriteProposal,
     ContextWriteResult,
+    resolve_context_write_target,
 )
 from .compat.context_write import (
     apply_context_write as _apply_context_write,
@@ -735,6 +736,25 @@ class OrchidCodingAgent:
                 "the context-write proposal must belong to the requested run",
             )
         try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            run_root = Path(run.workspace_path).expanduser().resolve()
+            if Path(proposal.root).expanduser().resolve() != run_root:
+                raise CodingFacadeError(
+                    "context_write_out_of_scope",
+                    "the context-write proposal root does not match the run worktree",
+                )
+            target, relative = resolve_context_write_target(
+                run_root,
+                proposal.path,
+                allow_skill_workspace_management=self._config.compat.allow_skill_workspace_management,
+            )
+            if relative != proposal.path.replace("\\", "/") or target != (run_root / relative):
+                raise CodingFacadeError(
+                    "context_write_out_of_scope",
+                    "the context-write path must stay inside the run worktree",
+                )
             approvals = await self._store.list_approvals(run_id)
             approval = next((item for item in approvals if item.id == approval_id), None)
             if approval is None:
