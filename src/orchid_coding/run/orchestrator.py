@@ -251,6 +251,7 @@ class CodingOrchestrator:
         self._declared_tools = dict(declared_tools or {})
         self._code_rag = code_rag
         self._code_rag_indexed: dict[str, tuple[str, ...]] = {}
+        self._memory_evaluator = memory_evaluator
         self._memory_service: MemoryPromotionService | None = None
         if promotion_config is not None and promotion_config.enabled:
             self._memory_service = MemoryPromotionService(
@@ -774,6 +775,17 @@ class CodingOrchestrator:
             )
             return
         for index, proposal in enumerate(proposals):
+            if self._memory_evaluator is None:
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {
+                        "status": "rejected",
+                        "code": "promotion_invalid",
+                        "detail": "memory.promotion is enabled but no evaluator was supplied",
+                    },
+                )
+                continue
             if counter.remaining <= 0:
                 await self._record_rule(
                     task,
@@ -1322,7 +1334,9 @@ def _outcome_payload(
             {
                 "anchor": asdict(item.edit.anchor),
                 "op": "context_write" if item.context_write else item.edit.op,
-                "new_text": item.edit.new_text,
+                "new_text": (
+                    _clip(item.edit.new_text, _FEEDBACK_OUTPUT_CHARS) if item.context_write else item.edit.new_text
+                ),
                 "rationale": item.edit.rationale,
                 "before_hash": item.result.before_sha or None,
                 "after_hash": item.result.after_sha or None,

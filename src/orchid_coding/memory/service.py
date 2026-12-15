@@ -22,8 +22,8 @@ from ..quota.ledger import window_keys
 from ..store.base import CodingDecision, CodingMemory, CodingUsage, OrchidCodingStore
 from ..symbols.repo_map import RepoMap
 from .evaluator import MemoryPromotionEvaluator
-from .gates import MemoryDecision, MemoryGate, demote_if_stale
-from .proposal import PromotionProposal
+from .gates import MemoryDecision, MemoryGate, demote_if_stale, normalise_statement, statements_conflict
+from .proposal import PromotionProposal, promotion_scope_allowed
 
 __all__ = ["MemoryDecisionError", "MemoryPromotionService", "PromotionOutcome"]
 
@@ -96,15 +96,17 @@ class MemoryPromotionService:
             )
         now = self._now()
         existing = self._visible(await self._store.list_memory(), tenant_key)
-        duplicate = next(
-            (
-                item
-                for item in existing
-                if item.status in {"proposed", "conflicted"}
-                and _normalise_statement(item.statement) == _normalise_statement(proposal.statement)
-            ),
-            None,
-        )
+        duplicate = None
+        if proposal.proposed_scope != "run" and promotion_scope_allowed(proposal, self._gate.scope_ceiling):
+            duplicate = next(
+                (
+                    item
+                    for item in existing
+                    if item.status in {"proposed", "conflicted"}
+                    and normalise_statement(item.statement) == normalise_statement(proposal.statement)
+                ),
+                None,
+            )
         if duplicate is not None:
             merged_evidence = _merge_evidence(duplicate.evidence, proposal)
             provenance = tuple(
@@ -133,7 +135,7 @@ class MemoryPromotionService:
                         {
                             "action": "merge",
                             "reason": reason,
-                            "requires_human": duplicate.status == "conflicted" or duplicate.scope == "global",
+                            "requires_human": True,
                             "merged_into": duplicate.id,
                             "scope": duplicate.scope,
                         },
@@ -146,7 +148,7 @@ class MemoryPromotionService:
                 decision=MemoryDecision(
                     "merge",
                     reason,
-                    requires_human=duplicate.status == "conflicted" or duplicate.scope == "global",
+                    requires_human=True,
                     item=updated,
                     merged_into=duplicate.id,
                 ),
@@ -271,6 +273,18 @@ class MemoryPromotionService:
             raise MemoryDecisionError(
                 f"coding memory {memory_id!r} is {item.status!r}; only proposed/conflicted rows can be decided"
             )
+        superseded: list[str] = []
+        if approve and item.status == "conflicted":
+            visible = self._visible(await self._store.list_memory(status="active"), tenant_key)
+            for other in visible:
+                if (
+                    other.id != memory_id
+                    and other.scope == item.scope
+                    and other.tenant_key == item.tenant_key
+                    and statements_conflict(item.statement, other.statement)
+                ):
+                    await self._store.update_memory(other.id, at=_iso(now), status="stale")
+                    superseded.append(other.id)
         updated = await self._store.update_memory(
             memory_id,
             at=_iso(now),
@@ -289,6 +303,7 @@ class MemoryPromotionService:
                         "decision": "approve" if approve else "reject",
                         "feedback": feedback,
                         "tenant_key": tenant_key,
+                        "superseded": superseded,
                     },
                     sort_keys=True,
                 ),
@@ -356,10 +371,6 @@ class MemoryPromotionService:
                     estimated=estimated,
                 )
             )
-
-
-def _normalise_statement(statement: str) -> str:
-    return " ".join(statement.casefold().split())
 
 
 def _merge_evidence(existing: Sequence[dict[str, Any]], proposal: PromotionProposal) -> tuple[dict[str, Any], ...]:

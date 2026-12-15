@@ -270,11 +270,15 @@ pass `evaluator=` to `propose_memory` or `memory_evaluator=` to `OrchidCodingAge
 without an evaluator). `facade.proposals(run_id)` lists memory visible to the run tenant;
 `facade.decide_memory(run_id, memory_id, approve=..., feedback=...)` or
 `orchid coding memory list|approve|reject` decides pending `proposed`/`conflicted` rows (tenant
-scoped, recorded as `memory_decision`). Implementer responses may include optional
+scoped, recorded as `memory_decision`; approving a `conflicted` row supersedes conflicting active
+rows of the same scope/tenant as `stale` and records their ids in the decision). Implementer
+responses may include optional
 `memory_proposals` arrays (at most 3 per response, 1000-char statements, 8 evidence entries);
 their evidence run ids are stamped from the run, evaluator calls consume the per-task call ceiling,
-duplicate pending/conflicted statements merge evidence without re-evaluating, and conflicting
-global proposals persist with `tenant_key=None`.
+duplicate pending/conflicted statements merge evidence using gate-normalized statements without
+re-evaluating (requiring human approval; invalid/out-of-ceiling scopes are not merged), a missing
+evaluator rejects without consuming the call budget, and conflicting global proposals persist with
+`tenant_key=None`.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,

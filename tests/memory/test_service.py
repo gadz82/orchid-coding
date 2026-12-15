@@ -624,3 +624,91 @@ async def test_duplicate_pending_or_conflicted_proposals_merge_evidence_without_
     gates = [json.loads(item.outcome) for item in decisions if item.point == "memory_gate"]
     assert gates[-1]["action"] == "merge"
     assert gates[-1]["merged_into"] == items[0].id
+
+
+@pytest.mark.asyncio
+async def test_approving_a_conflicted_row_supersedes_the_conflicting_active_row(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    (repository / "Makefile").write_text("all:\n", encoding="utf-8")
+    store = await _store(tmp_path)
+    await store.record_memory(
+        CodingMemory(
+            id="old-active",
+            scope="tenant",
+            statement="The repository uses tabs for indentation.",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key="tenant-a",
+        )
+    )
+    service = _service(store, evaluator=_evaluator())
+    facade = _facade(store, tmp_path)
+    try:
+        outcome = await service.propose(
+            _proposal("The repository does not use tabs for indentation."),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        conflicted = await store.get_memory(outcome.memory_id) if outcome.memory_id else None
+        assert conflicted is not None and conflicted.status == "conflicted"
+        approved = await facade.decide_memory(RUN_ID, conflicted.id, approve=True)
+        old = await store.get_memory("old-active")
+        active = await service.active_memory(
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+            root=tmp_path / "repository",
+        )
+        decisions = await store.list_decisions(RUN_ID)
+    finally:
+        await facade.close()
+        await store.close()
+
+    assert approved.status == "active"
+    assert old is not None and old.status == "stale"
+    assert [item.id for item in active] == [conflicted.id]
+    human = [decision for decision in decisions if decision.point == "memory_decision"]
+    assert json.loads(human[-1].outcome)["superseded"] == ["old-active"]
+
+
+@pytest.mark.asyncio
+async def test_pending_dedupe_uses_gate_normalization_and_skips_invalid_scope(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    service = _service(
+        store,
+        evaluator=_evaluator("global"),
+        promotion=PromotionConfig(enabled=True, scope_ceiling="global"),
+    )
+    try:
+        first = await service.propose(_proposal("Shared convention!"), run_id=RUN_ID, tenant_key="tenant-a")
+        second = await service.propose(
+            _proposal(
+                "shared   convention",
+                evidence=(
+                    EvidenceRef("path", "Makefile", run_id=RUN_ID),
+                    EvidenceRef("command", "make test", run_id="run-2"),
+                ),
+            ),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        items = await store.list_memory()
+        narrow = await _service(
+            store,
+            evaluator=_evaluator("tenant"),
+            promotion=PromotionConfig(enabled=True, scope_ceiling="run"),
+        ).propose(
+            _proposal("Shared convention!", evidence=(EvidenceRef("path", "Makefile"),)),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        decisions = await store.list_decisions(RUN_ID)
+    finally:
+        await store.close()
+
+    assert first.decision.action == "escalate"
+    assert second.decision.action == "merge"
+    assert second.decision.requires_human is True
+    assert len(items) == 1
+    assert narrow.decision.action == "reject"
+    assert len([item for item in decisions if item.point == "memory_promotion"]) == 2

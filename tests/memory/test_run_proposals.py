@@ -279,3 +279,32 @@ async def test_model_supplied_evidence_run_ids_are_stamped_as_the_current_run(tm
     assert len(items) == 1
     assert items[0].provenance == (RUN_ID,)
     assert items[0].evidence[0]["run_id"] == RUN_ID
+
+
+@pytest.mark.asyncio
+async def test_missing_evaluator_does_not_consume_the_task_call_budget(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    factory = FakeModelFactory({IMPLEMENTER_MODEL: [AIMessage(content=_proposal_json())]})
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_ok()]),
+        applier_factory=FakeApplierFactory(),
+        limits=LimitsConfig(max_llm_calls_per_task=1),
+        clock=FakeClock(),
+        promotion_config=PromotionConfig(enabled=True),
+    )
+    try:
+        outcome = await orchestrator.execute(_task(1), replace(_context(root), tenant_key="tenant-a"))
+        decisions = await store.list_decisions(RUN_ID)
+        items = await store.list_memory()
+    finally:
+        await store.close()
+
+    assert outcome.status == "committed"
+    assert items == []
+    notes = [json.loads(item.outcome) for item in decisions if item.point == "memory_proposal"]
+    assert notes and notes[0]["code"] == "promotion_invalid"
+    assert all(note.get("reason") != "call_ceiling" for note in notes)

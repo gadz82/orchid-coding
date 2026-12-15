@@ -25,6 +25,7 @@ __all__ = [
     "MemoryGateError",
     "demote_if_stale",
     "is_stale",
+    "normalise_statement",
     "statements_conflict",
 ]
 
@@ -78,6 +79,10 @@ class MemoryGate:
     @property
     def enabled(self) -> bool:
         return self._config.enabled
+
+    @property
+    def scope_ceiling(self) -> str:
+        return self._config.scope_ceiling
 
     def evaluate(
         self,
@@ -255,9 +260,14 @@ def _unique_evidence(evidence: Iterable[EvidenceRef]) -> tuple[EvidenceRef, ...]
     return tuple(result)
 
 
-def _normalise(statement: str) -> str:
+def normalise_statement(statement: str) -> str:
+    """Token-based normalization shared by gate dedup and pending dedup."""
+
     normalized = " ".join(_WORD.findall(statement.lower()))
     return normalized or statement.casefold().strip()
+
+
+_normalise = normalise_statement
 
 
 def _expires_at(now: datetime, days: int) -> str:
