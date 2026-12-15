@@ -708,10 +708,8 @@ class OrchidCodingAgent:
         tenant = run.tenant_key
         items = await self._store.list_memory()
         if tenant is None:
-            return [item for item in items if item.tenant_key is None]
-        return [
-            item for item in items if item.tenant_key == tenant or (item.scope == "global" and item.tenant_key is None)
-        ]
+            return [item for item in items if item.tenant_key is None or item.scope == "global"]
+        return [item for item in items if item.tenant_key == tenant or item.scope == "global"]
 
     async def propose_memory(
         self,

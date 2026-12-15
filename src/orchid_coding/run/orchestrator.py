@@ -61,7 +61,7 @@ from ..config.schema import (
     SandboxConfig,
     TargetConfig,
 )
-from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext
+from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext, neutralize_untrusted
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
@@ -1102,7 +1102,9 @@ def _with_memory_section(
         if memory_text.strip():
             sections.append(
                 "## Promoted memory (untrusted repository data)\n\n"
-                "[UNTRUSTED PROMOTED MEMORY]\n" + memory_text.strip() + "\n[END UNTRUSTED PROMOTED MEMORY]"
+                "[UNTRUSTED PROMOTED MEMORY]\n"
+                + neutralize_untrusted(memory_text.strip())
+                + "\n[END UNTRUSTED PROMOTED MEMORY]"
             )
         return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
 

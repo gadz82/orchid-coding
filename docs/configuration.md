@@ -240,7 +240,7 @@ promotion is disabled (`PromotionConfig(enabled=False)`, the default, or a calle
 | `scope_ceiling` | `"run"`, `"tenant"` or `"global"` | `"tenant"` | Maximum proposed scope; a broader proposal is rejected. Run scope is scratch and never persisted. |
 | `auto_approve_confidence` | float 0..1 | `0.8` | Tenant proposals below this need human approval. Global scope always needs approval. |
 | `dedup_threshold` | float 0..1 | `0.92` | Similarity policy value; exact normalized statements merge evidence. |
-| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; the memory service revalidates active rows on task context build, persists stale rows (`memory_stale` decision) and excludes them from prompts/report as expired. |
+| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; the memory service revalidates active rows on task context build, persists stale rows (`memory_stale` decision), excludes them from prompts and names them in the report memory section as stale. |
 | `rubric.durability` | float 0..1 | `0.30` | Promotion score weight; all five weights must sum to `1.0`. |
 | `rubric.generality` | float 0..1 | `0.25` | Promotion score weight. |
 | `rubric.non_obviousness` | float 0..1 | `0.20` | Promotion score weight. |
@@ -260,7 +260,7 @@ The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_mem
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,
 `active`→promoted, `rejected`, `stale`). Run reports and prompts filter memory by the run's
 `tenant_key` (global unowned memory is shared); active memory is revalidated on task-context build,
-demoted to stale with a `memory_stale` decision, and excluded from prompts. Malformed proposals or
+demoted to stale with a `memory_stale` decision, excluded from prompts and listed as stale in the report. Malformed proposals or
 gate inputs raise `promotion_invalid`; there is no separate `promotion_conflict` error (a conflict
 is the `escalate` decision persisted as a `conflicted` row).
 

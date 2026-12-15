@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..config.schema import DEFAULT_QUOTA_WINDOWS
 from ..quota.ledger import window_keys
 from ..store.base import CodingDecision, CodingMemory, CodingUsage, OrchidCodingStore
 from ..symbols.repo_map import RepoMap
@@ -64,12 +65,8 @@ class MemoryPromotionService:
 
     def _visible(self, items: Sequence[CodingMemory], tenant_key: str | None) -> list[CodingMemory]:
         if tenant_key is None:
-            return [item for item in items if item.tenant_key is None]
-        return [
-            item
-            for item in items
-            if item.tenant_key == tenant_key or (item.scope == "global" and item.tenant_key is None)
-        ]
+            return [item for item in items if item.tenant_key is None or item.scope == "global"]
+        return [item for item in items if item.tenant_key == tenant_key or item.scope == "global"]
 
     async def propose(
         self,
@@ -82,6 +79,8 @@ class MemoryPromotionService:
         """Evaluate, gate, audit and persist one explicit proposal."""
 
         now = self._now()
+        if not self._gate.enabled:
+            return PromotionOutcome(decision=MemoryDecision("reject", "memory.promotion is disabled"))
         effective = proposal
         evaluation = None
         decision_id: str | None = None
@@ -134,7 +133,22 @@ class MemoryPromotionService:
             )
         )
         memory_id: str | None = None
-        if decision.action in {"promote", "merge"} and decision.item is not None:
+        if decision.action == "merge" and decision.item is not None and decision.requires_human:
+            candidate = replace(
+                decision.item,
+                id=uuid.uuid4().hex,
+                scope="global",
+                proposed_scope="global",
+                status="proposed",
+                tenant_key=None,
+                promoted_at=None,
+                created_at=_iso(now),
+                updated_at=_iso(now),
+            )
+            stored = await self._store.record_memory(candidate)
+            memory_id = stored.id
+            decision = replace(decision, item=stored)
+        elif decision.action in {"promote", "merge"} and decision.item is not None:
             stored = await self._store.record_memory(decision.item)
             memory_id = stored.id
         elif decision.action == "escalate":
@@ -210,20 +224,22 @@ class MemoryPromotionService:
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         estimated = prompt_tokens == 0 and completion_tokens == 0
-        await self._store.record_usage(
-            CodingUsage(
-                id=uuid.uuid4().hex,
-                run_id=run_id,
-                agent="memory_promotion",
-                role="memory_promotion",
-                model=str(getattr(evaluation, "model", None) or "unknown"),
-                window_key=window_keys(at, ("5h",))["5h"],
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                created_at=_iso(at),
-                estimated=estimated,
+        keys = window_keys(at, tuple(DEFAULT_QUOTA_WINDOWS))
+        for window_key in keys.values():
+            await self._store.record_usage(
+                CodingUsage(
+                    id=uuid.uuid4().hex,
+                    run_id=run_id,
+                    agent="memory_promotion",
+                    role="memory_promotion",
+                    model=str(getattr(evaluation, "model", None) or "unknown"),
+                    window_key=window_key,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    created_at=_iso(at),
+                    estimated=estimated,
+                )
             )
-        )
 
 
 def _safe_exists(root: Path, value: str) -> bool:
