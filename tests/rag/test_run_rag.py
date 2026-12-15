@@ -102,9 +102,7 @@ async def _store(tmp_path: Path, *, tenant: str = "tenant-a") -> OrchidSQLiteCod
 
 def _orchestrator(store: OrchidSQLiteCodingStore, root: Path, code_rag: object | None, *, responses: int = 1):
     del root
-    factory = FakeModelFactory(
-        {IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json()) for _ in range(responses)]}
-    )
+    factory = FakeModelFactory({IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json()) for _ in range(responses)]})
     return (
         CodingOrchestrator(
             roles=_roles(),
