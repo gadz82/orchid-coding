@@ -64,6 +64,7 @@ line-length = 120
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # `integration` was already used by the sandbox tests; `e2e` keeps model and Docker
