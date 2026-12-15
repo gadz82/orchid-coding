@@ -52,11 +52,21 @@ from ..agents.reviewer import (
 )
 from ..agents.roles import CodingRole, CodingRoles
 from ..compat.agents_md import build_instructions_provider
-from ..config.schema import CompatConfig, ContextConfig, LimitsConfig, ReviewConfig, SandboxConfig, TargetConfig
+from ..config.schema import (
+    CompatConfig,
+    ContextConfig,
+    LimitsConfig,
+    PromotionConfig,
+    ReviewConfig,
+    SandboxConfig,
+    TargetConfig,
+)
 from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
+from ..memory.gates import MemoryGate
+from ..memory.service import MemoryPromotionService
 from ..quota.counting import CountingChatModel, extract_usage
 from ..quota.ledger import QuotaLedger, TaskCallCounter
 from ..run.pause import ApprovalKind, CodingApprovalRequest, PauseManager
@@ -202,6 +212,7 @@ class CodingOrchestrator:
         assembler_factory: Callable[[Path], ContextAssembler] | None = None,
         review_config: ReviewConfig | None = None,
         declared_tools: Mapping[str, Any] | None = None,
+        promotion_config: PromotionConfig | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -225,6 +236,13 @@ class CodingOrchestrator:
         self._assembler_factory = assembler_factory
         self._review_config = review_config or ReviewConfig()
         self._declared_tools = dict(declared_tools or {})
+        self._memory_service: MemoryPromotionService | None = None
+        if promotion_config is not None and promotion_config.enabled:
+            self._memory_service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion_config, clock=self._now),
+                clock=self._now,
+            )
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
@@ -289,7 +307,7 @@ class CodingOrchestrator:
         counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
         model = self._role_model(self._roles.implementer, counter, context.run_id)
         applier = self._applier_factory(context.workspace.root)
-        task_context = await self._task_context(context.workspace.root)
+        task_context = await self._task_context(context.workspace.root, context)
         skill_sections = await self._activate_requested_skills(task, context)
         applied: list[_AppliedEdit] = []
         attempt_notes: list[str] = []
@@ -854,7 +872,7 @@ class CodingOrchestrator:
 
     # ── Construction seams ────────────────────────────────────────────────
 
-    async def _task_context(self, root: Path) -> TaskContext:
+    async def _task_context(self, root: Path, context: RunContext | None = None) -> TaskContext:
         if self._context_factory is not None:
             context = self._context_factory(root)
             if isawaitable(context):
@@ -878,6 +896,16 @@ class CodingOrchestrator:
         if self._compat_config.read_skill_md:
             catalog = SkillCatalog.from_config(root, self._compat_config)
             provider = _with_skill_index(provider, catalog.render())
+        if self._memory_service is not None and context is not None:
+            active_memory = await self._memory_service.active_memory(
+                run_id=context.run_id,
+                tenant_key=context.tenant_key,
+                root=root,
+                repo_map=repo_map,
+            )
+            if active_memory:
+                memory_text = "\n".join(f"- {item.statement}" for item in active_memory)
+                provider = _with_memory_section(provider, memory_text)
         assembler = ContextAssembler(
             budget=self._context_budget,
             body_reader=WorktreeSymbolReader(root),
@@ -1050,6 +1078,33 @@ def _with_skill_index(
         if skill_index.strip():
             sections.append(skill_index)
         return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=keep_whole)
+
+    return provider
+
+
+def _with_memory_section(
+    base: Callable[..., Any] | None,
+    memory_text: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose promoted tenant memory into the instructions segment as data."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if memory_text.strip():
+            sections.append(
+                "## Promoted memory (untrusted repository data)\n\n"
+                "[UNTRUSTED PROMOTED MEMORY]\n" + memory_text.strip() + "\n[END UNTRUSTED PROMOTED MEMORY]"
+            )
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
 
     return provider
 

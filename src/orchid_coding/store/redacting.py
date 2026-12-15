@@ -170,8 +170,14 @@ class RedactingCodingStore(OrchidCodingStore):
     async def get_memory(self, memory_id: str) -> CodingMemory | None:
         return await self._inner.get_memory(memory_id)
 
-    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
-        return await self._inner.list_memory(scope=scope, status=status)
+    async def list_memory(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        tenant_key: str | None = None,
+    ) -> list[CodingMemory]:
+        return await self._inner.list_memory(scope=scope, status=status, tenant_key=tenant_key)
 
     async def update_memory(self, memory_id: str, *, at: str, **changes: Any) -> CodingMemory:
         safe = dict(changes)

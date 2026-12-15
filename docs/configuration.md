@@ -240,7 +240,7 @@ promotion is disabled (`PromotionConfig(enabled=False)`, the default, or a calle
 | `scope_ceiling` | `"run"`, `"tenant"` or `"global"` | `"tenant"` | Maximum proposed scope; a broader proposal is rejected. Run scope is scratch and never persisted. |
 | `auto_approve_confidence` | float 0..1 | `0.8` | Tenant proposals below this need human approval. Global scope always needs approval. |
 | `dedup_threshold` | float 0..1 | `0.92` | Similarity policy value; exact normalized statements merge evidence. |
-| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; `is_stale`/`demote_if_stale` are explicit helpers for expiry/stale demotion (the report does not auto-demote rows). |
+| `expiry_days` | int > 0 | `90` | Promoted facts get an `expires_at`; the memory service revalidates active rows on task context build, persists stale rows (`memory_stale` decision) and excludes them from prompts/report as expired. |
 | `rubric.durability` | float 0..1 | `0.30` | Promotion score weight; all five weights must sum to `1.0`. |
 | `rubric.generality` | float 0..1 | `0.25` | Promotion score weight. |
 | `rubric.non_obviousness` | float 0..1 | `0.20` | Promotion score weight. |
@@ -248,15 +248,21 @@ promotion is disabled (`PromotionConfig(enabled=False)`, the default, or a calle
 | `rubric.cost_of_being_wrong` | float 0..1 | `0.10` | Promotion score weight. |
 
 Promotion is explicit (`PromotionProposal` with mandatory evidence/provenance); the
-`MemoryPromotionEvaluator` is the `memory_promotion` decision point (no ambient capture), and
-deterministic `MemoryGate` gates return decisions: exact duplicates merge evidence, conflicts
-return `escalate` with `requires_human=True`, disabled/provenance/scope/run proposals return
-`reject`, and in-scope proposals return `promote`/`escalate` with a `CodingMemory` row. The store
-applies v002 additive columns and CRUD (`record_memory`, `get_memory`, `list_memory`,
-`update_memory`); `memory_*` report counters and redaction cover stored lifecycle statuses
-(`proposed`, `merged`, `conflicted`, `active`→promoted, `rejected`, `stale`). Malformed proposals
-or gate inputs raise `promotion_invalid`; there is no separate `promotion_conflict` error (a
-conflict is the `escalate` decision).
+`MemoryPromotionEvaluator` is the `memory_promotion` decision point (no ambient capture) and
+`MemoryPromotionService`/`facade.propose_memory(run_id, proposal, evaluator=...)` composes,
+audits and persists it: the evaluator call writes a `memory_promotion` decision row (provider,
+model, latency, confidence, score/rationale/scope/usage) plus a `memory_promotion` usage row; the
+deterministic `MemoryGate` writes a `memory_gate` decision and persists healthy/merged items,
+`conflicted` rows for conflicts, `proposed` rows for human-required scopes, and rejects disabled/
+provenance/scope/run proposals. `facade.proposals(run_id)` lists memory visible to the run tenant.
+The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
+`list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
+cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,
+`active`→promoted, `rejected`, `stale`). Run reports and prompts filter memory by the run's
+`tenant_key` (global unowned memory is shared); active memory is revalidated on task-context build,
+demoted to stale with a `memory_stale` decision, and excluded from prompts. Malformed proposals or
+gate inputs raise `promotion_invalid`; there is no separate `promotion_conflict` error (a conflict
+is the `escalate` decision persisted as a `conflicted` row).
 
 ## `rag`
 

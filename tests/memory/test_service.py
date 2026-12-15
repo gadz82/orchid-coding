@@ -1,0 +1,324 @@
+"""Memory promotion composition: evaluator audit, gates, tenant isolation and stale demotion."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from langchain_core.messages import AIMessage
+from orchid_ai.decision import StubDecisionModel
+
+from orchid_coding.agents.roles import CodingRole, CodingRoles
+from orchid_coding.config.schema import (
+    CodingConfig,
+    LimitsConfig,
+    MemoryConfig,
+    PromotionConfig,
+    WorkspaceConfig,
+)
+from orchid_coding.facade import OrchidCodingAgent
+from orchid_coding.memory import (
+    EvidenceRef,
+    MemoryGate,
+    MemoryPromotionEvaluator,
+    MemoryPromotionService,
+    PromotionProposal,
+)
+from orchid_coding.report import ReportBuilder
+from orchid_coding.run.orchestrator import CodingOrchestrator
+from orchid_coding.store import CodingMemory, CodingRun, OrchidSQLiteCodingStore
+from orchid_coding.workspace import WorkspaceGit
+from tests.run.test_orchestrator import (
+    IMPLEMENTER_MODEL,
+    FakeApplierFactory,
+    FakeClock,
+    FakeModelFactory,
+    FakeSandbox,
+    _context,
+    _implementer_json,
+    _ok,
+    _roles,
+    _task,
+)
+
+NOW = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+NOW_ISO = NOW.isoformat()
+RUN_ID = "run-1"
+
+
+def _proposal(
+    statement: str = "The repository builds with make -C workspace-py.",
+    *,
+    evidence: tuple[EvidenceRef, ...] = (EvidenceRef("path", "Makefile", run_id=RUN_ID),),
+) -> PromotionProposal:
+    return PromotionProposal(
+        kind="convention",
+        statement=statement,
+        evidence=evidence,
+        source_scope="run",
+        proposed_scope="tenant",
+        confidence=0.9,
+    )
+
+
+def _evaluator(scope: str = "tenant") -> MemoryPromotionEvaluator:
+    return MemoryPromotionEvaluator(
+        StubDecisionModel(answers={"memory_promotion": {"score": 3.0}, "promotion_scope": {"choice": scope}})
+    )
+
+
+async def _store(tmp_path: Path, *, tenant: str = "tenant-a", run_id: str = RUN_ID) -> OrchidSQLiteCodingStore:
+    store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await store.open()
+    await store.create_run(
+        CodingRun(
+            id=run_id,
+            goal="Learn conventions",
+            status="running",
+            workspace_path=str(tmp_path / "repository"),
+            created_at=NOW_ISO,
+            updated_at=NOW_ISO,
+            tenant_key=tenant,
+        )
+    )
+    return store
+
+
+def _service(store: OrchidSQLiteCodingStore, *, evaluator: MemoryPromotionEvaluator | None = None):
+    return MemoryPromotionService(
+        store,
+        gate=MemoryGate(PromotionConfig(enabled=True), clock=lambda: NOW),
+        evaluator=evaluator,
+        clock=lambda: NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_proposal_evaluation_and_gate_are_audited_and_tenant_scoped(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    try:
+        outcome = await _service(store, evaluator=_evaluator()).propose(
+            _proposal(),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        decisions = await store.list_decisions(RUN_ID)
+        usage = await store.usage_windows(run_id=RUN_ID)
+        items = await store.list_memory(tenant_key="tenant-a")
+        other = await store.list_memory(tenant_key="tenant-b")
+        await store.record_memory(
+            CodingMemory(
+                id="other-tenant",
+                scope="tenant",
+                statement="OTHER TENANT SECRET",
+                created_at=NOW_ISO,
+                status="active",
+                tenant_key="tenant-b",
+            )
+        )
+        report = await ReportBuilder(clock=lambda: NOW).build(store, RUN_ID)
+        proposals = await _facade(store, tmp_path).proposals(RUN_ID)
+    finally:
+        await store.close()
+
+    assert outcome.evaluation is not None
+    assert outcome.evaluation.score == pytest.approx(0.75)
+    assert outcome.decision.action == "promote"
+    assert outcome.memory_id is not None
+    assert [decision.point for decision in decisions] == ["memory_promotion", "memory_gate"]
+    promotion = decisions[0]
+    assert promotion.model == outcome.evaluation.model
+    assert promotion.confidence == pytest.approx(0.75)
+    payload = json.loads(promotion.outcome)
+    assert payload["scope"] == "tenant"
+    assert usage and usage[0].role == "memory_promotion" and usage[0].calls == 1
+    assert len(items) == 1
+    assert items[0].tenant_key == "tenant-a"
+    assert items[0].status == "active"
+    assert other == []
+    assert [item.id for item in proposals] == [items[0].id]
+    assert "OTHER TENANT SECRET" not in report.markdown
+    assert "OTHER TENANT SECRET" not in report.to_json()
+    assert report.counters.memory_promoted == 1
+
+
+def _facade(store: OrchidSQLiteCodingStore, tmp_path: Path) -> OrchidCodingAgent:
+    root = tmp_path / "repository"
+    root.mkdir(exist_ok=True)
+    config = CodingConfig(
+        enabled=False,
+        workspace=WorkspaceConfig(repository=root, worktree_root=tmp_path / "worktrees"),
+        memory=MemoryConfig(promotion=PromotionConfig(enabled=True)),
+    )
+    roles = CodingRoles(
+        planner=CodingRole(name="planner", agent="planner", model="model-p", prompt="Plan."),
+        implementer=CodingRole(name="implementer", agent="implementer", model="model-i", prompt="Implement."),
+        verifier=CodingRole(name="verifier", agent="verifier", model="model-v", prompt="Verify."),
+    )
+    return OrchidCodingAgent(
+        config=config,
+        roles=roles,
+        store=store,
+        workspace=WorkspaceGit(repository=root, worktree_root=tmp_path / "worktrees"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_facade_propose_memory_uses_the_service_and_persists(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    facade = _facade(store, tmp_path)
+    try:
+        outcome = await facade.propose_memory(RUN_ID, _proposal(), evaluator=_evaluator())
+        assert outcome.decision.action == "promote"
+        assert len(await facade.proposals(RUN_ID)) == 1
+    finally:
+        await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_dedup_merges_evidence_and_counts_the_merge(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    await store.create_run(
+        CodingRun(
+            id="run-2",
+            goal="Learn again",
+            status="running",
+            workspace_path=str(tmp_path / "repository"),
+            created_at=NOW_ISO,
+            updated_at=NOW_ISO,
+            tenant_key="tenant-a",
+        )
+    )
+    service = _service(store, evaluator=_evaluator())
+    try:
+        first = await service.propose(_proposal(), run_id=RUN_ID, tenant_key="tenant-a")
+        second_proposal = _proposal(
+            evidence=(
+                EvidenceRef("path", "Makefile", run_id=RUN_ID),
+                EvidenceRef("command", "make test", run_id="run-2"),
+            )
+        )
+        second = await service.propose(second_proposal, run_id="run-2", tenant_key="tenant-a")
+        items = await store.list_memory(tenant_key="tenant-a")
+        decisions = await store.list_decisions("run-2")
+        report = await ReportBuilder(clock=lambda: NOW).build(store, "run-2")
+    finally:
+        await store.close()
+
+    assert first.decision.action == "promote"
+    assert second.decision.action == "merge"
+    assert len(items) == 1
+    assert len(items[0].evidence) == 2
+    assert "run-2" in items[0].provenance
+    gate = [decision for decision in decisions if decision.point == "memory_gate"][-1]
+    assert json.loads(gate.outcome)["action"] == "merge"
+    assert report.counters.memory_merged == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_proposal_escalates_and_persists_a_conflicted_row(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    await store.record_memory(
+        CodingMemory(
+            id="existing",
+            scope="tenant",
+            statement="The repository uses tabs for indentation.",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key="tenant-a",
+        )
+    )
+    try:
+        outcome = await _service(store, evaluator=_evaluator()).propose(
+            _proposal("The repository does not use tabs for indentation."),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        conflicted = await store.list_memory(status="conflicted")
+        report = await ReportBuilder(clock=lambda: NOW).build(store, RUN_ID)
+        facade = _facade(store, tmp_path)
+        try:
+            proposals = await facade.proposals(RUN_ID)
+        finally:
+            await facade.close()
+    finally:
+        await store.close()
+
+    assert outcome.decision.action == "escalate"
+    assert outcome.decision.requires_human is True
+    assert outcome.decision.reason.startswith("conflicting")
+    assert [item.id for item in conflicted] == [outcome.memory_id]
+    assert conflicted[0].tenant_key == "tenant-a"
+    assert report.counters.memory_conflicted == 1
+    assert len(proposals) == 2
+
+
+@pytest.mark.asyncio
+async def test_use_time_revalidation_demotes_stale_memory_and_prompts_use_active_memory(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+    store = await _store(tmp_path)
+    await store.record_memory(
+        CodingMemory(
+            id="healthy",
+            scope="tenant",
+            statement="HEALTHY_MEMORY_STATEMENT",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key="tenant-a",
+        )
+    )
+    await store.record_memory(
+        CodingMemory(
+            id="stale",
+            scope="tenant",
+            statement="STALE_MEMORY_STATEMENT",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key="tenant-a",
+            expires_at="2020-01-01T00:00:00+00:00",
+        )
+    )
+    await store.record_memory(
+        CodingMemory(
+            id="other",
+            scope="tenant",
+            statement="OTHER_TENANT_MEMORY_STATEMENT",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key="tenant-b",
+        )
+    )
+    factory = FakeModelFactory({IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json())]})
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_ok()]),
+        applier_factory=FakeApplierFactory(),
+        limits=LimitsConfig(),
+        clock=FakeClock(),
+        promotion_config=PromotionConfig(enabled=True),
+    )
+    context = replace(_context(root), tenant_key="tenant-a")
+    try:
+        outcome = await orchestrator.execute(_task(1), context)
+        messages = "\n".join(str(message.content) for call in factory.calls(IMPLEMENTER_MODEL) for message in call)
+        stale = await store.get_memory("stale")
+        decisions = await store.list_decisions(RUN_ID)
+        report = await ReportBuilder(clock=lambda: NOW).build(store, RUN_ID)
+    finally:
+        await store.close()
+
+    assert outcome.status == "committed"
+    assert "HEALTHY_MEMORY_STATEMENT" in messages
+    assert "STALE_MEMORY_STATEMENT" not in messages
+    assert "OTHER_TENANT_MEMORY_STATEMENT" not in messages
+    assert stale is not None and stale.status == "stale"
+    assert any(decision.point == "memory_stale" for decision in decisions)
+    assert report.counters.memory_stale == 1
+    assert "OTHER_TENANT_MEMORY_STATEMENT" not in report.markdown

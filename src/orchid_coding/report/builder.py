@@ -182,6 +182,16 @@ class ReportBuilder:
         run = await store.get_run(run_id)
         if run is None:
             raise ReportError(f"coding run {run_id!r} was not found")
+        run_tenant = getattr(run, "tenant_key", None)
+        raw_memory = tuple(await store.list_memory())
+        memory = tuple(
+            item
+            for item in raw_memory
+            if (
+                getattr(item, "tenant_key", None) == run_tenant
+                or (getattr(item, "tenant_key", None) is None and item.scope == "global" and run_tenant is not None)
+            )
+        )
         data = _ReportData(
             run=run,
             tasks=tuple(await store.list_tasks(run_id)),
@@ -192,7 +202,7 @@ class ReportBuilder:
             host_tools=tuple(await store.list_host_tool_invocations(run_id)),
             decisions=tuple(await store.list_decisions(run_id)),
             activations=tuple(await store.list_skill_activations(run_id)),
-            memory=tuple(await store.list_memory()),
+            memory=memory,
             heartbeat=await store.latest_heartbeat(run_id),
         )
         return _render(data, generated_at=_now(self._clock), max_diff_chars=self._max_diff_chars, extra=self._extra)
@@ -792,7 +802,8 @@ def _counters(data: _ReportData) -> RunCounters:
         skills_activated=sum(1 for activation in data.activations if activation.outcome != "refused"),
         context_writes=sum(1 for edit in data.edits if edit.op == "context_write"),
         memory_proposed=sum(1 for item in data.memory if item.status == "proposed"),
-        memory_merged=sum(1 for item in data.memory if item.status == "merged"),
+        memory_merged=sum(1 for item in data.memory if item.status == "merged")
+        + sum(1 for decision in data.decisions if _memory_gate_action(decision) == "merge"),
         memory_conflicted=sum(1 for item in data.memory if item.status == "conflicted"),
         memory_promoted=sum(1 for item in data.memory if item.status == "active"),
         memory_rejected=sum(1 for item in data.memory if item.status == "rejected"),
@@ -1096,3 +1107,16 @@ def _chmod(path: Path, mode: int) -> None:
         path.chmod(mode)
     except OSError:
         pass
+
+
+def _memory_gate_action(decision: CodingDecision) -> str | None:
+    if decision.point != "memory_gate":
+        return None
+    try:
+        payload = json.loads(decision.outcome)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(payload, Mapping):
+        action = payload.get("action")
+        return action if isinstance(action, str) else None
+    return None

@@ -34,7 +34,7 @@ surface are adapters outside the package.
 | Host tools | `host/policy.py`, `host/executor.py` | Declared argv prefixes, SHA-256 pinning, env allowlist and audit rows. |
 | Quota | `quota/ledger.py`, `quota/counting.py`, `quota/policy.py` | Window ledger, usage counting and downgrade/stop policy. |
 | Roles | `agents/roles.py`, `agents/prompts.py`, `agents/reviewer.py` | Resolve planner/implementer/verifier and optional independent reviewer; render deterministic JSON contracts and reviewer prompt/parser. |
-| Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, and deterministic dedup/conflict/scope/provenance/expiry/stale gates. |
+| Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py`, `memory/service.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, deterministic gates and the composition service that audits, persists, tenant-filters and demotes stale memory on use. |
 | Code RAG | `rag/chunker.py` | Opt-in one-document-per-symbol chunker and tenant-scoped `OrchidVectorWriter`/`Reader` adapter with source-hash revalidation. |
 | Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal, reconciliation, idempotent feedback signals and live-session heartbeat/polling. |
 | HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads, capped diff, async submit and store-CAS approvals. |
@@ -145,11 +145,14 @@ returns 500.
 Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without writing,
 then apply only with a matching high-risk `agents_md_write` approval bound to the run/path; the
 write is journaled as a `context_write` edit (counted separately in the report). Memory promotion
-is an explicit API over stdlib proposals: `PromotionProposal` requires evidence/provenance,
-`MemoryPromotionEvaluator` is the only model-calling step (`memory_promotion` decision point) and
+is composed by `MemoryPromotionService` (used by `facade.propose_memory` / `proposals`):
+`PromotionProposal` requires evidence/provenance, `MemoryPromotionEvaluator` is the only
+model-calling step (`memory_promotion` decision point audited with a decision + usage row) and
 `MemoryGate` makes deterministic dedup/merge, conflict escalation, scope/approval, expiry and stale
-decisions; the store exposes memory CRUD and v002 columns. Neither feature captures ambient knowledge
-or makes hidden model calls.
+decisions persisted with tenant ownership (v004). At task-context build the orchestrator
+revalidates active tenant memory, demotes stale rows with a `memory_stale` decision, injects healthy
+memory as untrusted promoted memory, and the report/facade filter rows by the run tenant. Neither
+feature captures ambient knowledge or makes hidden model calls.
 
 ## Code RAG
 

@@ -263,6 +263,7 @@ class RunContext:
     budget: BudgetCounter
     feedback: str | None = None
     feedback_take: Callable[[], str | None] | None = None
+    tenant_key: str | None = None
 
 
 class TaskExecutor(Protocol):
@@ -1330,6 +1331,7 @@ class OrchidCodingRun:
             budget=self._budget,
             feedback=self._resume_feedback,
             feedback_take=self.take_feedback,
+            tenant_key=self._tenant_key,
         )
 
     def _result(
