@@ -588,3 +588,39 @@ async def test_conflicting_global_proposal_persists_a_tenant_neutral_row(tmp_pat
     assert stored.scope == "global"
     assert stored.status == "conflicted"
     assert stored.tenant_key is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_pending_or_conflicted_proposals_merge_evidence_without_new_evaluation(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    service = _service(
+        store,
+        evaluator=_evaluator("global"),
+        promotion=PromotionConfig(enabled=True, scope_ceiling="global"),
+    )
+    try:
+        first = await service.propose(_proposal("Shared convention"), run_id=RUN_ID, tenant_key="tenant-a")
+        second = await service.propose(
+            _proposal(
+                "Shared convention",
+                evidence=(
+                    EvidenceRef("path", "Makefile", run_id=RUN_ID),
+                    EvidenceRef("command", "make test", run_id="run-2"),
+                ),
+            ),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        items = await store.list_memory()
+        decisions = await store.list_decisions(RUN_ID)
+    finally:
+        await store.close()
+
+    assert first.decision.action == "escalate"
+    assert second.decision.action == "merge"
+    assert len(items) == 1 and items[0].status == "proposed"
+    assert len(items[0].evidence) == 2
+    assert len([item for item in decisions if item.point == "memory_promotion"]) == 1
+    gates = [json.loads(item.outcome) for item in decisions if item.point == "memory_gate"]
+    assert gates[-1]["action"] == "merge"
+    assert gates[-1]["merged_into"] == items[0].id

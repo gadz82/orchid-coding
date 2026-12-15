@@ -95,6 +95,12 @@ _HASH = re.compile(r"^[0-9a-fA-F]{64}$")
 _TASK_KEYS = frozenset({"goal", "acceptance", "target_paths", "constraints", "depends_on"})
 _EDIT_KEYS = frozenset({"anchor", "op", "new_text", "rationale"})
 _ANCHOR_KEYS = frozenset({"file", "symbol", "kind", "occurrence", "content_hash", "line_start", "line_end"})
+_MEMORY_PROPOSAL_KEYS = frozenset({"kind", "statement", "evidence", "source_scope", "proposed_scope", "confidence"})
+_MEMORY_EVIDENCE_KEYS = frozenset({"kind", "value", "run_id"})
+_MAX_MEMORY_PROPOSALS = 3
+_MAX_MEMORY_STATEMENT_CHARS = 1000
+_MAX_MEMORY_EVIDENCE = 8
+_MAX_MEMORY_EVIDENCE_VALUE_CHARS = 300
 
 
 class PromptParseError(ValueError):
@@ -180,6 +186,10 @@ def build_implementer_messages(
             "- Anchor exactly: a stale or ambiguous anchor is rejected and the attempt is wasted.",
             "- Emit at least one edit; an empty edit list cannot be verified.",
             "- Never edit a path outside the task's target paths.",
+            (
+                "- Optional memory_proposals are evidence-bound, at most 3 per response and 1000 characters "
+                "each; the framework stamps their evidence with the current run id."
+            ),
         )
     )
     sections = ["## Working context", context.strip() if context.strip() else _render_task(task)]
@@ -254,10 +264,49 @@ def parse_implementer_result(text: str) -> ImplementerResponse:
         raise PromptParseError("invalid_memory_proposal", "memory_proposals must be a JSON array")
     if not raw_edits:
         raise PromptParseError("empty_edits", "the implementer returned no edits")
+    if len(raw_proposals) > _MAX_MEMORY_PROPOSALS:
+        raise PromptParseError(
+            "invalid_memory_proposal",
+            f"at most {_MAX_MEMORY_PROPOSALS} memory proposals are accepted per response",
+        )
     proposals: list[PromotionProposal] = []
     for index, raw in enumerate(raw_proposals, start=1):
         if not isinstance(raw, Mapping):
             raise PromptParseError("invalid_memory_proposal", f"memory proposal {index} must be an object")
+        unknown_proposal = set(raw) - _MEMORY_PROPOSAL_KEYS
+        if unknown_proposal:
+            raise PromptParseError(
+                "invalid_memory_proposal",
+                f"memory proposal {index} has unknown key(s): {', '.join(sorted(unknown_proposal))}",
+            )
+        statement = raw.get("statement")
+        if isinstance(statement, str) and len(statement) > _MAX_MEMORY_STATEMENT_CHARS:
+            raise PromptParseError(
+                "invalid_memory_proposal",
+                f"memory proposal {index} statement exceeds {_MAX_MEMORY_STATEMENT_CHARS} characters",
+            )
+        evidence = raw.get("evidence")
+        if isinstance(evidence, Sequence) and not isinstance(evidence, (str, bytes)):
+            if len(evidence) > _MAX_MEMORY_EVIDENCE:
+                raise PromptParseError(
+                    "invalid_memory_proposal",
+                    f"memory proposal {index} may cite at most {_MAX_MEMORY_EVIDENCE} evidence entries",
+                )
+            for entry in evidence:
+                if not isinstance(entry, Mapping):
+                    continue
+                unknown_evidence = set(entry) - _MEMORY_EVIDENCE_KEYS
+                if unknown_evidence:
+                    raise PromptParseError(
+                        "invalid_memory_proposal",
+                        f"memory proposal {index} evidence has unknown key(s): {', '.join(sorted(unknown_evidence))}",
+                    )
+                value = entry.get("value")
+                if isinstance(value, str) and len(value) > _MAX_MEMORY_EVIDENCE_VALUE_CHARS:
+                    raise PromptParseError(
+                        "invalid_memory_proposal",
+                        f"memory proposal {index} evidence value exceeds {_MAX_MEMORY_EVIDENCE_VALUE_CHARS} characters",
+                    )
         try:
             proposals.append(PromotionProposal.from_dict(dict(raw)))
         except ProposalError as exc:

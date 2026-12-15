@@ -65,3 +65,26 @@ def test_memory_proposals_must_be_an_array() -> None:
         parse_implementer_result(json.dumps({"edits": [_edit()], "memory_proposals": {"bad": True}}))
 
     assert caught.value.code == "invalid_memory_proposal"
+
+
+def test_memory_proposals_enforce_size_count_and_strict_keys() -> None:
+    def with_proposals(proposals: list[dict]) -> str:
+        return json.dumps({"edits": [_edit()], "memory_proposals": proposals})
+
+    proposal = {
+        "kind": "convention",
+        "statement": "Keep tests deterministic.",
+        "evidence": [{"kind": "path", "value": "Makefile"}],
+        "source_scope": "run",
+        "proposed_scope": "tenant",
+        "confidence": 0.9,
+    }
+    for bad in (
+        [proposal] * 4,
+        [{**proposal, "statement": "x" * 1001}],
+        [{**proposal, "evidence": [{"kind": "path", "value": "x" * 301}]}],
+        [{**proposal, "extra": True}],
+    ):
+        with pytest.raises(PromptParseError) as caught:
+            parse_implementer_result(with_proposals(bad))
+        assert caught.value.code == "invalid_memory_proposal"

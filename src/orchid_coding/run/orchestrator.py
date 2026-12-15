@@ -112,6 +112,7 @@ _TRUNCATED_OUTPUT_CHARS = 8192
 _FEEDBACK_OUTPUT_CHARS = 4000
 _SUMMARY_CHARS = 500
 _MAX_FEEDBACK_RUNS = 2
+_MAX_MEMORY_PROMPT_ITEMS = 20
 _LIMIT_FAILURES: frozenset[str] = frozenset(
     {"call_ceiling", "edit_ceiling", "tool_ceiling", "token_ceiling", "sandbox_unavailable", "quota_exhausted"}
 )
@@ -326,6 +327,7 @@ class CodingOrchestrator:
         tool_outputs: tuple[str, ...] = ()
         failure_counts: Counter[str] = Counter()
         last_edits: tuple[SymbolEdit, ...] = ()
+        last_memory_proposals: tuple[Any, ...] = ()
         last_verdict: str | None = None
         last_verifier: tuple[Mapping[str, Any], ...] = ()
         reviews: list[Mapping[str, Any]] = []
@@ -402,7 +404,7 @@ class CodingOrchestrator:
                     failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                 else:
                     last_edits = edits
-                    await self._record_memory_proposals(task, context, parsed.memory_proposals)
+                    last_memory_proposals = parsed.memory_proposals
                     if edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
                         return await self._pause(
                             task,
@@ -454,6 +456,12 @@ class CodingOrchestrator:
                         last_verdict = verification.verdict
                         last_verifier = verification.runs
                         if verification.failure is None:
+                            await self._record_memory_proposals(
+                                task,
+                                context,
+                                last_memory_proposals,
+                                counter,
+                            )
                             return TaskOutcome.committed(
                                 verifier_verdict=verification.verdict,
                                 payload=_outcome_payload(attempt, applied, verification.runs, None, reviews=reviews),
@@ -630,6 +638,7 @@ class CodingOrchestrator:
         task: RunTask,
         context: RunContext,
         proposals: Sequence[Any],
+        counter: TaskCallCounter,
     ) -> None:
         """Persist explicit implementer memory proposals through the audited service."""
 
@@ -642,10 +651,22 @@ class CodingOrchestrator:
                 {"status": "ignored", "reason": "memory.promotion is disabled", "count": len(proposals)},
             )
             return
-        for proposal in proposals:
+        for index, proposal in enumerate(proposals):
+            if counter.remaining <= 0:
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {
+                        "status": "ignored",
+                        "reason": "call_ceiling",
+                        "remaining_proposals": len(proposals) - index,
+                    },
+                )
+                break
+            # Model-supplied proposals never choose a provenance run id.
             normalized = replace(
                 proposal,
-                evidence=tuple(replace(entry, run_id=entry.run_id or task.run_id) for entry in proposal.evidence),
+                evidence=tuple(replace(entry, run_id=task.run_id) for entry in proposal.evidence),
             )
             try:
                 outcome = await self._memory_service.propose(
@@ -654,12 +675,20 @@ class CodingOrchestrator:
                     tenant_key=context.tenant_key,
                 )
             except Exception as exc:  # noqa: BLE001 - an invalid proposal is an audited task note, never a crash
+                if counter.remaining > 0:
+                    counter.record()
                 await self._record_rule(
                     task,
                     "memory_proposal",
-                    {"status": "rejected", "detail": f"{type(exc).__name__}: {exc}"},
+                    {
+                        "status": "rejected",
+                        "code": getattr(exc, "code", None) or type(exc).__name__,
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    },
                 )
                 continue
+            if outcome.evaluation is not None and counter.remaining > 0:
+                counter.record()
             await self._record_rule(
                 task,
                 "memory_proposal",
@@ -1026,7 +1055,9 @@ class CodingOrchestrator:
                 repo_map=repo_map,
             )
             if active_memory:
-                memory_text = "\n".join(f"- {item.statement}" for item in active_memory)
+                memory_text = "\n".join(
+                    f"- {_clip(item.statement, _SUMMARY_CHARS)}" for item in active_memory[:_MAX_MEMORY_PROMPT_ITEMS]
+                )
                 provider = _with_memory_section(provider, memory_text)
         if self._code_rag is not None and getattr(self._code_rag, "enabled", False) and context is not None:
             rag_snippets = await self._code_rag_snippets(root, repo_map, context, query or context.request.goal)

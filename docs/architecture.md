@@ -156,11 +156,14 @@ model-calling step (`memory_promotion` decision point audited with a decision + 
 `MemoryGate` makes deterministic dedup/merge, conflict escalation, scope/approval, expiry and stale
 decisions persisted with tenant ownership (v004). With promotion enabled an evaluator is required;
 implementer responses may carry optional `memory_proposals` that the orchestrator feeds through the
-same service, and `facade.decide_memory` / `orchid coding memory approve|reject` decide pending
-`proposed`/`conflicted` rows as `memory_decision` (global conflicts are tenant-neutral). At
-task-context build the orchestrator revalidates active tenant memory, demotes stale rows with a
-`memory_stale` decision, injects healthy memory as untrusted promoted memory, and the report/facade
-filter rows by the run tenant. Neither feature captures ambient knowledge or makes hidden model
+same service (bounded to 3 proposals/1000-char statements/8 evidence entries, evidence run ids
+stamped from the current run, evaluator calls charged to the per-task call ceiling, pending/
+conflicted duplicates merged without re-evaluation), and `facade.decide_memory` / `orchid coding
+memory approve|reject` decide pending `proposed`/`conflicted` rows as `memory_decision` (global
+conflicts are tenant-neutral). At task-context build the orchestrator revalidates active tenant
+memory, demotes stale rows with a `memory_stale` decision, injects healthy memory (clipped to 500
+chars, at most 20 entries) as untrusted promoted memory, and the report/facade filter rows by the
+run tenant. Neither feature captures ambient knowledge or makes hidden model
 calls.
 
 ## Code RAG

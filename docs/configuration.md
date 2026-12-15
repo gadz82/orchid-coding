@@ -263,8 +263,10 @@ without an evaluator). `facade.proposals(run_id)` lists memory visible to the ru
 `facade.decide_memory(run_id, memory_id, approve=..., feedback=...)` or
 `orchid coding memory list|approve|reject` decides pending `proposed`/`conflicted` rows (tenant
 scoped, recorded as `memory_decision`). Implementer responses may include optional
-`memory_proposals` arrays; they are evaluated through the same service, and conflicting global
-proposals persist with `tenant_key=None`.
+`memory_proposals` arrays (at most 3 per response, 1000-char statements, 8 evidence entries);
+their evidence run ids are stamped from the run, evaluator calls consume the per-task call ceiling,
+duplicate pending/conflicted statements merge evidence without re-evaluating, and conflicting
+global proposals persist with `tenant_key=None`.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,

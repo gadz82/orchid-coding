@@ -95,6 +95,64 @@ class MemoryPromotionService:
                 code="promotion_invalid",
             )
         now = self._now()
+        existing = self._visible(await self._store.list_memory(), tenant_key)
+        duplicate = next(
+            (
+                item
+                for item in existing
+                if item.status in {"proposed", "conflicted"}
+                and _normalise_statement(item.statement) == _normalise_statement(proposal.statement)
+            ),
+            None,
+        )
+        if duplicate is not None:
+            merged_evidence = _merge_evidence(duplicate.evidence, proposal)
+            provenance = tuple(
+                dict.fromkeys(
+                    (
+                        *duplicate.provenance,
+                        *(entry.run_id for entry in proposal.evidence if entry.run_id is not None),
+                    )
+                )
+            )
+            updated = await self._store.update_memory(
+                duplicate.id,
+                at=_iso(now),
+                evidence=merged_evidence,
+                provenance=provenance,
+            )
+            gate_id = uuid.uuid4().hex
+            reason = f"exact duplicate of pending {duplicate.status} {duplicate.id}; evaluation skipped"
+            await self._store.record_decision(
+                CodingDecision(
+                    id=gate_id,
+                    run_id=run_id,
+                    point="memory_gate",
+                    provider="(rule)",
+                    outcome=json.dumps(
+                        {
+                            "action": "merge",
+                            "reason": reason,
+                            "requires_human": duplicate.status == "conflicted" or duplicate.scope == "global",
+                            "merged_into": duplicate.id,
+                            "scope": duplicate.scope,
+                        },
+                        sort_keys=True,
+                    ),
+                    created_at=_iso(now),
+                )
+            )
+            return PromotionOutcome(
+                decision=MemoryDecision(
+                    "merge",
+                    reason,
+                    requires_human=duplicate.status == "conflicted" or duplicate.scope == "global",
+                    item=updated,
+                    merged_into=duplicate.id,
+                ),
+                decision_id=gate_id,
+                memory_id=duplicate.id,
+            )
         effective = proposal
         evaluation = None
         decision_id: str | None = None
@@ -124,7 +182,6 @@ class MemoryPromotionService:
                 )
             )
             await self._record_usage(evaluation, run_id=run_id, at=now)
-        existing = self._visible(await self._store.list_memory(), tenant_key)
         decision = self._gate.evaluate(effective, existing, now=now, tenant_key=tenant_key)
         gate_id = uuid.uuid4().hex
         await self._store.record_decision(
@@ -299,6 +356,22 @@ class MemoryPromotionService:
                     estimated=estimated,
                 )
             )
+
+
+def _normalise_statement(statement: str) -> str:
+    return " ".join(statement.casefold().split())
+
+
+def _merge_evidence(existing: Sequence[dict[str, Any]], proposal: PromotionProposal) -> tuple[dict[str, Any], ...]:
+    merged: list[dict[str, Any]] = [dict(entry) for entry in existing]
+    seen = {(entry.get("kind"), entry.get("value"), entry.get("run_id")) for entry in merged}
+    for entry in proposal.evidence:
+        payload = entry.as_dict()
+        key = (payload["kind"], payload["value"], payload["run_id"])
+        if key not in seen:
+            seen.add(key)
+            merged.append(payload)
+    return tuple(merged)
 
 
 def _safe_exists(root: Path, value: str) -> bool:
