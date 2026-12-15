@@ -31,7 +31,9 @@ from ..store.base import (
     CodingDecision,
     CodingEdit,
     CodingHeartbeat,
+    CodingMemory,
     CodingRun,
+    CodingSkillActivation,
     CodingTask,
     HostToolInvocation,
     OrchidCodingStore,
@@ -90,6 +92,14 @@ class RunCounters:
     host_executions: int = 0
     framework_initiated_calls: int = 0
     downgrades: int = 0
+    skills_activated: int = 0
+    context_writes: int = 0
+    memory_proposed: int = 0
+    memory_merged: int = 0
+    memory_conflicted: int = 0
+    memory_promoted: int = 0
+    memory_rejected: int = 0
+    memory_stale: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +117,14 @@ class RunCounters:
             "host_executions": self.host_executions,
             "framework_initiated_calls": self.framework_initiated_calls,
             "downgrades": self.downgrades,
+            "skills_activated": self.skills_activated,
+            "context_writes": self.context_writes,
+            "memory_proposed": self.memory_proposed,
+            "memory_merged": self.memory_merged,
+            "memory_conflicted": self.memory_conflicted,
+            "memory_promoted": self.memory_promoted,
+            "memory_rejected": self.memory_rejected,
+            "memory_stale": self.memory_stale,
         }
 
 
@@ -136,6 +154,8 @@ class _ReportData:
     manifests: tuple[CodingContextManifest, ...]
     host_tools: tuple[HostToolInvocation, ...]
     decisions: tuple[CodingDecision, ...]
+    activations: tuple[CodingSkillActivation, ...]
+    memory: tuple[CodingMemory, ...]
     heartbeat: CodingHeartbeat | None
 
 
@@ -162,6 +182,11 @@ class ReportBuilder:
         run = await store.get_run(run_id)
         if run is None:
             raise ReportError(f"coding run {run_id!r} was not found")
+        run_tenant = getattr(run, "tenant_key", None)
+        raw_memory = tuple(await store.list_memory())
+        memory = tuple(
+            item for item in raw_memory if getattr(item, "tenant_key", None) == run_tenant or item.scope == "global"
+        )
         data = _ReportData(
             run=run,
             tasks=tuple(await store.list_tasks(run_id)),
@@ -171,6 +196,8 @@ class ReportBuilder:
             manifests=tuple(await store.list_context_manifests(run_id)),
             host_tools=tuple(await store.list_host_tool_invocations(run_id)),
             decisions=tuple(await store.list_decisions(run_id)),
+            activations=tuple(await store.list_skill_activations(run_id)),
+            memory=memory,
             heartbeat=await store.latest_heartbeat(run_id),
         )
         return _render(data, generated_at=_now(self._clock), max_diff_chars=self._max_diff_chars, extra=self._extra)
@@ -316,8 +343,28 @@ def _markdown(
                     f"{verdict_text}{detail_text}"
                 )
 
+    code_edits = [edit for edit in data.edits if edit.op != "context_write"]
+    context_changes = [edit for edit in data.edits if edit.op == "context_write"]
+    lines.extend(["", "## Reviews", ""])
+    review_rows = _review_rows(data.tasks)
+    if not review_rows:
+        lines.append("(no reviews recorded)")
+    else:
+        lines.extend(
+            [
+                "| Task | Attempt | Model | Decision | Retry | Rationale |",
+                "|---|---:|---|---|---:|---|",
+            ]
+        )
+        for task, record in review_rows:
+            lines.append(
+                f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                f"{_cell(redact(str(record.get('rationale', ''))))} |"
+            )
+
     lines.extend(["", "## Edits", ""])
-    if not data.edits:
+    if not code_edits:
         lines.append("(no edits recorded)")
     else:
         lines.extend(
@@ -326,10 +373,27 @@ def _markdown(
                 "|---|---|---|---|---|---|---|",
             ]
         )
-        for edit in data.edits:
+        for edit in code_edits:
             lines.append(
                 f"| {_cell(redact(edit.path))} | {edit.op} | {edit.author} | "
                 f"{_short(edit.before_hash)} | {_short(edit.after_hash)} | {edit.task_id or '-'} | "
+                f"{_cell(redact(edit.rationale or ''))} |"
+            )
+
+    lines.extend(["", "## Context changes", ""])
+    if not context_changes:
+        lines.append("(no context-file changes recorded)")
+    else:
+        lines.extend(
+            [
+                "| Path | Task | Before | After | Rationale |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for edit in context_changes:
+            lines.append(
+                f"| {_cell(redact(edit.path))} | {edit.task_id or '-'} | "
+                f"{_short(edit.before_hash)} | {_short(edit.after_hash)} | "
                 f"{_cell(redact(edit.rationale or ''))} |"
             )
 
@@ -373,6 +437,40 @@ def _markdown(
     lines.extend(["", f"Downgrades: {len(downgrades)}"])
     for decision in downgrades:
         lines.append(f"- {decision.point}: {redact(decision.outcome)}")
+
+    lines.extend(["", "## Memory", ""])
+    if not data.memory:
+        lines.append("(no memory items recorded)")
+    else:
+        lines.extend(
+            [
+                "| Scope | Status | Kind | Statement | Expires |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for item in data.memory:
+            lines.append(
+                f"| {_cell(redact(item.scope))} | {_cell(redact(item.status))} | {_cell(redact(item.kind or ''))} | "
+                f"{_cell(redact(item.statement))} | {_cell(redact(item.expires_at or ''))} |"
+            )
+
+    lines.extend(["", "## Skill activations", ""])
+    if not data.activations:
+        lines.append("(no skill activations recorded)")
+    else:
+        lines.extend(
+            [
+                "| Skill | Task | Source | Outcome | Skipped commands | Activated |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for activation in data.activations:
+            skipped = ", ".join(redact(command) for command in activation.skipped_commands) or "-"
+            lines.append(
+                f"| {_cell(redact(activation.skill))} | {activation.task_id or '-'} | "
+                f"{_cell(redact(activation.source_path or ''))} | {_cell(redact(activation.outcome or ''))} | "
+                f"{_cell(skipped)} | {activation.activated_at} |"
+            )
 
     lines.extend(["", "## Context manifests", ""])
     if not data.manifests:
@@ -448,6 +546,14 @@ def _markdown(
             f"- host executions: {counters.host_executions}",
             f"- framework-initiated calls: {counters.framework_initiated_calls} (expected 0)",
             f"- downgrades: {counters.downgrades}",
+            f"- skill activations: {counters.skills_activated}",
+            f"- context writes: {counters.context_writes}",
+            f"- memory proposed: {counters.memory_proposed}",
+            f"- memory merged: {counters.memory_merged}",
+            f"- memory conflicted: {counters.memory_conflicted}",
+            f"- memory promoted: {counters.memory_promoted}",
+            f"- memory rejected: {counters.memory_rejected}",
+            f"- memory stale: {counters.memory_stale}",
         ]
     )
 
@@ -493,7 +599,21 @@ def _summary(
             "detail": redact(detail) if detail else None,
         },
         "tasks": [_task_summary(task, redact) for task in data.tasks],
-        "edits": [_edit_summary(edit, redact) for edit in data.edits],
+        "memory": [_memory_summary(item, redact) for item in data.memory],
+        "reviews": [
+            {
+                "task_id": task.id,
+                "attempt": record.get("attempt"),
+                "model": redact(str(record.get("model", ""))),
+                "decision": redact(str(record.get("decision", ""))),
+                "rationale": redact(str(record.get("rationale", ""))),
+                "retry_count": record.get("retry_count", 0),
+            }
+            for task, record in _review_rows(data.tasks)
+        ],
+        "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
+        "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
+        "skill_activations": [_skill_summary(activation, redact) for activation in data.activations],
         "approvals": [_approval_summary(approval, redact) for approval in data.approvals],
         "usage": [_usage_summary(window) for window in data.usage],
         "context_manifests": [_manifest_summary(manifest, redact) for manifest in data.manifests],
@@ -502,6 +622,31 @@ def _summary(
         "counters": counters.as_dict(),
         "diff": {"text": diff, "stat": diff_stat, "truncated": truncated},
     }
+
+
+def _memory_summary(item: CodingMemory, redact: _Redactor) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "scope": redact(item.scope),
+        "statement": redact(item.statement),
+        "kind": item.kind,
+        "status": item.status,
+        "confidence": item.confidence,
+        "evidence": [_redact_value(entry, redact) for entry in item.evidence],
+        "expires_at": item.expires_at,
+    }
+
+
+def _review_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[str, Any]]]:
+    rows: list[tuple[CodingTask, Mapping[str, Any]]] = []
+    for task in tasks:
+        records = task.payload.get("review")
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if isinstance(record, Mapping):
+                rows.append((task, record))
+    return rows
 
 
 def _task_summary(task: CodingTask, redact: _Redactor) -> dict[str, Any]:
@@ -545,6 +690,20 @@ def _edit_summary(edit: CodingEdit, redact: _Redactor) -> dict[str, Any]:
         "after_hash": edit.after_hash,
         "rationale": redact(edit.rationale) if edit.rationale else None,
         "applied_at": edit.applied_at,
+    }
+
+
+def _skill_summary(activation: CodingSkillActivation, redact: _Redactor) -> dict[str, Any]:
+    return {
+        "id": activation.id,
+        "run_id": activation.run_id,
+        "task_id": activation.task_id,
+        "skill": redact(activation.skill),
+        "source_path": redact(activation.source_path) if activation.source_path else None,
+        "body_sha256": activation.body_sha256,
+        "outcome": redact(activation.outcome) if activation.outcome else None,
+        "skipped_commands": [redact(command) for command in activation.skipped_commands],
+        "activated_at": activation.activated_at,
     }
 
 
@@ -623,7 +782,7 @@ def _counters(data: _ReportData) -> RunCounters:
     stale, invalid = _edit_failure_counts(data.tasks, data.decisions)
     sandbox_duration, sandbox_timeouts = _sandbox_measurements(data.tasks)
     return RunCounters(
-        edits_applied=len(data.edits),
+        edits_applied=sum(1 for edit in data.edits if edit.op != "context_write"),
         edits_stale=stale,
         edits_invalid=invalid,
         calls_per_role=calls,
@@ -635,6 +794,15 @@ def _counters(data: _ReportData) -> RunCounters:
         host_executions=len(data.host_tools),
         framework_initiated_calls=calls.get("framework", 0),
         downgrades=sum(1 for decision in data.decisions if decision.fallback or decision.point == "quota_downgrade"),
+        skills_activated=sum(1 for activation in data.activations if activation.outcome != "refused"),
+        context_writes=sum(1 for edit in data.edits if edit.op == "context_write"),
+        memory_proposed=sum(1 for item in data.memory if item.status == "proposed"),
+        memory_merged=sum(1 for item in data.memory if item.status == "merged")
+        + sum(1 for decision in data.decisions if _memory_gate_merge_applied(decision)),
+        memory_conflicted=sum(1 for item in data.memory if item.status == "conflicted"),
+        memory_promoted=sum(1 for item in data.memory if item.status == "active"),
+        memory_rejected=sum(1 for item in data.memory if item.status == "rejected"),
+        memory_stale=sum(1 for item in data.memory if item.status == "stale"),
     )
 
 
@@ -934,3 +1102,13 @@ def _chmod(path: Path, mode: int) -> None:
         path.chmod(mode)
     except OSError:
         pass
+
+
+def _memory_gate_merge_applied(decision: CodingDecision) -> bool:
+    if decision.point != "memory_gate":
+        return False
+    try:
+        payload = json.loads(decision.outcome)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(payload, Mapping) and payload.get("action") == "merge" and not bool(payload.get("requires_human"))

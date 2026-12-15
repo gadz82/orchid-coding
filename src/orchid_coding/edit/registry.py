@@ -14,6 +14,7 @@ and the text backend raise them before an edit is attempted.
 
 from __future__ import annotations
 
+import importlib
 import os
 from collections.abc import Callable
 from pathlib import Path, PurePath
@@ -59,8 +60,38 @@ def _text_backend() -> EditBackend:
     return TextEditor()
 
 
+_TREE_SITTER_EXTENSIONS: Final = (
+    ".go",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".mts",
+    ".cts",
+    ".tsx",
+    ".rs",
+)
+
+
+def _tree_sitter_backend(extension: str) -> BackendFactory:
+    def factory() -> EditBackend:
+        try:
+            module = importlib.import_module("orchid_coding.edit.tree_sitter_editor")
+            return module.tree_sitter_editor_for(extension)
+        except (ImportError, AttributeError, LookupError):
+            # The extra or one grammar is absent: keep the text fallback and
+            # let the result name the weaker resolver.
+            from .text_editor import TextEditor
+
+            return TextEditor()
+
+    return factory
+
+
 _PYTHON_EXTENSIONS: Final = (".py", ".pyi", ".pyw")
 _BUILTINS: Final[dict[str, BackendFactory]] = {extension: _python_backend for extension in _PYTHON_EXTENSIONS}
+_BUILTINS.update({extension: _tree_sitter_backend(extension) for extension in _TREE_SITTER_EXTENSIONS})
 _CUSTOM: dict[str, BackendFactory] = {}
 
 

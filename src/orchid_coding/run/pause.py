@@ -109,6 +109,10 @@ class CodingApprovalRequest:
     edits: tuple[SymbolEdit, ...] = ()
     risk: ApprovalRisk = "high"
     remember_suppressible: bool = True
+    path: str | None = None
+    before_sha256: str | None = None
+    after_sha256: str | None = None
+    context_content: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +256,10 @@ class PauseManager:
                 "diff": request.diff,
                 "edits": [_edit_to_mapping(edit) for edit in request.edits],
                 "risk": request.risk,
+                "path": request.path,
+                "before_sha256": request.before_sha256,
+                "after_sha256": request.after_sha256,
+                "context_content": request.context_content,
             },
             created_at=self._iso(self._now()),
         )
@@ -394,6 +402,24 @@ class PauseManager:
             raise ApprovalInvalidError(f"unknown approval kind {request.kind!r}; accepted: {', '.join(sorted(_KINDS))}")
         if request.risk not in _RISKS:
             raise ApprovalInvalidError(f"unknown approval risk {request.risk!r}; accepted: {', '.join(sorted(_RISKS))}")
+        if request.kind == "agents_md_write" and request.risk != "high":
+            raise ApprovalInvalidError("agents_md_write is a high-risk approval")
+        if request.kind == "agents_md_write" and (not isinstance(request.path, str) or not request.path.strip()):
+            raise ApprovalInvalidError("agents_md_write needs the context-file path it approves")
+        for name in ("before_sha256", "after_sha256"):
+            digest = getattr(request, name)
+            if digest is not None and not _is_sha256(digest):
+                raise ApprovalInvalidError(f"agents_md_write {name} must be a lowercase 64-character SHA-256 digest")
+        if request.kind == "agents_md_write":
+            for name in ("before_sha256", "after_sha256"):
+                if getattr(request, name) is None:
+                    raise ApprovalInvalidError(f"agents_md_write needs {name} bound to the proposal")
+            if (
+                not isinstance(request.context_content, str)
+                or not request.context_content.strip()
+                or len(request.context_content) > 20_000
+            ):
+                raise ApprovalInvalidError("agents_md_write needs the context content it approves (max 20000 chars)")
         if not request.summary or not request.summary.strip():
             raise ApprovalInvalidError("the approval request needs a summary")
         if not isinstance(request.diff, str):
@@ -474,6 +500,26 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
     edits_data = payload.get("edits", ())
     if isinstance(edits_data, (str, bytes)) or not isinstance(edits_data, Sequence):
         raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed edits list")
+    path = payload.get("path")
+    if path is not None and not isinstance(path, str):
+        raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed path")
+    hashes = {}
+    for name in ("before_sha256", "after_sha256"):
+        digest = payload.get(name)
+        if digest is not None and not _is_sha256(digest):
+            raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed {name}")
+        hashes[name] = digest
+    context_content = payload.get("context_content")
+    if context_content is not None and (not isinstance(context_content, str) or len(context_content) > 20_000):
+        raise ApprovalInvalidError(f"approval {approval.id!r} has malformed context_content")
+    if kind == "agents_md_write":
+        if not isinstance(path, str) or not path.strip():
+            raise ApprovalInvalidError(f"approval {approval.id!r} has no agents_md_write path")
+        for name in ("before_sha256", "after_sha256"):
+            if not _is_sha256(hashes[name]):
+                raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed or missing {name}")
+        if not isinstance(context_content, str) or not context_content.strip():
+            raise ApprovalInvalidError(f"approval {approval.id!r} has no agents_md_write context content")
     return CodingApprovalRequest(
         run_id=approval.run_id,
         task_id=task_id,
@@ -482,4 +528,12 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
         diff=diff,
         edits=tuple(_edit_from_mapping(edit) for edit in edits_data),
         risk=risk,  # type: ignore[arg-type]
+        path=path,
+        before_sha256=hashes["before_sha256"],
+        after_sha256=hashes["after_sha256"],
+        context_content=context_content,
     )
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)

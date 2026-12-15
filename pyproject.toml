@@ -20,7 +20,7 @@ classifiers = [
 ]
 keywords = ["ai", "agents", "coding", "sandbox", "worktree", "sqlite"]
 dependencies = [
-    "orchid-ai>=1.14.0",
+    "orchid-ai>=1.15.0",
     "pydantic>=2,<3",
     "typer>=0.12,<1",
     "aiosqlite>=0.20,<1",
@@ -29,7 +29,16 @@ dependencies = [
 
 [project.optional-dependencies]
 docker = ["docker>=7,<8"]
+api = ["fastapi>=0.115,<1"]
+treesitter = [
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-go>=0.25,<0.26",
+    "tree-sitter-javascript>=0.25,<0.26",
+    "tree-sitter-rust>=0.24,<0.25",
+    "tree-sitter-typescript>=0.23,<0.24",
+]
 dev = [
+    "fastapi>=0.115,<1",
     "pytest>=8.0",
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0",
@@ -38,6 +47,9 @@ dev = [
 
 [project.entry-points."orchid_cli.commands"]
 coding = "orchid_coding.cli.app:app"
+
+[project.entry-points."orchid_api.routers"]
+coding = "orchid_coding.api:build_router"
 
 [project.urls]
 Homepage = "https://github.com/gadz82/orchid-coding"
@@ -52,6 +64,7 @@ line-length = 120
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # `integration` was already used by the sandbox tests; `e2e` keeps model and Docker
@@ -60,3 +73,24 @@ markers = [
     "integration: needs Docker or another external service",
     "e2e: needs ORCHID_BENCHMARK_MODEL (and Docker); measures the live edit-quality gate",
 ]
+
+# ── Semantic Release ─────────────────────────────────────────────
+
+[tool.semantic_release]
+version_toml = ["pyproject.toml:project.version"]
+branch = "main"
+commit_message = "chore(release): v{version} [skip ci]"
+build_command = "pip install build && python -m build"
+tag_format = "v{version}"
+
+[tool.semantic_release.publish]
+upload_to_vcs_release = true
+dist_glob_patterns = ["dist/*"]
+
+[tool.semantic_release.changelog]
+changelog_file = "CHANGELOG.md"
+
+[tool.semantic_release.commit_parser_options]
+allowed_tags = ["feat", "fix", "perf", "refactor", "docs", "style", "test", "build", "ci", "chore"]
+minor_tags = ["feat"]
+patch_tags = ["fix", "perf"]

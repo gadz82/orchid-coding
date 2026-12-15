@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -27,13 +28,31 @@ from typing import Any, ClassVar, Protocol, Self
 from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
-from .agents.roles import CodingRoles, resolve_roles
+from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
+from .compat.context_write import (
+    ContextWriteError,
+    ContextWriteProposal,
+    ContextWriteResult,
+    resolve_context_write_target,
+)
+from .compat.context_write import (
+    apply_context_write as _apply_context_write,
+)
+from .compat.context_write import (
+    plan_context_write as _plan_context_write,
+)
 from .config.loader import load_coding_config
-from .config.schema import CodingConfig
+from .config.schema import CodingConfig, PromotionConfig
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
+from .mcp.manager import CodingMcpManager
+from .memory.evaluator import MemoryPromotionEvaluator
+from .memory.gates import MemoryGate
+from .memory.proposal import PromotionProposal
+from .memory.service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
 from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
+from .rag.chunker import CodeRagIndex, build_code_rag
 from .report import ReportBuilder, RunReport
 from .run.orchestrator import CodingOrchestrator
 from .run.pause import (
@@ -45,6 +64,7 @@ from .run.session import (
     BudgetCounter,
     Clock,
     CodingRunResult,
+    FeedbackNotActiveError,
     NullBudgetCounter,
     OrchidCodingRun,
     RunContext,
@@ -54,9 +74,9 @@ from .run.session import (
     WorkspaceSnapshot,
 )
 from .run.task import CodingTaskSpec, RunTask, TaskOutcome
-from .sandbox.base import OrchidSandbox
+from .sandbox.base import OrchidSandbox, SandboxNotStartedError
 from .sandbox.docker import OrchidDockerSandbox
-from .store.base import CodingRun, OrchidCodingStore
+from .store.base import CodingDecision, CodingRun, OrchidCodingStore
 from .store.redacting import redacting_store
 from .store.sqlite import OrchidSQLiteCodingStore
 from .workspace.git import WorkspaceGit, WorkspaceInvalidError
@@ -80,6 +100,7 @@ EXIT_CODES: dict[str, int] = {
     "workspace_exists": 2,
     "workspace_invalid": 2,
     "async_unavailable": 2,
+    "facade_closed": 2,
     "workspace_lost": 3,
     "workspace_has_children": 3,
     "workspace_dirty": 3,
@@ -93,10 +114,15 @@ EXIT_CODES: dict[str, int] = {
     "approval_pending": 3,
     "approval_resume_unavailable": 3,
     "run_not_resumable": 3,
+    "feedback_not_active": 3,
     "invalid_run_state": 3,
     "host_tool_not_declared": 3,
     "host_tool_prefix_mismatch": 3,
     "host_tool_hash_mismatch": 3,
+    "mcp_stdio_refused": 3,
+    "memory_not_found": 5,
+    "memory_decision_invalid": 3,
+    "mcp_transport_invalid": 2,
     "command_not_allowed": 3,
     "deadline_exceeded": 4,
     "call_ceiling_reached": 4,
@@ -117,9 +143,11 @@ EXIT_CODES: dict[str, int] = {
     "sandbox_build_failed": 1,
     "sandbox_start_failed": 1,
     "sandbox_execution_failed": 1,
+    "feedback_invalid": 2,
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
+    "reviewer_not_independent": 2,
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
 }
@@ -186,6 +214,48 @@ class _NullExecutor:
         return None
 
 
+async def _dispose_best_effort(sandbox: OrchidSandbox) -> None:
+    try:
+        await sandbox.dispose()
+    except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+        pass
+
+
+class _CoordinatedSandbox(OrchidSandbox):
+    """Proxy that serializes sandbox disposal against in-flight MCP launches."""
+
+    def __init__(self, inner: OrchidSandbox, lock: asyncio.Lock) -> None:
+        self._inner = inner
+        self._lock = lock
+        self._disposed = False
+
+    async def start(self) -> None:
+        if self._disposed:
+            raise SandboxNotStartedError("the run sandbox was disposed")
+        await self._inner.start()
+
+    async def execute(self, argv, *, timeout: float | None = None):
+        return await self._inner.execute(argv, timeout=timeout)
+
+    async def read_text(self, path: str) -> str:
+        return await self._inner.read_text(path)
+
+    async def write_text(self, path: str, content: str) -> None:
+        await self._inner.write_text(path, content)
+
+    def stdio_command(self, argv, env):
+        if self._disposed:
+            raise SandboxNotStartedError("the run sandbox was disposed")
+        return self._inner.stdio_command(argv, env)
+
+    async def dispose(self) -> None:
+        async with self._lock:
+            if self._disposed:
+                return
+            self._disposed = True
+            await self._inner.dispose()
+
+
 class _GitWorkspacePort:
     """Adapt :class:`WorkspaceGit` to the run session's workspace port."""
 
@@ -248,6 +318,10 @@ class OrchidCodingAgent:
         quota_policy: QuotaPolicy | None = None,
         warnings: tuple[str, ...] = (),
         reports_dir: str | Path | None = None,
+        vector_reader: Any | None = None,
+        vector_writer: Any | None = None,
+        code_rag: CodeRagIndex | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -264,6 +338,17 @@ class OrchidCodingAgent:
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
+        self._closing = False
+        self._active_sessions: dict[str, OrchidCodingRun] = {}
+        self._live_sessions: set[str] = set()
+        self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
+        self._vector_reader = vector_reader
+        self._vector_writer = vector_writer
+        self._code_rag = code_rag
+        self._memory_evaluator = memory_evaluator
+        self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
+        self._run_sandboxes: dict[str, OrchidSandbox] = {}
+        self._mcp_locks: dict[str, asyncio.Lock] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -283,6 +368,10 @@ class OrchidCodingAgent:
         signal_emitter: SignalEmitter | None = None,
         home: str | Path | None = None,
         reports_dir: str | Path | None = None,
+        vector_reader: Any | None = None,
+        vector_writer: Any | None = None,
+        code_rag: CodeRagIndex | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -310,6 +399,8 @@ class OrchidCodingAgent:
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
         except CodingFacadeError:
             raise
+        except ReviewerIndependenceError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:
             raise CodingFacadeError("config_invalid", f"cannot load coding configuration: {exc}") from exc
         return cls(
@@ -322,6 +413,10 @@ class OrchidCodingAgent:
             quota_policy=policy,
             warnings=loaded.warnings,
             reports_dir=reports_dir,
+            vector_reader=vector_reader,
+            vector_writer=vector_writer,
+            code_rag=code_rag,
+            memory_evaluator=memory_evaluator,
         )
 
     @property
@@ -354,22 +449,48 @@ class OrchidCodingAgent:
     async def close(self) -> None:
         """Close the store this facade opened; run sandboxes are session-owned."""
 
-        if self._closed:
+        if self._closed or self._closing:
             return
-        self._closed = True
+        self._closing = True
         try:
-            await self._store.close()
-        except Exception as exc:
-            raise _facade_error(exc) from exc
+            closer = getattr(self._signal_emitter, "aclose", None)
+            if callable(closer):
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+                    pass
+            sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
+            for run_id, sandbox in sandboxes.items():
+                lock = self._mcp_locks.get(run_id)
+                if lock is None:
+                    await _dispose_best_effort(sandbox)
+                else:
+                    async with lock:
+                        await _dispose_best_effort(sandbox)
+            self._run_sandboxes.clear()
+            self._mcp_locks.clear()
+            try:
+                await self._store.close()
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+        finally:
+            self._closed = True
+            self._closing = False
 
     # ── Run entry points ──────────────────────────────────────────────────
 
-    async def run(self, spec: CodingTaskSpec) -> CodingRunResult:
+    async def run(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> CodingRunResult:
         """Execute one task synchronously in a new run."""
 
         await self._ensure_open()
         _require_spec(spec)
-        return await self._start_run(self._new_run_id(), spec, base_ref=None)
+        return await self._start_run(
+            self._new_run_id(),
+            spec,
+            base_ref=None,
+            tenant_key=tenant_key,
+            live_feedback=False,
+        )
 
     async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult:
         """The Bloom ``RunStarter``: start the run described by a trigger payload.
@@ -380,9 +501,85 @@ class OrchidCodingAgent:
 
         await self._ensure_open()
         spec, run_id, base_ref = _parse_coding_input(coding_input)
-        return await self._start_run(run_id or self._new_run_id(), spec, base_ref=base_ref)
+        tenant_key = coding_input.get("tenant_key")
+        return await self._start_run(
+            run_id or self._new_run_id(),
+            spec,
+            base_ref=base_ref,
+            tenant_key=str(tenant_key) if tenant_key else None,
+            live_feedback=True,
+        )
 
-    async def submit(self, spec: CodingTaskSpec) -> str:
+    def start_run_task(
+        self,
+        spec: CodingTaskSpec,
+        *,
+        tenant_key: str | None = None,
+    ) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        """Start a live-feedback run in the current loop and return its id/task."""
+
+        _require_spec(spec)
+        run_id = self._new_run_id()
+        self._live_sessions.add(run_id)
+        task = asyncio.create_task(
+            self._start_run(
+                run_id,
+                spec,
+                base_ref=None,
+                tenant_key=tenant_key,
+                live_feedback=True,
+            )
+        )
+        task.add_done_callback(lambda _task, rid=run_id: self._live_sessions.discard(rid))
+        return run_id, task
+
+    async def record_submission_failure(
+        self,
+        run_id: str,
+        coding_input: Mapping[str, Any],
+        detail: str,
+    ) -> None:
+        """Persist one pre-row async submission failure as a failed, tenant-owned run."""
+
+        await self._ensure_open(allow_closing=True)
+        if not isinstance(run_id, str) or not run_id.strip():
+            return
+        if await self._store.get_run(run_id) is not None:
+            return
+        now = self._now().isoformat()
+        goal = coding_input.get("goal")
+        tenant_key = coding_input.get("tenant_key")
+        base_ref = coding_input.get("base_ref") or self._config.workspace.base_ref
+        try:
+            await self._store.create_run(
+                CodingRun(
+                    id=run_id,
+                    goal=str(goal) if goal else "coding run",
+                    status="failed",
+                    workspace_path="",
+                    created_at=now,
+                    updated_at=now,
+                    base_ref=str(base_ref) if base_ref else None,
+                    tenant_key=str(tenant_key) if tenant_key else None,
+                    finished_at=now,
+                )
+            )
+        except Exception:
+            if await self._store.get_run(run_id) is not None:
+                return
+            raise
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                point="run_outcome",
+                provider="(session)",
+                outcome=json.dumps({"status": "failed", "detail": detail}, sort_keys=True),
+                created_at=now,
+            )
+        )
+
+    async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""
 
         _require_spec(spec)
@@ -403,10 +600,11 @@ class OrchidCodingAgent:
                 "target_paths": list(spec.target_paths),
                 "constraints": list(spec.constraints),
                 "base_ref": self._config.workspace.base_ref,
+                **({"tenant_key": tenant_key} if tenant_key else {}),
             },
             source="coding",
             occurred_at=self._now(),
-            tenant_key="default",
+            tenant_key=tenant_key or "default",
             dedupe_key=f"coding:{run_id}",
         )
         try:
@@ -494,6 +692,138 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
 
+    # ORCHID-MEM: 01a27563-c7ed-7959-b2cf-e63bf16acf90 — Typed live feedback: steer the active task, journal a decision, never start a second run.
+    async def send_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        decision_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> None:
+        """Deliver typed steering to the active task without starting a run.
+
+        In-process async runs receive the text directly on the live session. A
+        CLI or another process can reach a live run through the store: the
+        decision row is durable, the live session's poller picks it up at the
+        next role turn, and a fresh heartbeat plus an active run row are
+        required so a sync ``run()`` or a finished run refuses the call.
+        """
+
+        await self._ensure_open()
+        if not isinstance(text, str) or not text.strip():
+            raise CodingFacadeError("feedback_invalid", "feedback must be a non-empty string")
+        normalized = text.strip()
+        resolved_id = decision_id or (
+            _feedback_decision_id(run_id, idempotency_key) if idempotency_key is not None else uuid.uuid4().hex
+        )
+        if decision_id is not None or idempotency_key is not None:
+            decisions = await self._store.list_decisions(run_id)
+            if any(item.id == resolved_id for item in decisions):
+                return
+
+        if run_id in self._live_sessions:
+            session = self._active_sessions.get(run_id)
+            if session is None:
+                self._pending_feedback.setdefault(run_id, []).append((resolved_id, normalized))
+                task_id: str | None = None
+            else:
+                if not session.accepts_feedback:
+                    raise CodingFacadeError(
+                        "feedback_not_active",
+                        f"coding run {run_id!r} is not active; feedback was not delivered",
+                    )
+                task_id = session.active_task_id
+            await self._record_feedback(run_id, normalized, task_id=task_id, decision_id=resolved_id)
+            if session is not None:
+                try:
+                    session.send_feedback(normalized, decision_id=resolved_id)
+                except FeedbackNotActiveError as exc:
+                    raise CodingFacadeError("feedback_not_active", str(exc)) from exc
+            return
+
+        run = await self._store.get_run(run_id)
+        if run is None or run.status not in {"running", "planning"}:
+            raise CodingFacadeError(
+                "feedback_not_active",
+                f"coding run {run_id!r} has no active feedback channel; feedback was not delivered",
+            )
+        heartbeat = await self._store.latest_heartbeat(run_id)
+        if not _heartbeat_is_fresh(heartbeat, now=self._now()):
+            raise CodingFacadeError(
+                "feedback_not_active",
+                f"coding run {run_id!r} has no live feedback channel; feedback was not delivered",
+            )
+        task_id = await self._active_task_id_for(run_id)
+        await self._record_feedback(run_id, normalized, task_id=task_id, decision_id=resolved_id)
+
+    async def submit_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        idempotency_key: str | None = None,
+        tenant_key: str | None = None,
+    ) -> str:
+        """Emit a Bloom feedback signal for a live async run."""
+
+        await self._ensure_open()
+        if not isinstance(text, str) or not text.strip():
+            raise CodingFacadeError("feedback_invalid", "feedback must be a non-empty string")
+        if self._signal_emitter is None:
+            raise CodingFacadeError(
+                "async_unavailable",
+                "async feedback needs a signal emitter; pass signal_emitter=... to "
+                "OrchidCodingAgent.from_config_path or call send_feedback() directly",
+            )
+        key = idempotency_key or uuid.uuid4().hex
+        dedupe_key = f"coding-feedback:{run_id}:{key}"
+        envelope = _CodingSignalEnvelope(
+            type="coding.feedback.requested",
+            payload={
+                "run_id": run_id,
+                "text": text.strip(),
+                "idempotency_key": key,
+                **({"tenant_key": tenant_key} if tenant_key else {}),
+            },
+            source="coding",
+            occurred_at=self._now(),
+            tenant_key=tenant_key or "default",
+            dedupe_key=dedupe_key,
+        )
+        try:
+            await self._signal_emitter.emit(envelope)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        return dedupe_key
+
+    async def _record_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        task_id: str | None,
+        decision_id: str,
+    ) -> None:
+        await self._store.record_decision(
+            CodingDecision(
+                id=decision_id,
+                run_id=run_id,
+                task_id=task_id,
+                point="feedback",
+                provider="(human)",
+                outcome=text,
+                created_at=self._now().isoformat(),
+            )
+        )
+
+    async def _active_task_id_for(self, run_id: str) -> str | None:
+        tasks = await self._store.list_tasks(run_id)
+        for task in tasks:
+            if task.status in {"editing", "verifying"}:
+                return task.id
+        return None
+
     async def abort(self, run_id: str) -> None:
         """Best-effort cancellation; the branch and its commits are kept."""
 
@@ -505,9 +835,219 @@ class OrchidCodingAgent:
             raise _facade_error(exc) from exc
 
     async def proposals(self, run_id: str) -> list[Any]:
-        """Reserved for v1 memory promotion; v0 has no proposals."""
+        """Return memory rows visible to the run's tenant (empty for an unknown run)."""
 
-        return []
+        await self._ensure_open()
+        run = await self._store.get_run(run_id)
+        if run is None:
+            return []
+        tenant = run.tenant_key
+        items = await self._store.list_memory()
+        if tenant is None:
+            return [item for item in items if item.tenant_key is None or item.scope == "global"]
+        return [item for item in items if item.tenant_key == tenant or item.scope == "global"]
+
+    async def propose_memory(
+        self,
+        run_id: str,
+        proposal: PromotionProposal,
+        *,
+        evaluator: MemoryPromotionEvaluator | None = None,
+        timeout: float | None = None,
+    ) -> PromotionOutcome:
+        """Evaluate, gate, audit and persist one explicit memory proposal for a run."""
+
+        await self._ensure_open()
+        if not isinstance(proposal, PromotionProposal):
+            raise CodingFacadeError("promotion_invalid", "propose_memory needs a PromotionProposal")
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            promotion = self._config.memory.promotion if self._config.memory is not None else PromotionConfig()
+            service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion, clock=self._now),
+                evaluator=evaluator or self._memory_evaluator,
+                clock=self._now,
+            )
+            return await service.propose(
+                proposal,
+                run_id=run_id,
+                tenant_key=run.tenant_key,
+                timeout=timeout,
+            )
+        except CodingFacadeError:
+            raise
+        except MemoryDecisionError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def decide_memory(
+        self,
+        run_id: str,
+        memory_id: str,
+        *,
+        approve: bool,
+        feedback: str | None = None,
+    ) -> Any:
+        """Approve or reject one pending memory row visible to the run tenant."""
+
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            promotion = self._config.memory.promotion if self._config.memory is not None else PromotionConfig()
+            service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion, clock=self._now),
+                evaluator=self._memory_evaluator,
+                clock=self._now,
+            )
+            return await service.decide(
+                memory_id,
+                run_id=run_id,
+                tenant_key=run.tenant_key,
+                approve=approve,
+                feedback=feedback,
+            )
+        except CodingFacadeError:
+            raise
+        except MemoryDecisionError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def plan_context_write(self, run_id: str, path: str, content: str) -> ContextWriteProposal:
+        """Return a dry-run managed-block proposal for AGENTS.md or SKILL.md."""
+
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            return _plan_context_write(
+                Path(run.workspace_path),
+                path,
+                content,
+                run_id=run_id,
+                allow_skill_workspace_management=self._config.compat.allow_skill_workspace_management,
+            )
+        except CodingFacadeError:
+            raise
+        except ContextWriteError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def apply_context_write(
+        self,
+        run_id: str,
+        proposal: ContextWriteProposal,
+        approval_id: str,
+    ) -> ContextWriteResult:
+        """Apply a planned context write only when a matching high-risk approval exists."""
+
+        await self._ensure_open()
+        if not isinstance(proposal, ContextWriteProposal) or proposal.run_id != run_id:
+            raise CodingFacadeError(
+                "context_write_invalid",
+                "the context-write proposal must belong to the requested run",
+            )
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            run_root = Path(run.workspace_path).expanduser().resolve()
+            if Path(proposal.root).expanduser().resolve() != run_root:
+                raise CodingFacadeError(
+                    "context_write_out_of_scope",
+                    "the context-write proposal root does not match the run worktree",
+                )
+            target, relative = resolve_context_write_target(
+                run_root,
+                proposal.path,
+                allow_skill_workspace_management=self._config.compat.allow_skill_workspace_management,
+            )
+            if relative != proposal.path.replace("\\", "/") or target != (run_root / relative):
+                raise CodingFacadeError(
+                    "context_write_out_of_scope",
+                    "the context-write path must stay inside the run worktree",
+                )
+            approvals = await self._store.list_approvals(run_id)
+            approval = next((item for item in approvals if item.id == approval_id), None)
+            if approval is None:
+                raise CodingFacadeError("approval_not_found", f"approval {approval_id!r} was not found")
+            return await _apply_context_write(
+                proposal,
+                approval=approval,
+                store=self._store,
+                at=self._now().isoformat(),
+            )
+        except CodingFacadeError:
+            raise
+        except ContextWriteError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def start_mcp_server(self, run_id: str, name: str) -> Any:
+        """Start one declared stdio MCP server inside the run's coding sandbox."""
+
+        await self._ensure_open()
+        declared = next((server for server in self._config.mcp_servers if server.name == name), None)
+        if declared is None:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} is not declared in coding.mcp_servers",
+            )
+        if not declared.allow_stdio:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} requires allow_stdio=true",
+            )
+        lock = self._mcp_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            try:
+                run = await self._store.get_run(run_id)
+                if run is None:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+                workspace = await asyncio.to_thread(self._workspace.load, run)
+                workspace_root = workspace.root
+                sandbox = self._run_sandboxes.get(run_id)
+                if sandbox is None:
+                    sandbox = self._sandbox
+                owned_new = False
+                if sandbox is None:
+                    sandbox = self._mcp_sandboxes.get(run_id)
+                    if sandbox is None:
+                        sandbox = OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+                        self._mcp_sandboxes[run_id] = sandbox
+                        owned_new = True
+                manager = CodingMcpManager(
+                    self._config.mcp_servers,
+                    run_id=run_id,
+                    sandbox=sandbox,
+                    store=self._store,
+                    workspace_root=workspace_root,
+                    clock=self._clock,
+                )
+                try:
+                    return await manager.start(name)
+                except Exception:
+                    if owned_new and self._mcp_sandboxes.get(run_id) is sandbox:
+                        self._mcp_sandboxes.pop(run_id, None)
+                        try:
+                            await sandbox.dispose()
+                        except Exception:  # noqa: BLE001, S110 - preserve the launch failure
+                            pass
+                    raise
+            except CodingFacadeError:
+                raise
+            except Exception as exc:
+                raise _facade_error(exc) from exc
 
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
@@ -526,6 +1066,8 @@ class OrchidCodingAgent:
         spec: CodingTaskSpec,
         *,
         base_ref: str | None,
+        tenant_key: str | None = None,
+        live_feedback: bool = False,
     ) -> CodingRunResult:
         existing = await self._store.get_run(run_id)
         if existing is not None:
@@ -544,8 +1086,10 @@ class OrchidCodingAgent:
             keep_worktree=self._config.workspace.keep_worktree,
         )
         try:
-            sandbox = self._sandbox_for(workspace)
-            orchestrator = self._build_orchestrator(sandbox)
+            raw_sandbox = self._sandbox_for(workspace)
+            sandbox = self._register_run_sandbox(run_id, raw_sandbox)
+            dispose_lock = self._mcp_locks.get(run_id) if raw_sandbox is self._sandbox else None
+            orchestrator = self._build_orchestrator(sandbox, workspace.root, dispose_lock=dispose_lock)
             session = self._build_session(
                 run_id=run_id,
                 spec=spec,
@@ -554,6 +1098,8 @@ class OrchidCodingAgent:
                 planner=orchestrator,
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
+                tenant_key=tenant_key,
+                live_feedback=live_feedback,
             )
         except Exception as exc:
             try:
@@ -561,6 +1107,12 @@ class OrchidCodingAgent:
             except Exception:  # noqa: BLE001, S110 - the construction failure is the actionable one
                 pass
             raise _facade_error(exc) from exc
+        self._active_sessions[run_id] = session
+        if live_feedback:
+            self._live_sessions.add(run_id)
+            for pending_id, pending_text in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending_text, decision_id=pending_id)
+        result: CodingRunResult | None = None
         try:
             result = await session.start()
         except Exception as exc:
@@ -572,6 +1124,11 @@ class OrchidCodingAgent:
             except Exception:  # noqa: BLE001, S110 - the start failure is the actionable one
                 pass
             raise _facade_error(exc) from exc
+        finally:
+            self._active_sessions.pop(run_id, None)
+            self._live_sessions.discard(run_id)
+            self._run_sandboxes.pop(run_id, None)
+            self._mcp_locks.pop(run_id, None)
         return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
@@ -581,8 +1138,10 @@ class OrchidCodingAgent:
             if run is None:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
             workspace = await asyncio.to_thread(self._workspace.load, run)
-            sandbox = self._sandbox_for(workspace)
-            orchestrator = self._build_orchestrator(sandbox)
+            raw_sandbox = self._sandbox_for(workspace)
+            sandbox = self._register_run_sandbox(run_id, raw_sandbox)
+            dispose_lock = self._mcp_locks.get(run_id) if raw_sandbox is self._sandbox else None
+            orchestrator = self._build_orchestrator(sandbox, workspace.root, dispose_lock=dispose_lock)
             port = _GitWorkspacePort(
                 self._workspace,
                 keep_worktree=self._config.workspace.keep_worktree,
@@ -595,8 +1154,21 @@ class OrchidCodingAgent:
                 planner=None,
                 budget=self._budget_for(run_id),
                 config_hash=self._config_hash,
+                tenant_key=run.tenant_key,
+                live_feedback=True,
             )
-            result = await session.resume(workspace=workspace, feedback=feedback)
+            self._active_sessions[run_id] = session
+            self._live_sessions.add(run_id)
+            for pending_id, pending_text in self._pending_feedback.pop(run_id, []):
+                session.queue_feedback(pending_text, decision_id=pending_id)
+            result: CodingRunResult | None = None
+            try:
+                result = await session.resume(workspace=workspace, feedback=feedback)
+            finally:
+                self._active_sessions.pop(run_id, None)
+                self._live_sessions.discard(run_id)
+                self._run_sandboxes.pop(run_id, None)
+                self._mcp_locks.pop(run_id, None)
         except Exception as exc:
             raise _facade_error(exc) from exc
         return await self._write_report(result)
@@ -642,6 +1214,8 @@ class OrchidCodingAgent:
         planner: Any | None,
         budget: BudgetCounter,
         config_hash: str | None = None,
+        tenant_key: str | None = None,
+        live_feedback: bool = False,
     ) -> OrchidCodingRun:
         return OrchidCodingRun(
             run_id=run_id,
@@ -656,9 +1230,27 @@ class OrchidCodingAgent:
             deadline_minutes=self._config.limits.deadline_minutes,
             cancel_poll_seconds=float(self._config.runtime.cancel_poll_seconds),
             config_hash=config_hash,
+            tenant_key=tenant_key,
+            live_feedback=live_feedback,
         )
 
-    def _build_orchestrator(self, sandbox: OrchidSandbox) -> CodingOrchestrator:
+    def _build_orchestrator(
+        self,
+        sandbox: OrchidSandbox,
+        root: Path | None = None,
+        *,
+        dispose_lock: asyncio.Lock | None = None,
+    ) -> CodingOrchestrator:
+        code_rag = self._code_rag
+        if code_rag is None and root is not None and self._config.rag.enabled:
+            code_rag = build_code_rag(
+                self._config,
+                root=root,
+                reader=self._vector_reader,
+                writer=self._vector_writer,
+            )
+        elif not self._config.rag.enabled:
+            code_rag = None
         return CodingOrchestrator(
             roles=self._roles,
             model_factory=build_chat_model,
@@ -671,8 +1263,21 @@ class OrchidCodingAgent:
             clock=self._clock,
             context_config=self._config.context,
             target_config=self._config.target,
+            compat_config=self._config.compat,
+            review_config=self._config.review,
+            declared_tools={tool.name: tool for tool in self._config.host_tools},
+            promotion_config=(self._config.memory.promotion if self._config.memory is not None else None),
+            memory_evaluator=self._memory_evaluator,
+            code_rag=code_rag,
+            dispose_lock=dispose_lock,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
+
+    def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:
+        lock = self._mcp_locks.setdefault(run_id, asyncio.Lock())
+        managed = sandbox if sandbox is self._sandbox else _CoordinatedSandbox(sandbox, lock)
+        self._run_sandboxes[run_id] = managed
+        return managed
 
     def _sandbox_for(self, workspace: OrchidWorkspace) -> OrchidSandbox:
         if self._sandbox is not None:
@@ -709,9 +1314,9 @@ class OrchidCodingAgent:
         now = self._clock.now()
         return now if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
-    async def _ensure_open(self) -> None:
-        if self._closed:
-            raise CodingFacadeError("internal_error", "the coding facade is closed")
+    async def _ensure_open(self, *, allow_closing: bool = False) -> None:
+        if self._closed or (self._closing and not allow_closing):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
         if self._opened:
             return
         try:
@@ -776,3 +1381,20 @@ def _facade_error(exc: Exception) -> CodingFacadeError:
     if not isinstance(code, str) or not code.strip():
         code = "internal_error"
     return CodingFacadeError(code, str(exc))
+
+
+def _feedback_decision_id(run_id: str, idempotency_key: str) -> str:
+    digest = hashlib.sha256(f"{run_id}:{idempotency_key}".encode()).hexdigest()[:32]
+    return f"feedback-{digest}"
+
+
+def _heartbeat_is_fresh(heartbeat: Any, *, now: datetime, stale_seconds: int = 30) -> bool:
+    if heartbeat is None:
+        return False
+    try:
+        beat = datetime.fromisoformat(heartbeat.beat_at)
+    except (TypeError, ValueError):
+        return False
+    if beat.tzinfo is None:
+        beat = beat.replace(tzinfo=UTC)
+    return (now - beat.astimezone(UTC)).total_seconds() <= stale_seconds

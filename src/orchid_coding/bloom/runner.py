@@ -13,6 +13,8 @@ approval, then marks the approval as announced so a second sweep is a no-op.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -21,7 +23,7 @@ from typing import Any, Protocol
 from orchid_ai.events.bootstrap import OrchidJobRunner
 from orchid_ai.events.processors.asyncio_pool import JobRun, JobStatus
 
-from ..run.session import CodingRunResult
+from ..run.session import CodingRunResult, FeedbackInvalidError, FeedbackNotActiveError
 from ..store.base import (
     CodingApproval,
     CodingDecision,
@@ -54,6 +56,8 @@ class RunStarter(Protocol):
     async def start(self, coding_input: Mapping[str, Any]) -> CodingRunResult: ...
 
     async def resume(self, run_id: str, *, feedback: str | None = None) -> CodingRunResult: ...
+
+    async def send_feedback(self, run_id: str, text: str, *, decision_id: str | None = None) -> None: ...
 
 
 class ResumeEmitter(Protocol):
@@ -119,6 +123,81 @@ class CodingJobRunner(OrchidJobRunner):
             raise
         except Exception as exc:  # noqa: BLE001 - the runner contract reports failures on the run
             self._fail(run, f"{type(exc).__name__}: {exc}")
+
+    async def send_feedback(
+        self,
+        run_id: str,
+        text: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> None:
+        """Deliver a Bloom feedback signal to an active run; never starts a run."""
+
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackInvalidError("feedback must be a non-empty string")
+        coding_run = await self._store.get_run(run_id)
+        if coding_run is None or coding_run.status not in _ACTIVE_STATUSES:
+            raise FeedbackNotActiveError(f"coding run {run_id!r} is not active; feedback was not delivered")
+        decision_id = (
+            _feedback_decision_id(run_id, idempotency_key) if idempotency_key is not None else uuid.uuid4().hex
+        )
+        if idempotency_key is not None:
+            existing = await self._store.list_decisions(run_id)
+            if any(item.id == decision_id for item in existing):
+                return
+        sender = getattr(self._starter, "send_feedback", None)
+        if not callable(sender):
+            raise RunnerError("the coding run starter does not support live feedback")
+        if _accepts_keyword(sender, "decision_id"):
+            await sender(run_id, text.strip(), decision_id=decision_id)
+            return
+        await sender(run_id, text.strip())
+        await self._record_feedback(run_id, text.strip(), decision_id=decision_id)
+
+    async def handle_feedback_signal(self, signal: Any, *, auth: Any = None) -> str:
+        """Process one ``coding.feedback.requested`` signal idempotently."""
+
+        signal_type = getattr(signal, "type", None)
+        if signal_type not in {"coding.feedback.requested", "coding.feedback"}:
+            raise RunnerError(f"not a coding feedback signal: {signal_type!r}")
+        payload = getattr(signal, "payload", None)
+        if not isinstance(payload, Mapping):
+            raise RunnerError("the coding feedback signal payload must be a mapping")
+        run_id = payload.get("run_id")
+        text = payload.get("text")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise RunnerError("the coding feedback signal needs a non-empty run_id")
+        if not isinstance(text, str) or not text.strip():
+            raise FeedbackInvalidError("the coding feedback signal needs non-empty text")
+        key = payload.get("idempotency_key")
+        if not isinstance(key, str) or not key.strip():
+            key = getattr(signal, "dedupe_key", None)
+        if not isinstance(key, str) or not key.strip():
+            key = hashlib.sha256(f"{run_id}:{text.strip()}".encode()).hexdigest()
+        decision_id = _feedback_decision_id(run_id, key)
+        existing = await self._store.list_decisions(run_id)
+        if any(item.id == decision_id for item in existing):
+            return "duplicate"
+        await self.send_feedback(run_id, text, idempotency_key=key)
+        return "delivered"
+
+    async def _record_feedback(self, run_id: str, text: str, *, decision_id: str) -> None:
+        tasks = await self._store.list_tasks(run_id)
+        task_id = next(
+            (task.id for task in tasks if task.status in {"editing", "verifying"}),
+            None,
+        )
+        await self._store.record_decision(
+            CodingDecision(
+                id=decision_id,
+                run_id=run_id,
+                task_id=task_id,
+                point="feedback",
+                provider="(human)",
+                outcome=text,
+                created_at=_iso(_now(self._clock)),
+            )
+        )
 
     async def _start(self, run: JobRun, coding_input: Mapping[str, Any]) -> None:
         result = await self._starter.start(dict(coding_input))
@@ -235,3 +314,16 @@ class CodingJobRunner(OrchidJobRunner):
             await self._store.mark_resume_requested(approval.id, at=_iso(_now(self._clock)))
             emitted += 1
         return emitted
+
+
+def _feedback_decision_id(run_id: str, idempotency_key: str) -> str:
+    digest = hashlib.sha256(f"{run_id}:{idempotency_key}".encode()).hexdigest()[:32]
+    return f"feedback-{digest}"
+
+
+def _accepts_keyword(callable_: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(callable_).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters

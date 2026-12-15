@@ -14,7 +14,7 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import aiosqlite
 
@@ -25,8 +25,10 @@ from .base import (
     CodingEdit,
     CodingHeartbeat,
     CodingJobBinding,
+    CodingMemory,
     CodingRun,
     CodingSession,
+    CodingSkillActivation,
     CodingSymbolCache,
     CodingTask,
     CodingUsage,
@@ -54,6 +56,7 @@ _RUN_COLUMNS = {
     "head_sha",
     "branch",
     "config_hash",
+    "tenant_key",
     "report_path",
     "started_at",
     "finished_at",
@@ -117,6 +120,13 @@ def _load_json(value: str | None, default: Any) -> Any:
     return json.loads(value)
 
 
+def _row_optional(row: Any, name: str) -> Any:
+    try:
+        return row[name]
+    except (IndexError, KeyError):
+        return None
+
+
 def _run_from_row(row: Any) -> CodingRun:
     return CodingRun(
         id=row["id"],
@@ -128,6 +138,7 @@ def _run_from_row(row: Any) -> CodingRun:
         head_sha=row["head_sha"],
         branch=row["branch"],
         config_hash=row["config_hash"],
+        tenant_key=_row_optional(row, "tenant_key"),
         report_path=row["report_path"],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
@@ -221,6 +232,48 @@ def _symbol_cache_from_row(row: Any) -> CodingSymbolCache:
         sha256=row["sha256"],
         symbols=payload if isinstance(payload, Mapping) else {"value": payload},
         updated_at=row["updated_at"],
+    )
+
+
+def _memory_from_row(row: Any) -> CodingMemory:
+    try:
+        evidence = _load_json(row["evidence_json"], [])
+    except (IndexError, KeyError):
+        evidence = []
+    try:
+        provenance = _load_json(row["provenance_json"], [])
+    except (IndexError, KeyError):
+        provenance = []
+    return CodingMemory(
+        id=row["id"],
+        scope=row["scope"] or "run",
+        statement=row["statement"] or row["content"] or "",
+        created_at=row["created_at"],
+        kind=row["kind"],
+        source_scope=row["source_scope"],
+        proposed_scope=row["proposed_scope"],
+        confidence=row["confidence"],
+        evidence=tuple(item for item in evidence if isinstance(item, Mapping)),
+        provenance=tuple(str(item) for item in provenance),
+        status=row["status"] or "active",
+        expires_at=row["expires_at"],
+        promoted_at=row["promoted_at"],
+        updated_at=row["updated_at"] or row["created_at"],
+        tenant_key=_row_optional(row, "tenant_key"),
+    )
+
+
+def _skill_activation_from_row(row: Any) -> CodingSkillActivation:
+    return CodingSkillActivation(
+        id=row["id"],
+        run_id=row["run_id"] or "",
+        task_id=row["task_id"],
+        skill=row["skill"],
+        source_path=row["source_path"],
+        body_sha256=row["body_sha256"],
+        outcome=row["outcome"],
+        skipped_commands=tuple(_load_json(row["skipped_commands_json"], [])),
+        activated_at=row["activated_at"],
     )
 
 
@@ -434,9 +487,9 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             """
             INSERT INTO coding_runs (
                 id, goal, status, workspace_path, base_ref, base_sha, head_sha,
-                branch, config_hash, report_path, started_at, finished_at,
+                branch, config_hash, tenant_key, report_path, started_at, finished_at,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run.id,
@@ -448,6 +501,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 run.head_sha,
                 run.branch,
                 run.config_hash,
+                run.tenant_key,
                 run.report_path,
                 run.started_at,
                 run.finished_at,
@@ -788,6 +842,147 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             (run_id,),
         )
         return [_manifest_from_row(row) for row in rows]
+
+    # ── Memory promotion ─────────────────────────────────────────────────
+
+    _MEMORY_FIELDS: ClassVar[set[str]] = {
+        "kind",
+        "statement",
+        "source_scope",
+        "proposed_scope",
+        "confidence",
+        "evidence",
+        "provenance",
+        "status",
+        "expires_at",
+        "promoted_at",
+        "tenant_key",
+    }
+
+    async def record_memory(self, item: CodingMemory) -> CodingMemory:
+        if not item.statement.strip():
+            raise ValueError("memory statement must be non-empty")
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT OR REPLACE INTO coding_memory (
+                id, scope, content, statement, kind, source_scope, proposed_scope,
+                confidence, evidence_json, provenance_json, status, expires_at,
+                promoted_at, created_at, updated_at, tenant_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item.id,
+                item.scope,
+                item.statement,
+                item.statement,
+                item.kind,
+                item.source_scope,
+                item.proposed_scope,
+                item.confidence,
+                _dump_json([dict(entry) for entry in item.evidence]),
+                _dump_json(list(item.provenance)),
+                item.status,
+                item.expires_at,
+                item.promoted_at,
+                item.created_at,
+                item.updated_at or item.created_at,
+                item.tenant_key,
+            ),
+        )
+        await connection.commit()
+        return item
+
+    async def get_memory(self, memory_id: str) -> CodingMemory | None:
+        row = await self._fetchone("SELECT * FROM coding_memory WHERE id = ?", (memory_id,))
+        return _memory_from_row(row) if row is not None else None
+
+    async def list_memory(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        tenant_key: str | None = None,
+    ) -> list[CodingMemory]:
+        sql = "SELECT * FROM coding_memory"
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if scope is not None:
+            clauses.append("scope = ?")
+            parameters.append(scope)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        if tenant_key is not None:
+            clauses.append("tenant_key = ?")
+            parameters.append(tenant_key)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at ASC, rowid ASC"
+        return [_memory_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    async def update_memory(self, memory_id: str, *, at: str, **changes: Any) -> CodingMemory:
+        self._reject_unknown(changes, self._MEMORY_FIELDS, "coding_memory")
+        assignments = ["updated_at = ?"]
+        parameters: list[Any] = [at]
+        for column, value in changes.items():
+            if column == "statement":
+                assignments.extend(["statement = ?", "content = ?"])
+                parameters.extend([value, value])
+            elif column == "evidence":
+                assignments.append("evidence_json = ?")
+                parameters.append(_dump_json([dict(entry) for entry in value]))
+            elif column == "provenance":
+                assignments.append("provenance_json = ?")
+                parameters.append(_dump_json(list(value)))
+            else:
+                assignments.append(f"{column} = ?")
+                parameters.append(value)
+        parameters.append(memory_id)
+        cursor = await self._conn().execute(
+            f"UPDATE coding_memory SET {', '.join(assignments)} WHERE id = ?",
+            tuple(parameters),
+        )
+        await self._conn().commit()
+        if cursor.rowcount == 0:
+            raise KeyError(f"coding memory not found: {memory_id}")
+        row = await self._fetchone("SELECT * FROM coding_memory WHERE id = ?", (memory_id,))
+        return _memory_from_row(row)
+
+    # ── Skill activations ────────────────────────────────────────────────
+
+    async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
+        if not activation.skill.strip():
+            raise ValueError("skill name must be non-empty")
+        connection = self._conn()
+        await connection.execute(
+            """
+            INSERT INTO coding_skill_activations (
+                id, run_id, task_id, skill, source_path, body_sha256,
+                outcome, skipped_commands_json, activated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                activation.id,
+                activation.run_id,
+                activation.task_id,
+                activation.skill,
+                activation.source_path,
+                activation.body_sha256,
+                activation.outcome,
+                _dump_json(list(activation.skipped_commands)),
+                activation.activated_at,
+            ),
+        )
+        await connection.commit()
+        return activation
+
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        rows = await self._fetchall(
+            "SELECT * FROM coding_skill_activations WHERE run_id = ? ORDER BY activated_at ASC, rowid ASC",
+            (run_id,),
+        )
+        return [_skill_activation_from_row(row) for row in rows]
 
     # ── Symbol cache ─────────────────────────────────────────────────────
 

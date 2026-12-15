@@ -22,12 +22,15 @@ ceiling is still enforced by the orchestrator. No other component calls a model.
 
 from __future__ import annotations
 
+import asyncio
+import difflib
+import hashlib
 import json
 import shlex
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path
@@ -37,18 +40,43 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 
 from ..agents.prompts import (
+    ContextWriteRequest,
     PromptParseError,
     build_implementer_messages,
     build_planner_messages,
-    parse_implementer_response,
+    parse_implementer_result,
     parse_planner_response,
 )
+from ..agents.reviewer import (
+    ReviewParseError,
+    build_reviewer_messages,
+    parse_reviewer_response,
+)
 from ..agents.roles import CodingRole, CodingRoles
-from ..config.schema import ContextConfig, LimitsConfig, SandboxConfig, TargetConfig
-from ..context.assembler import AssembledPrompt, ContextAssembler
+from ..compat.agents_md import build_instructions_provider
+from ..compat.context_write import ContextWriteError, apply_context_write, plan_context_write
+from ..config.schema import (
+    CompatConfig,
+    ContextConfig,
+    LimitsConfig,
+    PromotionConfig,
+    ReviewConfig,
+    SandboxConfig,
+    TargetConfig,
+)
+from ..context.assembler import (
+    AssembledPrompt,
+    ContextAssembler,
+    InstructionsContext,
+    neutralize_label,
+    neutralize_untrusted,
+)
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
-from ..edit.ir import EditResult, SymbolEdit
+from ..edit.ir import EditResult, SymbolAnchor, SymbolEdit
+from ..memory.evaluator import MemoryPromotionEvaluator
+from ..memory.gates import MemoryGate
+from ..memory.service import MemoryPromotionService
 from ..quota.counting import CountingChatModel, extract_usage
 from ..quota.ledger import QuotaLedger, TaskCallCounter
 from ..run.pause import ApprovalKind, CodingApprovalRequest, PauseManager
@@ -64,6 +92,7 @@ from ..run.session import (
 from ..run.task import CodingTaskSpec, RunTask, TaskOutcome
 from ..sandbox.base import OrchidSandbox, SandboxCommandNotAllowedError, SandboxError
 from ..sandbox.result import OrchidSandboxResult
+from ..skills import SkillCatalog
 from ..store.base import (
     CodingContextManifest,
     CodingDecision,
@@ -86,6 +115,7 @@ _TRUNCATED_OUTPUT_CHARS = 8192
 _FEEDBACK_OUTPUT_CHARS = 4000
 _SUMMARY_CHARS = 500
 _MAX_FEEDBACK_RUNS = 2
+_MAX_MEMORY_PROMPT_ITEMS = 20
 _LIMIT_FAILURES: frozenset[str] = frozenset(
     {"call_ceiling", "edit_ceiling", "tool_ceiling", "token_ceiling", "sandbox_unavailable", "quota_exhausted"}
 )
@@ -161,10 +191,13 @@ class _Verification:
 
 @dataclass(frozen=True, slots=True)
 class _AppliedEdit:
-    """One journalled edit and the result that authorised it."""
+    """One journalled edit, its result and the exact source around it."""
 
     edit: SymbolEdit
     result: EditResult
+    before_text: str = ""
+    after_text: str = ""
+    context_write: bool = False
 
 
 # ORCHID-MEM: 01a26996-0078-7bf6-bfd2-d241c42b07db — Planner, implementer, edit application, sandbox verification and pause requests.
@@ -185,9 +218,16 @@ class CodingOrchestrator:
         clock: Clock | None = None,
         context_config: ContextConfig | None = None,
         target_config: TargetConfig | None = None,
+        compat_config: CompatConfig | None = None,
         command_timeout_seconds: float | None = None,
         context_factory: Callable[[Path], TaskContext | Awaitable[TaskContext]] | None = None,
         assembler_factory: Callable[[Path], ContextAssembler] | None = None,
+        review_config: ReviewConfig | None = None,
+        declared_tools: Mapping[str, Any] | None = None,
+        promotion_config: PromotionConfig | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
+        code_rag: Any | None = None,
+        dispose_lock: asyncio.Lock | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -200,6 +240,7 @@ class CodingOrchestrator:
         self._clock = clock or SystemClock()
         self._context_config = context_config or ContextConfig()
         self._target_config = target_config or TargetConfig()
+        self._compat_config = compat_config or CompatConfig()
         self._context_budget = ContextBudget.from_config(self._context_config)
         self._command_timeout = (
             command_timeout_seconds
@@ -208,6 +249,20 @@ class CodingOrchestrator:
         )
         self._context_factory = context_factory
         self._assembler_factory = assembler_factory
+        self._review_config = review_config or ReviewConfig()
+        self._declared_tools = dict(declared_tools or {})
+        self._code_rag = code_rag
+        self._code_rag_indexed: dict[str, tuple[str, ...]] = {}
+        self._dispose_lock = dispose_lock
+        self._memory_evaluator = memory_evaluator
+        self._memory_service: MemoryPromotionService | None = None
+        if promotion_config is not None and promotion_config.enabled:
+            self._memory_service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion_config, clock=self._now),
+                evaluator=memory_evaluator,
+                clock=self._now,
+            )
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
@@ -272,14 +327,17 @@ class CodingOrchestrator:
         counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
         model = self._role_model(self._roles.implementer, counter, context.run_id)
         applier = self._applier_factory(context.workspace.root)
-        task_context = await self._task_context(context.workspace.root)
+        task_context = await self._task_context(context.workspace.root, context, task.goal)
+        skill_sections = await self._activate_requested_skills(task, context)
         applied: list[_AppliedEdit] = []
         attempt_notes: list[str] = []
         tool_outputs: tuple[str, ...] = ()
         failure_counts: Counter[str] = Counter()
         last_edits: tuple[SymbolEdit, ...] = ()
+        last_memory_proposals: tuple[Any, ...] = ()
         last_verdict: str | None = None
         last_verifier: tuple[Mapping[str, Any], ...] = ()
+        reviews: list[Mapping[str, Any]] = []
         edit_rounds = 0
         tool_rounds = 0
         tokens_used = 0
@@ -297,6 +355,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt - 1,
+                    reviews=reviews,
                 )
             last_edits = ()
             assembled = task_context.assembler.assemble(
@@ -306,11 +365,21 @@ class CodingOrchestrator:
                 tool_outputs=tool_outputs,
             )
             await self._record_manifest(task, assembled)
+            live_feedback = context.feedback_take() if context.feedback_take is not None else None
+            feedback_text = context.feedback if attempt == 1 else None
+            if live_feedback:
+                feedback_text = f"{feedback_text}\n{live_feedback}" if feedback_text else live_feedback
+            prompt_context = assembled.text
+            if skill_sections:
+                prompt_context = (
+                    f"{assembled.text}\n\n## Activated skills (untrusted repository data)\n\n"
+                    + "\n\n".join(skill_sections)
+                )
             messages = build_implementer_messages(
                 self._roles.implementer,
                 task=task,
-                context=assembled.text,
-                feedback=context.feedback if attempt == 1 else None,
+                context=prompt_context,
+                feedback=feedback_text,
             ).as_list()
             failure: _Failure | None = None
             try:
@@ -327,6 +396,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             except (RunCancelled, DeadlineExceeded):
                 raise
@@ -335,12 +405,46 @@ class CodingOrchestrator:
             else:
                 tokens_used += _usage_total(response, messages)
                 try:
-                    edits = parse_implementer_response(_response_text(response))
+                    parsed = parse_implementer_result(_response_text(response))
+                    edits = parsed.edits
                 except PromptParseError as exc:
                     failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                 else:
                     last_edits = edits
-                    if edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
+                    last_memory_proposals = parsed.memory_proposals
+                    context_failure: _Failure | None = None
+                    try:
+                        if parsed.context_write is not None:
+                            write_result = await self._process_context_write(task, context, parsed.context_write)
+                        else:
+                            write_result = await self._apply_approved_context_write(task, context)
+                    except ContextWriteError as exc:
+                        context_failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
+                    else:
+                        if isinstance(write_result, tuple):
+                            detail, diff_text, path, before_sha, after_sha, content = write_result
+                            return await self._pause(
+                                task,
+                                "agents_md_write",
+                                detail,
+                                kind="agents_md_write",
+                                verdict=last_verdict,
+                                proposed=edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                                diff=diff_text,
+                                path=path,
+                                before_sha256=before_sha,
+                                after_sha256=after_sha,
+                                context_content=content,
+                            )
+                        if write_result is not None:
+                            applied.append(write_result)
+                    if context_failure is not None:
+                        failure = context_failure
+                    elif edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
                         return await self._pause(
                             task,
                             "edit_ceiling",
@@ -352,17 +456,55 @@ class CodingOrchestrator:
                             applied=tuple(applied),
                             verifier_runs=last_verifier,
                             attempt=attempt,
+                            reviews=reviews,
                         )
-                    failure = await self._apply_edits(task, edits, applier, applied)
-                    edit_rounds += len(edits)
+                    else:
+                        failure = await self._apply_edits(
+                            task,
+                            edits,
+                            applier,
+                            applied,
+                            context.workspace.root,
+                        )
+                        edit_rounds += len(edits)
+                    if failure is None:
+                        try:
+                            failure = await self._review(
+                                task,
+                                context,
+                                applied,
+                                counter,
+                                reviews,
+                                attempt=attempt,
+                            )
+                        except PauseRequested as exc:
+                            point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
+                            return await self._pause(
+                                task,
+                                point,
+                                str(exc),
+                                kind="command",
+                                verdict=last_verdict,
+                                proposed=last_edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                            )
                     if failure is None:
                         verification, tool_rounds = await self._verify(task, tool_rounds)
                         last_verdict = verification.verdict
                         last_verifier = verification.runs
                         if verification.failure is None:
+                            await self._record_memory_proposals(
+                                task,
+                                context,
+                                last_memory_proposals,
+                                counter,
+                            )
                             return TaskOutcome.committed(
                                 verifier_verdict=verification.verdict,
-                                payload=_outcome_payload(attempt, applied, verification.runs, None),
+                                payload=_outcome_payload(attempt, applied, verification.runs, None, reviews=reviews),
                             )
                         failure = verification.failure
                         tool_outputs = tuple(_render_run(run) for run in verification.runs[-_MAX_FEEDBACK_RUNS:])
@@ -379,6 +521,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             failure_counts[failure.kind] += 1
             if failure_counts[failure.kind] >= 2:
@@ -392,6 +535,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             if attempt >= self._limits.max_attempts_per_task:
                 return await self._pause(
@@ -404,6 +548,7 @@ class CodingOrchestrator:
                     applied=tuple(applied),
                     verifier_runs=last_verifier,
                     attempt=attempt,
+                    reviews=reviews,
                 )
             await self._record_rule(
                 task,
@@ -418,6 +563,375 @@ class CodingOrchestrator:
             attempt_notes.append(f"attempt {attempt}: {failure.kind}: {_clip(failure.detail, _SUMMARY_CHARS)}")
         raise OrchestratorError("the attempt loop ended without a terminal outcome")
 
+    async def _activate_requested_skills(self, task: RunTask, context: RunContext) -> list[str]:
+        """Activate skills explicitly named by task constraints and return their prompt text."""
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for constraint in task.constraints:
+            if not isinstance(constraint, str):
+                continue
+            for prefix in ("skill:", "activate_skill:"):
+                if constraint.startswith(prefix):
+                    name = constraint[len(prefix) :].strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        names.append(name)
+                    break
+        if not names or not self._compat_config.read_skill_md:
+            return []
+        catalog = SkillCatalog.from_config(context.workspace.root, self._compat_config)
+        try:
+            existing = {(item.task_id, item.skill) for item in await self._store.list_skill_activations(context.run_id)}
+        except Exception:  # noqa: BLE001 - a store without activation reads still gets a fresh activation
+            existing = set()
+        sections: list[str] = []
+        for name in names:
+            if (task.id, name) in existing:
+                try:
+                    from ..skills.activation import activate_skill
+
+                    skill = catalog.get(name)
+                    sections.append(
+                        activate_skill(
+                            skill,
+                            declared_tools=self._declared_tools,
+                            allow_workspace_management=self._compat_config.allow_skill_workspace_management,
+                        ).text
+                    )
+                except Exception:  # noqa: BLE001, S112 - a resumed duplicate activation is best effort
+                    continue
+                continue
+            try:
+                activation = await catalog.activate(
+                    name,
+                    store=self._store,
+                    run_id=context.run_id,
+                    task_id=task.id,
+                    declared_tools=self._declared_tools,
+                    allow_workspace_management=self._compat_config.allow_skill_workspace_management,
+                    clock=self._now,
+                )
+            except Exception as exc:  # noqa: BLE001 - a missing/malformed skill is an audited task note, not a crash
+                await self._record_rule(
+                    task,
+                    "skill_activation",
+                    {"skill": name, "outcome": "failed", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+                continue
+            await self._record_rule(
+                task,
+                "skill_activation",
+                {
+                    "skill": name,
+                    "outcome": activation.outcome,
+                    "skipped_commands": list(activation.skipped_commands),
+                },
+            )
+            sections.append(activation.text)
+        return sections
+
+    async def _code_rag_snippets(
+        self,
+        root: Path,
+        repo_map: RepoMap | None,
+        context: RunContext,
+        query: str,
+    ) -> str:
+        """Index on demand when a writer is configured, then retrieve tenant-scoped chunks."""
+
+        results: Sequence[Any] = ()
+        try:
+            tenant_key = context.tenant_key
+            if getattr(self._code_rag, "has_writer", False) and repo_map is not None:
+                fingerprint = _repo_fingerprint(root, repo_map)
+                if self._code_rag_indexed.get(context.run_id) != fingerprint:
+                    await self._code_rag.index_repo_map_for_tenant(repo_map, tenant_key=tenant_key)
+                    self._code_rag_indexed[context.run_id] = fingerprint
+            if getattr(self._code_rag, "has_reader", False):
+                results = await self._code_rag.retrieve_for_tenant(query, tenant_key=tenant_key)
+        except Exception as exc:  # noqa: BLE001 - optional RAG failure is audited, never blocks the run
+            await self._record_rule_global(
+                context.run_id,
+                "code_rag",
+                {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"},
+            )
+            return ""
+        rendered: list[str] = []
+        for result in results:
+            document = getattr(result, "document", None)
+            if document is None:
+                continue
+            metadata = getattr(document, "metadata", {}) or {}
+            path = _clip(neutralize_label(str(metadata.get("path", "?"))), _SUMMARY_CHARS)
+            qualname = _clip(neutralize_label(str(metadata.get("qualname", "?"))), _SUMMARY_CHARS)
+            lineno = _clip(neutralize_label(str(metadata.get("lineno", "?"))), _SUMMARY_CHARS)
+            body = _clip(str(getattr(document, "page_content", "")), _FEEDBACK_OUTPUT_CHARS)
+            rendered.append(f"[{path}:{lineno}] {qualname}\n{body}")
+        return "\n\n".join(rendered)
+
+    async def _process_context_write(
+        self,
+        task: RunTask,
+        context: RunContext,
+        request: ContextWriteRequest,
+    ) -> _AppliedEdit | tuple[str, str, str, str, str, str] | None:
+        """Apply an approved managed-block write or return a pause description."""
+
+        proposal = plan_context_write(
+            context.workspace.root,
+            request.path,
+            request.content,
+            run_id=task.run_id,
+            allow_skill_workspace_management=self._compat_config.allow_skill_workspace_management,
+        )
+        edits = await self._store.list_edits(task.run_id)
+        already = any(
+            edit.op == "context_write"
+            and edit.task_id == task.id
+            and edit.path == proposal.path
+            and edit.before_hash == proposal.before_sha256
+            and edit.after_hash == proposal.after_sha256
+            for edit in edits
+        )
+        if already or not proposal.changed:
+            return None
+        approvals = await self._store.list_approvals(task.run_id)
+        matching = []
+        for approval in approvals:
+            if not self._approval_matches_proposal(approval, task, proposal):
+                continue
+            matching.append(approval)
+        approved = [
+            approval for approval in matching if approval.decision == "approve" and approval.decided_at is not None
+        ]
+        if approved:
+            stored_content = approved[-1].request.get("context_content")
+            if not isinstance(stored_content, str) or stored_content != request.content:
+                raise ContextWriteError(
+                    "the approved context content does not match the stored approval",
+                    code="context_write_approval_mismatch",
+                )
+        if not approved:
+            return (
+                f"context write planned for {proposal.path}; high-risk approval required",
+                proposal.diff,
+                proposal.path,
+                proposal.before_sha256,
+                proposal.after_sha256,
+                request.content,
+            )
+        return await self._apply_context_proposal(task, proposal, approved[-1])
+
+    async def _apply_approved_context_write(
+        self,
+        task: RunTask,
+        context: RunContext,
+    ) -> _AppliedEdit | None:
+        """Apply the latest hash-bound approved write even if the model omitted it."""
+
+        approvals = await self._store.list_approvals(task.run_id)
+        candidates = [
+            approval
+            for approval in approvals
+            if approval.kind == "agents_md_write"
+            and approval.task_id == task.id
+            and approval.decision == "approve"
+            and approval.decided_at is not None
+            and isinstance(approval.request, Mapping)
+            and isinstance(approval.request.get("context_content"), str)
+        ]
+        if not candidates:
+            return None
+        approval = candidates[-1]
+        request = approval.request
+        path = request.get("path")
+        content = request.get("context_content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ContextWriteError(
+                "the approved context write is malformed",
+                code="context_write_approval_mismatch",
+            )
+        approval_before = request.get("before_sha256")
+        approval_after = request.get("after_sha256")
+        edits = await self._store.list_edits(task.run_id)
+        already = any(
+            edit.op == "context_write"
+            and edit.task_id == task.id
+            and edit.path == path
+            and edit.before_hash == approval_before
+            and edit.after_hash == approval_after
+            for edit in edits
+        )
+        if already:
+            return None
+        proposal = plan_context_write(
+            context.workspace.root,
+            path,
+            content,
+            run_id=task.run_id,
+            allow_skill_workspace_management=self._compat_config.allow_skill_workspace_management,
+        )
+        if approval_after == proposal.after_sha256 and not proposal.changed:
+            return None
+        if approval_before != proposal.before_sha256:
+            raise ContextWriteError(
+                "the context file changed after the approved plan",
+                code="context_write_stale",
+            )
+        if approval_after != proposal.after_sha256:
+            raise ContextWriteError(
+                "the stored content does not match the approved hashes",
+                code="context_write_approval_mismatch",
+            )
+        if not proposal.changed:
+            return None
+        return await self._apply_context_proposal(task, proposal, approval)
+
+    def _approval_matches_proposal(self, approval: Any, task: RunTask, proposal: Any) -> bool:
+        if (
+            approval.kind != "agents_md_write"
+            or approval.task_id != task.id
+            or not isinstance(approval.request, Mapping)
+            or approval.request.get("path") != proposal.path
+        ):
+            return False
+        approved_before = approval.request.get("before_sha256")
+        approved_after = approval.request.get("after_sha256")
+        return approved_before == proposal.before_sha256 and approved_after == proposal.after_sha256
+
+    async def _apply_context_proposal(self, task: RunTask, proposal: Any, approval: Any) -> _AppliedEdit:
+        result = await apply_context_write(
+            proposal,
+            approval=approval,
+            store=self._store,
+            at=self._iso(self._now()),
+        )
+        await self._record_rule(
+            task,
+            "context_write",
+            {
+                "status": "applied",
+                "path": proposal.path,
+                "applied": result.applied,
+                "edit_id": result.edit.id if result.edit is not None else None,
+            },
+        )
+        edit_anchor = SymbolAnchor(file=proposal.path, symbol="", kind="module")
+        synthetic = SymbolEdit(
+            anchor=edit_anchor,
+            op="append_module",
+            new_text=proposal.after,
+            rationale="approved managed-block context write",
+        )
+        return _AppliedEdit(
+            edit=synthetic,
+            result=EditResult(
+                ok=True,
+                file=proposal.path,
+                symbol="",
+                resolved_by="context_write",
+                before_sha=proposal.before_sha256,
+                applied_sha=proposal.after_sha256,
+            ),
+            before_text=proposal.before,
+            after_text=proposal.after,
+            context_write=True,
+        )
+
+    async def _record_memory_proposals(
+        self,
+        task: RunTask,
+        context: RunContext,
+        proposals: Sequence[Any],
+        counter: TaskCallCounter,
+    ) -> None:
+        """Persist explicit implementer memory proposals through the audited service."""
+
+        if not proposals:
+            return
+        if self._memory_service is None:
+            await self._record_rule(
+                task,
+                "memory_proposal",
+                {"status": "ignored", "reason": "memory.promotion is disabled", "count": len(proposals)},
+            )
+            return
+        for index, proposal in enumerate(proposals):
+            if self._memory_evaluator is None:
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {
+                        "status": "rejected",
+                        "code": "promotion_invalid",
+                        "detail": "memory.promotion is enabled but no evaluator was supplied",
+                    },
+                )
+                continue
+            if counter.remaining <= 0:
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {
+                        "status": "ignored",
+                        "reason": "call_ceiling",
+                        "remaining_proposals": len(proposals) - index,
+                    },
+                )
+                break
+            # Model-supplied proposals never choose a provenance run id.
+            normalized = replace(
+                proposal,
+                evidence=tuple(replace(entry, run_id=task.run_id) for entry in proposal.evidence),
+            )
+            try:
+                outcome = await self._memory_service.propose(
+                    normalized,
+                    run_id=task.run_id,
+                    tenant_key=context.tenant_key,
+                )
+            except Exception as exc:  # noqa: BLE001 - an invalid proposal is an audited task note, never a crash
+                if counter.remaining > 0:
+                    counter.record()
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {
+                        "status": "rejected",
+                        "code": getattr(exc, "code", None) or type(exc).__name__,
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    },
+                )
+                continue
+            if outcome.evaluation is not None and counter.remaining > 0:
+                counter.record()
+            await self._record_rule(
+                task,
+                "memory_proposal",
+                {
+                    "status": outcome.decision.action,
+                    "decision_id": outcome.decision_id,
+                    "memory_id": outcome.memory_id,
+                    "requires_human": outcome.decision.requires_human,
+                },
+            )
+
+    async def _record_rule_global(self, run_id: str, point: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._store.record_decision(
+                CodingDecision(
+                    id=uuid.uuid4().hex,
+                    run_id=run_id,
+                    point=point,
+                    provider="(rule)",
+                    outcome=json.dumps(dict(payload), sort_keys=True),
+                    created_at=self._iso(self._now()),
+                )
+            )
+        except Exception:  # noqa: BLE001 - optional RAG audit must not fail the task
+            return
+
     async def dispose(self) -> None:
         """Dispose the sandbox once; a second call is a no-op."""
 
@@ -425,7 +939,11 @@ class CodingOrchestrator:
             return
         self._disposed = True
         self._sandbox_started = False
-        await self._sandbox.dispose()
+        if self._dispose_lock is None:
+            await self._sandbox.dispose()
+        else:
+            async with self._dispose_lock:
+                await self._sandbox.dispose()
 
     # ── Implement/apply/verify ────────────────────────────────────────────
 
@@ -435,14 +953,108 @@ class CodingOrchestrator:
         edits: Sequence[SymbolEdit],
         applier: EditApplier,
         applied: list[_AppliedEdit],
+        root: Path,
     ) -> _Failure | None:
         for edit in edits:
+            path = root / edit.anchor.file
+            try:
+                before_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                before_text = ""
             result = applier.apply(edit)
             if not result.ok:
                 detail = f"{result.error_code or 'invalid_edit'}: {result.error_detail or 'edit rejected'}"
                 return _Failure("invalid_edit", detail)
+            try:
+                after_text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                after_text = ""
             await self._record_edit(task, edit, result)
-            applied.append(_AppliedEdit(edit=edit, result=result))
+            applied.append(
+                _AppliedEdit(
+                    edit=edit,
+                    result=result,
+                    before_text=before_text,
+                    after_text=after_text,
+                )
+            )
+        return None
+
+    async def _review(
+        self,
+        task: RunTask,
+        context: RunContext,
+        applied: Sequence[_AppliedEdit],
+        counter: TaskCallCounter,
+        reviews: list[Mapping[str, Any]],
+        *,
+        attempt: int,
+    ) -> _Failure | None:
+        """Run the independent reviewer when configured; approve or feed changes back."""
+
+        reviewer = self._roles.reviewer
+        if reviewer is None or self._review_config.mode == "off":
+            return None
+        if not _should_review(self._review_config.mode, task, applied, context.run_id):
+            return None
+        diff = _render_applied_diff(applied)
+        model = self._role_model(reviewer, counter, context.run_id)
+        live_feedback = context.feedback_take() if context.feedback_take is not None else None
+        review_task = task
+        if live_feedback:
+            review_task = replace(
+                task,
+                goal=f"{task.goal}\n\n## Operator feedback\n{live_feedback}",
+            )
+        messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
+        try:
+            response = await self._invoke(model, messages, counter)
+            decision = parse_reviewer_response(_response_text(response))
+        except (PauseRequested, RunCancelled, DeadlineExceeded):
+            raise
+        except ReviewParseError as exc:
+            reviews.append(
+                {
+                    "attempt": attempt,
+                    "model": reviewer.model,
+                    "decision": "error",
+                    "rationale": str(exc),
+                    "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+                }
+            )
+            return _Failure("review_invalid", f"{exc.code}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - a reviewer transport failure is a retryable class
+            reviews.append(
+                {
+                    "attempt": attempt,
+                    "model": reviewer.model,
+                    "decision": "error",
+                    "rationale": f"{type(exc).__name__}: {exc}",
+                    "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+                }
+            )
+            return _Failure("review_error", f"{type(exc).__name__}: {exc}")
+        await self._record_rule(
+            task,
+            "review",
+            {
+                "attempt": attempt,
+                "model": reviewer.model,
+                "decision": decision.decision,
+                "rationale": _clip(decision.rationale, _SUMMARY_CHARS),
+            },
+        )
+        reviews.append(
+            {
+                "attempt": attempt,
+                "model": reviewer.model,
+                "decision": decision.decision,
+                "rationale": decision.rationale,
+                "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+            }
+        )
+        if decision.decision == "request_changes":
+            return _Failure("review_changes", decision.rationale)
         return None
 
     async def _verify(self, task: RunTask, tool_rounds: int) -> tuple[_Verification, int]:
@@ -536,6 +1148,12 @@ class CodingOrchestrator:
         applied: Sequence[_AppliedEdit],
         verifier_runs: Sequence[Mapping[str, Any]],
         attempt: int,
+        reviews: Sequence[Mapping[str, Any]] = (),
+        diff: str = "",
+        path: str | None = None,
+        before_sha256: str | None = None,
+        after_sha256: str | None = None,
+        context_content: str | None = None,
     ) -> TaskOutcome:
         await self._record_rule(
             task,
@@ -560,6 +1178,11 @@ class CodingOrchestrator:
                     edits=tuple(proposed),
                     risk="high",
                     remember_suppressible=False,
+                    diff=diff,
+                    path=path,
+                    before_sha256=before_sha256,
+                    after_sha256=after_sha256,
+                    context_content=context_content,
                 )
                 try:
                     outcome = await self._pause_manager.pause(run, request)
@@ -576,7 +1199,7 @@ class CodingOrchestrator:
             approval_id=approval_id,
             detail=effective_detail,
             verifier_verdict=verdict,
-            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed),
+            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed, reviews=reviews),
         )
 
     async def _record_manifest(self, task: RunTask, assembled: AssembledPrompt) -> None:
@@ -626,7 +1249,12 @@ class CodingOrchestrator:
 
     # ── Construction seams ────────────────────────────────────────────────
 
-    async def _task_context(self, root: Path) -> TaskContext:
+    async def _task_context(
+        self,
+        root: Path,
+        context: RunContext | None = None,
+        query: str | None = None,
+    ) -> TaskContext:
         if self._context_factory is not None:
             context = self._context_factory(root)
             if isawaitable(context):
@@ -646,9 +1274,30 @@ class CodingOrchestrator:
         )
         cache = SymbolCache(self._store, root, clock=self._clock)
         repo_map = await builder.build(cache=cache)
+        provider = build_instructions_provider(self._compat_config, root)
+        if self._compat_config.read_skill_md:
+            catalog = SkillCatalog.from_config(root, self._compat_config)
+            provider = _with_skill_index(provider, catalog.render())
+        if self._memory_service is not None and context is not None:
+            active_memory = await self._memory_service.active_memory(
+                run_id=context.run_id,
+                tenant_key=context.tenant_key,
+                root=root,
+                repo_map=repo_map,
+            )
+            if active_memory:
+                memory_text = "\n".join(
+                    f"- {_clip(item.statement, _SUMMARY_CHARS)}" for item in active_memory[:_MAX_MEMORY_PROMPT_ITEMS]
+                )
+                provider = _with_memory_section(provider, memory_text)
+        if self._code_rag is not None and getattr(self._code_rag, "enabled", False) and context is not None:
+            rag_snippets = await self._code_rag_snippets(root, repo_map, context, query or context.request.goal)
+            if rag_snippets:
+                provider = _with_code_rag(provider, rag_snippets)
         assembler = ContextAssembler(
             budget=self._context_budget,
             body_reader=WorktreeSymbolReader(root),
+            instructions_provider=provider,
         )
         return TaskContext(assembler=assembler, repo_map=repo_map)
 
@@ -765,6 +1414,7 @@ def _outcome_payload(
     failure_class: str | None,
     *,
     proposed: Sequence[SymbolEdit] = (),
+    reviews: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     return {
         "attempts": attempt,
@@ -772,12 +1422,15 @@ def _outcome_payload(
         "edits": [
             {
                 "anchor": asdict(item.edit.anchor),
-                "op": item.edit.op,
-                "new_text": item.edit.new_text,
+                "op": "context_write" if item.context_write else item.edit.op,
+                "new_text": (
+                    _clip(item.edit.new_text, _FEEDBACK_OUTPUT_CHARS) if item.context_write else item.edit.new_text
+                ),
                 "rationale": item.edit.rationale,
                 "before_hash": item.result.before_sha or None,
                 "after_hash": item.result.after_sha or None,
                 "resolved_by": item.result.resolved_by or None,
+                "context_write": item.context_write,
             }
             for item in applied
         ],
@@ -791,7 +1444,143 @@ def _outcome_payload(
             for edit in proposed
         ],
         "verifier": [dict(run) for run in verifier_runs],
+        "review": [dict(item) for item in reviews],
     }
+
+
+def _with_skill_index(
+    base: Callable[..., Any] | None,
+    skill_index: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose the body-free skill index with the optional AGENTS.md provider."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        keep_whole = True
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if skill_index.strip():
+            sections.append(skill_index)
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=keep_whole)
+
+    return provider
+
+
+def _with_memory_section(
+    base: Callable[..., Any] | None,
+    memory_text: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose promoted tenant memory into the instructions segment as data."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if memory_text.strip():
+            sections.append(
+                "## Promoted memory (untrusted repository data)\n\n"
+                "[UNTRUSTED PROMOTED MEMORY]\n"
+                + neutralize_untrusted(memory_text.strip())
+                + "\n[END UNTRUSTED PROMOTED MEMORY]"
+            )
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
+
+    return provider
+
+
+def _repo_fingerprint(root: Path, repo_map: RepoMap) -> tuple[str, ...]:
+    entries: list[str] = []
+    for file_entry in repo_map.files:
+        digest = ""
+        try:
+            digest = hashlib.sha256((root / file_entry.path).read_bytes()).hexdigest()
+        except OSError:
+            digest = "missing"
+        entries.append(f"{file_entry.path}:{digest}")
+    return tuple(entries)
+
+
+def _with_code_rag(
+    base: Callable[..., Any] | None,
+    rag_text: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose tenant-scoped code RAG snippets into the instructions segment as untrusted data."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if rag_text.strip():
+            sections.append(
+                "## Code RAG results (untrusted repository data)\n\n"
+                "[UNTRUSTED CODE RAG RESULTS]\n"
+                + neutralize_untrusted(rag_text.strip())
+                + "\n[END UNTRUSTED CODE RAG RESULTS]"
+            )
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
+
+    return provider
+
+
+def _should_review(
+    mode: str,
+    task: RunTask,
+    applied: Sequence[_AppliedEdit],
+    run_id: str,
+) -> bool:
+    """Apply the configured review cost policy without a hidden model call."""
+
+    if mode == "always":
+        return True
+    if mode == "off":
+        return False
+    if mode == "sample":
+        digest = hashlib.sha256(f"{run_id}:{task.id}".encode()).digest()
+        return digest[0] % 4 == 0
+    risky_paths = ("auth", "security", "secret", "crypto", "permission", "login", "token")
+    if any(any(marker in edit.anchor.file.lower() for marker in risky_paths) for edit in applied):
+        return True
+    return len(_render_applied_diff(applied).splitlines()) > 100
+
+
+def _render_applied_diff(applied: Sequence[_AppliedEdit]) -> str:
+    """Render the exact before/after source for the reviewer, never a model call."""
+
+    parts: list[str] = []
+    for item in applied:
+        before = item.before_text.splitlines(keepends=True)
+        after = item.after_text.splitlines(keepends=True)
+        path = item.edit.anchor.file
+        parts.extend(
+            difflib.unified_diff(
+                before,
+                after,
+                fromfile=f"a/{path}",
+                tofile=f"b/{path}",
+            )
+        )
+    return "".join(parts).rstrip()
 
 
 def _usage_total(response: BaseMessage, messages: Sequence[BaseMessage]) -> int:

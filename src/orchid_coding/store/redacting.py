@@ -22,8 +22,10 @@ from .base import (
     CodingEdit,
     CodingHeartbeat,
     CodingJobBinding,
+    CodingMemory,
     CodingRun,
     CodingSession,
+    CodingSkillActivation,
     CodingSymbolCache,
     CodingTask,
     CodingUsage,
@@ -154,6 +156,52 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def list_context_manifests(self, run_id: str) -> list[CodingContextManifest]:
         return await self._inner.list_context_manifests(run_id)
+
+    async def record_memory(self, item: CodingMemory) -> CodingMemory:
+        return await self._inner.record_memory(
+            replace(
+                item,
+                statement=redact_value(item.statement),
+                evidence=redact_value(item.evidence),
+                provenance=redact_value(item.provenance),
+            )
+        )
+
+    async def get_memory(self, memory_id: str) -> CodingMemory | None:
+        return await self._inner.get_memory(memory_id)
+
+    async def list_memory(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        tenant_key: str | None = None,
+    ) -> list[CodingMemory]:
+        return await self._inner.list_memory(scope=scope, status=status, tenant_key=tenant_key)
+
+    async def update_memory(self, memory_id: str, *, at: str, **changes: Any) -> CodingMemory:
+        safe = dict(changes)
+        if "statement" in safe:
+            safe["statement"] = redact_value(safe["statement"])
+        if "evidence" in safe:
+            safe["evidence"] = redact_value(safe["evidence"])
+        if "provenance" in safe:
+            safe["provenance"] = redact_value(safe["provenance"])
+        return await self._inner.update_memory(memory_id, at=at, **safe)
+
+    async def record_skill_activation(self, activation: CodingSkillActivation) -> CodingSkillActivation:
+        return await self._inner.record_skill_activation(
+            replace(
+                activation,
+                skill=redact_value(activation.skill),
+                source_path=redact_value(activation.source_path) if activation.source_path else None,
+                outcome=redact_value(activation.outcome) if activation.outcome else None,
+                skipped_commands=redact_value(activation.skipped_commands),
+            )
+        )
+
+    async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
+        return await self._inner.list_skill_activations(run_id)
 
     async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
         return await self._inner.get_symbol_cache(repo_root, path, sha256)

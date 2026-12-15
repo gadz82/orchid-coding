@@ -12,6 +12,8 @@ from orchid_coding.store.base import (
     CodingApproval,
     CodingDecision,
     CodingEdit,
+    CodingMemory,
+    CodingSkillActivation,
     HostToolInvocation,
     UsageWindow,
 )
@@ -475,3 +477,70 @@ async def test_a_terminal_unsupported_file_type_is_counted_as_invalid() -> None:
 
     assert report.counters.edits_invalid == 1
     assert report.counters.edits_stale == 0
+
+
+@pytest.mark.asyncio
+async def test_v1_feature_counters_are_visible_in_the_report() -> None:
+    store = FakeStore(
+        run=make_run(),
+        tasks=(make_task(),),
+        edits=(
+            CodingEdit(
+                id="context-1",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                path="AGENTS.md",
+                anchor={"managed_block": True},
+                op="context_write",
+                author="agent",
+                applied_at=NOW,
+            ),
+        ),
+        activations=(
+            CodingSkillActivation(
+                id="activation-1",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                skill="build",
+                source_path="skills/build/SKILL.md",
+                outcome="activated",
+                activated_at=NOW,
+            ),
+            CodingSkillActivation(
+                id="activation-2",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                skill="denied",
+                outcome="refused",
+                activated_at=NOW,
+            ),
+        ),
+        memory=(
+            CodingMemory(id="memory-1", scope="tenant", statement="active", created_at=NOW, status="active"),
+            CodingMemory(id="memory-2", scope="tenant", statement="proposed", created_at=NOW, status="proposed"),
+            CodingMemory(id="memory-3", scope="tenant", statement="stale", created_at=NOW, status="stale"),
+        ),
+    )
+
+    report = await ReportBuilder().build(store, RUN_ID)
+    counters = report.counters
+    summary = json.loads(report.to_json())["counters"]
+
+    assert counters.skills_activated == 1
+    assert counters.context_writes == 1
+    assert counters.memory_proposed == 1
+    assert counters.memory_promoted == 1
+    assert counters.memory_stale == 1
+    assert counters.memory_merged == 0
+    assert counters.memory_conflicted == 0
+    assert counters.memory_rejected == 0
+    assert summary["skills_activated"] == 1
+    assert summary["context_writes"] == 1
+    assert summary["memory_proposed"] == 1
+    assert summary["memory_promoted"] == 1
+    assert summary["memory_stale"] == 1
+    assert "skill activations: 1" in report.markdown
+    assert "context writes: 1" in report.markdown
+    assert "memory proposed: 1" in report.markdown
+    assert "memory promoted: 1" in report.markdown
+    assert "memory stale: 1" in report.markdown

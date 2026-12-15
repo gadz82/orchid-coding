@@ -10,7 +10,8 @@ store and writes an audit report; it never merges the branch.
 This is a **separate repository**, published at
 [`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding); the reviewed v0
 snapshot is on `main`. The package depends only on `orchid-ai`; the CLI is a plugin of `orchid-cli`,
-the HTTP surface is v1 and the storage plugins only gained additive coding fields.
+the optional HTTP router is discovered by `orchid-api` through `orchid_api.routers`, and the storage
+plugins only gained additive coding fields.
 
 ## Boundaries
 
@@ -29,18 +30,24 @@ src/orchid_coding/
   config/      strict coding schema and nearest-first loader
   store/       store port, SQLite adapter, migrations, redacting decorator
   workspace/   git worktree lifecycle
-  edit/        IR, resolver, splice, applier, Python + text backends, registry
+  compat/      scoped AGENTS.md/skill loaders and managed context-write plans
+  skills/      body-free skill index, activation, undeclared-command checks
+  edit/        IR, resolver, splice, applier, Python + text + optional tree-sitter backends
   symbols/     repository map and content-hash cache
   context/     budgeted assembler, untrusted delimiters, manifest
-  sandbox/     sandbox port, Docker adapter, command policy
+  sandbox/     sandbox port, Docker adapter (commands + stdio boundary), policy
   host/        declared host tools, hash pinning, audit executor
   quota/       ledger, usage counting, fallback policy
-  run/         session, scheduler, orchestrator, pause manager
-  bloom/       coding job runner, heartbeat, reconciliation
-  agents/      role resolution, prompts and strict JSON parsers
+  run/         session, scheduler, orchestrator, pause manager, live feedback
+  bloom/       coding job runner, heartbeat, reconciliation, feedback signals
+  agents/      roles, strict prompts/parsers, independent reviewer
+  memory/      proposals, evaluator, gates, service composition
+  rag/         opt-in symbol chunker and tenant-scoped code RAG index
+  api/         optional FastAPI router (`orchid_coding.api:build_router`)
+  mcp/         declared stdio server manager and sandbox launch boundary
   report/      audit report, JSON summary, counters, redaction
   security/    shared secret detector
-  cli/         Typer app, ask/task REPL, inline approvals
+  cli/         Typer app, ask/task REPL, inline approvals, feedback/memory commands
 ```
 
 ## Commands
@@ -84,13 +91,32 @@ directory.
 - Repository content is untrusted data; the assembler delimits it and the system prompt says so.
 - The ask lane has no worktree, sandbox write path or edit applier.
 - Secrets are redacted before persistence by `RedactingCodingStore`, and again at report render.
+- `agents_md_write` approvals bind run/task/path + before/after SHA-256 + approved content; content
+  changes or file changes require re-approval, and stored hashes are authoritative.
+- MCP stdio launches require absolute executables or declared `env.PATH`; the child gets only
+  declared variables (`env -i`), the Docker CLI launcher keeps only connection env, and the launch
+  audit is written after `warm_cache` initializes the session.
 
 ## v0 / v1 boundary
 
 v0 ships the Python `ast` and universal text edit backends, SQLite/PostgreSQL store serialisers,
-Docker sandbox, HITL/REPL, Bloom runner and reports. v1 adds `AGENTS.md`/`SKILL.md` loaders, a
-tree-sitter backend, an HTTP approval router, memory promotion, the reviewer/model-verifier path,
-MCP stdio and full live feedback. The `compat` keys validate and are inert.
+Docker sandbox, HITL/REPL, Bloom runner and reports. v1 ships additively (defaults off/absent):
+directory-scoped `compat.read_agents_md` instructions, body-free `SKILL.md` index and explicit
+`skill:<name>`/`activate_skill:<name>` task-constraint activation; optional tree-sitter backend
+(`[treesitter]` extra); independent reviewer role with load/runtime model-independence checks and
+request-changes retries; typed live feedback (facade/Bloom/CLI/REPL); explicit memory promotion
+(evaluator/gate/service, tenant ownership migration v004, human `decide_memory`/CLI decisions,
+bounded in-run `memory_proposals`, stale demotion and conflict supersede); opt-in code RAG
+(`coding.rag`, injected `vector_reader`/`vector_writer`, content-fingerprint reindexing, stale
+over-fetch); optional FastAPI router (`coding.api:build_router`, `orchid_api.routers` entry point,
+queued async submission, store-CAS approvals, tenant filtering); managed context-write approval
+pauses with hash/content-bound `agents_md_write` approvals applied deterministically on resume;
+and declared MCP stdio servers launched in the Docker sandbox with strict env, declared-PATH-only
+executables, initialized-session audit and coordinated teardown. The facade exposes
+`propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`,
+`start_mcp_server`; the CLI adds `memory list|approve|reject`. `compat.read_skill_md=false` keeps
+activation inert; v0 YAML/store/CLI/MCP HTTP-SSE contracts remain valid and migrations v001→v004
+are additive.
 
 ## Docs and tests to read first
 

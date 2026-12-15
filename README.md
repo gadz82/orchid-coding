@@ -6,11 +6,13 @@ symbol-anchored edits, a verifier runs the acceptance command in a Docker sandbo
 approves the risky moments. The run persists its own store, keeps its branch, and writes an audit
 report; merging stays a human decision.
 
-Status: **v0**. The package is a separate repository published at
-[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). The reviewed v0
-snapshot is on `main`; feature work continues on reviewed branches from `main`.
+Status: **v1** integration (package metadata remains `0.1.0` until the release tag). The package is
+a separate repository published at
+[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). v1 is additive over
+the reviewed v0 contracts: existing YAML, store rows, CLI commands, MCP HTTP/SSE configs and suites
+keep working, and every v1 feature is opt-in or off by default.
 
-## What v0 does
+## What v1 does
 
 - Plans one goal into a sequential, persisted task list.
 - Reads a repository map and whole symbol bodies within a token budget, with an honest manifest.
@@ -23,15 +25,43 @@ snapshot is on `main`; feature work continues on reviewed branches from `main`.
 - Writes a deterministic Markdown report and a JSON summary with edit, call, latency, sandbox and
   host counters.
 - Offers a scriptable Typer CLI and an interactive ask/task REPL.
+- Injects directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
+  delimiters) and, with `compat.read_skill_md`, a body-free `SKILL.md` index into the task prompt;
+  a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer
+  prompt and journals it (`SkillCatalog.activate` is also public), and managed-block context writes
+  use the facade's `plan_context_write`/`apply_context_write` with high-risk approval.
+- Uses the optional tree-sitter backend for Go/JavaScript/TypeScript/TSX/Rust edits and repo-map
+  symbols, with a visible text fallback when the extra or a grammar is missing.
+- Adds an optional independent reviewer role with model-independence validation, request-changes
+  retries and review audit in the report/usage.
+- Adds explicit memory promotion proposals, a decision-model rubric, deterministic
+  dedup/conflict/scope/provenance/expiry/stale gates, tenant-owned memory rows (v002/v004 store
+  fields) and active-memory prompt injection with stale demotion.
+- Adds typed live feedback for active runs through the facade, Bloom runner and CLI/REPL, including
+  durable cross-process delivery with idempotency and current-task steering.
+- Adds an opt-in symbol-level code RAG chunker over the existing `OrchidVectorWriter`/`Reader`
+  contract with tenant scope and stale-source exclusion.
+- Adds an optional FastAPI HTTP router (`orchid_coding.api:build_router`) mounted by `orchid-api`
+  plugin discovery with injected auth, tenant-filtered reads and store-CAS approvals; the v003
+  migration adds durable tenant ownership.
+- Keeps the v0 blocking `run()` semantics; sync runs refuse live feedback with a typed error.
 
 ## Install
 
 ```bash
 pip install orchid-coding              # core package, no Docker client
-pip install "orchid-coding[docker]"    # adds the Docker SDK for the v0 sandbox
+pip install "orchid-coding[docker]"    # adds the Docker SDK for the sandbox
+pip install "orchid-coding[treesitter]" # optional tree-sitter Go/JS/TS/TSX/Rust backend
+pip install "orchid-coding[api]"       # optional FastAPI HTTP router for orchid-api
 ```
 
-The package requires Python 3.11 or newer and `orchid-ai>=1.14.0` for the coding `JobSpec` fields.
+The package requires Python 3.11 or newer and `orchid-ai>=1.15.0` for the coding `JobSpec` fields
+and the v1 MCP stdio transport. `orchid-ai` 1.15.0 includes P-104 `fe6cf9c` and the P-116/P-119
+strict-env, launcher, declared-PATH-only and typed-error fixes, so `transport: stdio` works with
+the floor above; HTTP/SSE configurations validate unchanged. Likewise the optional HTTP router
+discovery/auth adapter landed in `orchid-api` after `v1.10.0` (`24e248f`, P-109; the minimum
+documented baseline is a build after `v1.10.0`), so mounting the real router requires an
+`orchid-api` build containing that change.
 
 For development:
 
@@ -85,12 +115,20 @@ coding:
 ```
 
 The `agents:` section is the normal Orchid agent configuration; each role agent needs a prompt and
-a model. In v0 the verifier agent is required by the schema and, when a quota matrix is configured,
-quota-validated, but it is not
-called: the verifier step is the acceptance command run in the sandbox. `coding.sandbox.image` is
-optional: without it, the sandbox builds `<repository>/Dockerfile.coding` when it starts; if neither
-an image nor that file exists, the sandbox start fails and the facade disposes the created worktree
-unless `workspace.keep_worktree` keeps it.
+a model. The verifier agent is required by the schema and, when a quota matrix is configured,
+quota-validated, but the verifier step is the acceptance command run in the sandbox rather than a
+model call. An optional `coding.roles.reviewer` binds an independent reviewer agent; its primary
+and fallback models must differ from every implementer model (otherwise load fails with
+`reviewer_not_independent`) and `coding.review.mode` selects `always` (default when a reviewer is
+bound), `risky`, `sample` or `off`. `coding.sandbox.image` is optional: without it, the sandbox
+builds `<repository>/Dockerfile.coding` when it starts; if neither an image nor that file exists,
+the sandbox start fails and the facade disposes the created worktree unless
+`workspace.keep_worktree` keeps it.
+
+Optional v1 blocks are documented in [`docs/configuration.md`](docs/configuration.md):
+`coding.compat` (`read_agents_md`, `read_skill_md`, caps and skill paths),
+`coding.memory.promotion` (disabled by default), `coding.rag` (disabled by default), and
+`coding.review.mode`. Existing v0 YAML validates unchanged and all v1 flags stay off unless set.
 
 `coding.quota.models` is optional. Without it the facade composes no quota ledger, so no
 `coding_llm_usage` rows are written and the report's usage section is empty. The example above
@@ -124,11 +162,21 @@ orchid coding approve RUN_ID --decision approve
 orchid coding reject RUN_ID --feedback "use the existing helper"
 orchid coding approve RUN_ID --decision edit --edits corrected-edits.json
 orchid coding abort RUN_ID
+orchid coding feedback RUN_ID "use the existing helper" --idempotency-key retry-1
 ```
 
 The full report is written to `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path)
 and its path is returned on the run result. `orchid coding report` renders the same Markdown; the
-JSON form is the machine summary.
+JSON form is the machine summary: it includes v1 counters for skill activations, context writes,
+memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`, `stale`) and the
+framework-initiated-call gauge (expected `0`), plus a separate Reviews section carrying reviewer
+model, decision, rationale and retry count.
+
+`orchid coding feedback` sends typed steering to an active asynchronous run without starting a
+second run: live in-process runs receive it at the current task's next role turn, while a CLI
+process can reach a run in another process through the durable store (fresh heartbeat + polling).
+Sync `run()` keeps v0 blocking semantics and refuses feedback with `feedback_not_active` (exit 3);
+blank feedback is `feedback_invalid` (exit 2).
 
 ### 4. Work interactively
 
@@ -142,7 +190,99 @@ The ask lane answers from the repository map and file reads without a worktree, 
 call. `/task <goal> --accept "pytest -q"` shows the goal, acceptance, target and diff cap, asks one
 confirmation and only then starts a run. `/approvals`, `/status`, `/diff`, `/resume`, `/quota`,
 `/workspace`, `/model` and `/quit` are available; `/quit` asks whether to keep or discard the
-session.
+session. Runs execute in the background while the REPL keeps reading input: typed text while a run
+is active (including a resumed run) is delivered as live feedback, and `/status` shows the current
+status and any pending approval. A pause is reported as `paused`, never as failed; a failed resume
+keeps the run paused and resumable for `/approvals`.
+
+With `compat.read_agents_md: true`, scoped `AGENTS.md` files from the repository root to the target
+directory are injected into the instructions segment as untrusted data (nearest file wins under
+the byte cap); load failures become a visible instructions note rather than aborting the run. With
+`compat.read_skill_md: true`, the orchestrator renders the `SkillCatalog` body-free name/description
+index into the same instructions segment; a task constraint `skill:<name>` or
+`activate_skill:<name>` makes the orchestrator call `SkillCatalog.activate`, loads that body
+lazily into the implementer prompt, reports undeclared command references and journals one
+`coding_skill_activations` row plus a `skill_activation` decision (`SkillCatalog.activate` is
+also public for embedders). Managed context writes use the delimited
+`<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk `agents_md_write` approval before an
+`AGENTS.md`/`SKILL.md` write is journaled as `op="context_write"`.
+
+### Memory promotion, code RAG and HTTP/MCP surfaces
+
+- **Memory promotion** is explicit (`orchid_coding.memory`, `facade.propose_memory` /
+  `facade.proposals`): construct a `PromotionProposal` with evidence, evaluate through
+  `MemoryPromotionEvaluator` (the `memory_promotion` decision point, audited as a decision row plus
+  a `memory_promotion` usage row), then apply `MemoryGate` (audited as `memory_gate`) for exact
+  dedup/evidence merge, conflict escalation (persisted as `conflicted`), scope/approval,
+  provenance and run-scope decisions. When promotion is enabled an evaluator is required
+  (`facade.propose_memory(..., evaluator=...)` or `OrchidCodingAgent(..., memory_evaluator=...)`);
+  omitting it raises `promotion_invalid` instead of skipping the audit. Implementer responses may
+  carry optional `memory_proposals` that the orchestrator routes through the same audited service
+  (or records `memory_proposal ignored` when promotion is disabled). Pending `proposed`/
+  `conflicted` rows (including global conflicts, stored tenant-neutral) are decided through
+  `facade.decide_memory` or `orchid coding memory list|approve|reject`, recorded as a
+  `memory_decision` row; approving a `conflicted` row also marks conflicting active rows of the
+  same scope/tenant `stale` so contradictory statements no longer enter prompts. Model-written
+  `memory_proposals` are capped at 3 entries/1000 statement
+  chars/8 evidence entries of 300 chars per response, have their evidence stamped with the current run id, and
+  share the per-task call ceiling; duplicate pending/conflicted statements merge evidence without a
+  new evaluator call. Memory rows carry `tenant_key` (v004 migration); every run report, facade
+  read and run prompt is tenant-filtered. At task-context build, active memory is revalidated
+  (`demote_if_stale`) and stale rows are persisted as `stale` with a `memory_stale` decision and
+  excluded from prompts; healthy rows are injected as untrusted promoted memory. Promotion is
+  disabled by default and never captures ambient knowledge.
+- **Code RAG** is opt-in via `coding.rag`: `chunk_symbols`/`CodeRagIndex`/`build_code_rag` emit one
+  document per symbol with `{path, qualname, kind, lineno}` metadata and a source hash, write/read
+  through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace
+  with tenant scope, and exclude stale or escaping documents on retrieval. `OrchidCodingAgent` /
+  `from_config_path` accept optional `vector_reader`/`vector_writer` (or an injected `code_rag`
+  index); when enabled and configured, the orchestrator indexes the repo map through the writer
+  when the task's repo content fingerprint changes (including after task edits) and retrieves
+  `top_k` tenant-scoped results for the task goal into an untrusted `[UNTRUSTED CODE RAG RESULTS]`
+  prompt section; stale or other-tenant docs are excluded, retrieval over-fetches in bounded
+  rounds when stale rows occupy top results (deduplicating results; may return fewer than `top_k` at
+  the cap), invalid metadata paths are excluded without raising, and metadata fields including
+  `lineno` are clipped/neutralized. Fingerprinting runs only when a writer is configured.
+  No vector plugin change or background indexing is needed, and disabled/unconfigured RAG makes no
+  reader/writer call.
+- **HTTP approvals** are an optional FastAPI router at `orchid_coding.api:build_router`
+  (entry point `orchid_api.routers` → `coding`; requires an `orchid-api` build with the P-109
+  discovery/auth adapter, post-`v1.10.0`). `orchid-api` discovery mounts it with its request-shaped
+  auth adapter; routes under `/coding` submit runs asynchronously, list/get runs and capped diffs
+  with tenant filtering, decide approvals through the store CAS (`409` on conflict) and abort.
+  `v003` persists `tenant_key` on `coding_runs`; `v004` adds memory tenant ownership. When a host
+  mounts the router from a config path without injecting a signal emitter, the router dispatches
+  the accepted submission to an in-process background facade task so `POST /coding/runs` still
+  returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
+  Until the run row exists, tenant-filtered `GET /coding/runs/{id}` and `GET /coding/runs` report
+  the accepted run as `queued` (including a storeless facade list and newest-first combined rows
+  with the durable fields); a background failure or cancellation before row creation is persisted
+  as a failed tenant-owned run with its detail, failure logs redact secrets, `facade.close()`
+  cancels/awaits local dispatcher tasks (excluding a task closing itself) before closing the store,
+  close is single-shot and rejects new work with `facade_closed` while in progress, and POST after
+  close maps to 503. Injected sandbox teardown also shares the per-run lock with
+  in-flight MCP launches while keeping the injected instance identity.
+- **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
+  additive declared transport (included in `orchid-ai` 1.15.0 with the strict-env/launcher fixes
+  `1c53d57`/`0682bea` and the P-119 declared-PATH-only resolution) with command validation,
+  strict `env -i` child environments (only declared variables; a bare command must be backed by a
+  declared `env.PATH`, host PATH is never used for discovery) and
+  `MCPStdioRefusedError`/`MCPTransportError` typed failures. A coding run declares local servers in
+  `coding.mcp_servers` (`name`, absolute `command` or declared `env.PATH`, valid env variable
+  names, `allow_stdio`); `facade.start_mcp_server(run_id, name)` refuses undeclared/disallowed
+  servers before loading the worktree, reuses one owned/active sandbox per run, starts and
+  initializes the process inside the run sandbox through `docker exec -i -w /workspace ...
+  /usr/bin/env -i ...` (the image must provide `/usr/bin/env`; Docker CLI connection env is
+  preserved for the launcher), and records a `mcp:<name>` host-tool launch audit row only after the
+  MCP session connects, without persisting env values. Sandbox teardown is serialized with MCP
+  launches so a finishing run cannot dispose a sandbox mid-launch. The started client is
+  host-consumed (v1 roles do not run an autonomous MCP tool loop); declared env values appear in
+  the container `docker exec` argv by Docker CLI design and must not be treated as secret storage.
+- **Tree-sitter**: install `orchid-coding[treesitter]`. `.go/.js/.jsx/.ts/.tsx/.rs` edits use exact
+  byte spans when the grammar is available and repo-map symbols are parsed with the same
+  tree-sitter backend (line ranges/signatures; `SymbolEntry` stores line numbers, not byte spans);
+  literal/line/missing grammar paths fall back visibly to the text backend. A missing grammar is a
+  visible fallback, not a typed refusal.
 
 ### 5. Asynchronous submission
 
@@ -158,8 +298,10 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `submit`, `status`, `pending_approval`, `resume`, `abort`, `report`, `proposals`, `close`. |
-| `orchid coding` | The Typer CLI over the same facade, with stable exit codes and plain machine output. |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
+| `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
+| `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
+| `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |
 
 The facade composes the store, workspace, sandbox, roles, orchestrator, pause manager and report
 builder from one validated configuration. It never imports the HTTP API or the CLI plugin.
@@ -180,8 +322,8 @@ builder from one validated configuration. It never imports the HTTP API or the C
 |---:|---|
 | 0 | Success. |
 | 1 | Internal error. |
-| 2 | Validation, configuration or an unavailable async emitter. |
-| 3 | Failed/partial run or an approval/workspace conflict. |
+| 2 | Validation, configuration, reviewer not independent, invalid feedback or an unavailable async emitter. |
+| 3 | Failed/partial run, an approval/workspace conflict or feedback with no active channel. |
 | 4 | Deadline exceeded. |
 | 5 | Run or approval not found. |
 
@@ -204,19 +346,34 @@ an approval/workspace conflict.
 - Repository content, tool output and prior failure text are delimited as untrusted data. The
   implementer system prompt says repository text is data, not instructions.
 - The ask lane has no worktree, sandbox write path or edit applier.
+- `AGENTS.md`, skill bodies and repository content are untrusted data with explicit delimiters;
+  managed context writes require a high-risk approval and cannot touch `.orchid/` or `.knowledge/`.
+- Feedback is accepted only for active live channels, is scoped to the current run/task, never
+  starts a second run or model call, and is redacted in the audit/report.
+- Code RAG retrieval rehashes the worktree file and excludes stale documents, cross-tenant rows and
+  paths that leave the repository root.
 - The report redacts detected credentials before rendering and records that redaction occurred.
 
-## v0 and v1
+## v1 compatibility and release notes
 
-| Area | v0 | v1 seam |
-|---|---|---|
-| Symbol precision | Python `ast` plus a universal text backend. | A new backend registers through `register_backend`; the IR and applier do not change. |
-| Instructions | Explicit instructions segment; an injectable `InstructionsProvider` renders it. | `AGENTS.md` and `SKILL.md` loaders plug into the provider. The `compat` keys validate and are inert. |
-| Approvals | CLI and REPL over the store CAS. | An HTTP router is another adapter over `decide_approval`. |
-| Memory promotion | `coding_memory` exists empty; `facade.proposals()` returns `[]`. | A promotion evaluator fills the table and the proposal value object. |
-| MCP transport | The `orchid` library keeps the v0 HTTP/SSE factory. | A stdio transport registers without changing call sites (proven in `orchid`). |
-| Reviewer | No reviewer role. | The independence invariant is already enforced in the quota policy. |
-| Interactive mode | Ask/task lanes, approvals, editor correction, session persistence. | Live feedback during an active run and a remote approval router. |
+- **Additive migrations:** v001 schema is preserved; v002 adds skill-activation/memory metadata
+  columns, v003 adds `tenant_key` to `coding_runs` and v004 adds `coding_memory.tenant_key` plus
+  its index. v0 rows load unchanged and no row is rewritten. `v0` YAML fixtures validate without
+  new keys; `compat.read_agents_md`,
+  `compat.read_skill_md`, `compat.allow_skill_workspace_management`, `coding.memory`,
+  `coding.rag.enabled` and the reviewer role stay off/absent by default.
+- **v0 contracts:** `run()` remains blocking and refuses live feedback with `feedback_not_active`;
+  existing CLI commands, exit codes, MCP HTTP/SSE configs and suites remain valid. New exit-3
+  `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
+  `feedback_invalid`/validation failures follow the same stable-code mapping.
+- **Release floor:** Python `>=3.11`; core `orchid-ai>=1.15.0` (includes v1 MCP stdio P-104
+  `fe6cf9c` and P-116/P-119 fixes); the HTTP router discovery/auth adapter requires an
+  `orchid-api` build after `v1.10.0` (the next release containing P-109 `24e248f`; `v1.10.0`
+  itself does not include it). Optional extras `docker`,
+  `treesitter`, `api`. Package metadata stays `0.1.0` until
+  the release tag. No automatic merge to `main`.
+- **Context updates:** project and development `AGENTS.md` guidance is maintained outside build
+  prompts by the iteration close/handover flow.
 
 ## Testing
 

@@ -40,7 +40,7 @@ USER_CONFIG_NAMES: tuple[Path, ...] = (
     Path(".orchid/coding/agents.yml"),
 )
 
-_ROLE_NAMES = ("planner", "implementer", "verifier")
+_ROLE_NAMES = ("planner", "implementer", "verifier", "reviewer")
 _FRAMEWORK_DEFAULT_MODEL = OrchidLLMConfig().model
 
 
@@ -113,7 +113,8 @@ class LoadedCodingConfig:
         compat = self.config.compat
         for name in CompatConfig.model_fields:
             value = getattr(compat, name)
-            lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, inert)")
+            stage = "active" if name in CompatConfig.ACTIVE_FIELDS else "inert"
+            lines.append(f"    compat.{name}: {value!r} ({compat.v1_marker}, {stage})")
         if self.warnings:
             lines.append("  warnings:")
             for warning in self.warnings:
@@ -288,7 +289,10 @@ def _require_role_agents(config: CodingConfig, agent_names: Iterable[str]) -> No
     names = {str(name) for name in agent_names}
     known = ", ".join(sorted(names)) or "none"
     for role in _ROLE_NAMES:
-        agent = getattr(config.roles, role).agent
+        role_config = getattr(config.roles, role)
+        if role_config is None:
+            continue
+        agent = role_config.agent
         if agent not in names:
             raise CodingConfigError(
                 f"coding.roles.{role}.agent {agent!r} is not defined in the agents: section; known agents: {known}"
@@ -305,7 +309,10 @@ def _require_quota_models(config: CodingConfig, merged_document: Mapping[str, An
         )
     defaults = merged_document.get("defaults")
     for role in _ROLE_NAMES:
-        agent_name = getattr(config.roles, role).agent
+        role_config = getattr(config.roles, role)
+        if role_config is None:
+            continue
+        agent_name = role_config.agent
         entry = agents.get(agent_name)
         model, fallback = _resolved_agent_models(entry if isinstance(entry, Mapping) else {}, defaults)
         if model not in config.quota.models:

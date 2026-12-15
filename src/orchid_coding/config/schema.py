@@ -1,9 +1,10 @@
 """Strict Pydantic schema for the optional ``coding:`` configuration block.
 
 Every model forbids unknown keys. The error message names the rejected key and
-the accepted shape, so a typo fails before a run starts. ``compat`` is accepted
-for forward compatibility and is inert in v0; ``memory`` and top-level
-``decisions`` bindings are v1 contracts and are therefore rejected.
+the accepted shape, so a typo fails before a run starts. ``compat`` keys are
+accepted and printed; individual fields become active as their feature ships.
+The optional ``memory`` block carries promotion policy; top-level ``decisions``
+bindings stay in the framework configuration.
 
 ``quota.models`` is keyed by model id, not by role: a model shared by several
 roles appears once, and the loader checks every role agent's resolved primary
@@ -28,9 +29,15 @@ __all__ = [
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
+    "McpServerConfig",
+    "MemoryConfig",
+    "PromotionConfig",
+    "PromotionRubricConfig",
     "QuotaConfig",
     "QuotaModelConfig",
     "QuotaRole",
+    "RagConfig",
+    "ReviewConfig",
     "RoleConfig",
     "RolesConfig",
     "RuntimeConfig",
@@ -134,6 +141,101 @@ class RolesConfig(StrictModel):
     planner: RoleConfig
     implementer: RoleConfig
     verifier: RoleConfig
+    reviewer: RoleConfig | None = None
+
+
+class PromotionRubricConfig(StrictModel):
+    """Weights for the memory-promotion score; they must sum to one."""
+
+    durability: float = Field(default=0.30, ge=0.0, le=1.0)
+    generality: float = Field(default=0.25, ge=0.0, le=1.0)
+    non_obviousness: float = Field(default=0.20, ge=0.0, le=1.0)
+    evidence_strength: float = Field(default=0.15, ge=0.0, le=1.0)
+    cost_of_being_wrong: float = Field(default=0.10, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _weights_sum_to_one(self) -> PromotionRubricConfig:
+        total = (
+            self.durability + self.generality + self.non_obviousness + self.evidence_strength + self.cost_of_being_wrong
+        )
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(f"promotion rubric weights must sum to 1.0 (got {total:.6f})")
+        return self
+
+
+class PromotionConfig(StrictModel):
+    """Explicit memory-promotion policy; disabled unless the operator opts in."""
+
+    enabled: bool = False
+    scope_ceiling: Literal["run", "tenant", "global"] = "tenant"
+    auto_approve_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    dedup_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    expiry_days: int = Field(default=90, gt=0)
+    rubric: PromotionRubricConfig = Field(default_factory=PromotionRubricConfig)
+
+
+class MemoryConfig(StrictModel):
+    """Coding-memory settings; promotion stays off without this block."""
+
+    promotion: PromotionConfig = Field(default_factory=PromotionConfig)
+
+
+class McpServerConfig(StrictModel):
+    """One declared local stdio MCP server usable by a coding run."""
+
+    name: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
+    env: dict[str, str] = Field(default_factory=dict)
+    allow_stdio: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("mcp_servers[].name must not be blank")
+        return value.strip()
+
+    @field_validator("command")
+    @classmethod
+    def _command_is_declared(cls, value: list[str]) -> list[str]:
+        if not value or any(not item or "\x00" in item for item in value):
+            raise ValueError("mcp_servers[].command must be a non-empty argv list without NUL bytes")
+        return value
+
+    @field_validator("env")
+    @classmethod
+    def _env_entries_are_plain(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not _ENV_NAME.fullmatch(key) or "\x00" in item:
+                raise ValueError(f"mcp_servers[].env contains an invalid entry {key!r}")
+        return value
+
+
+class RagConfig(StrictModel):
+    """Opt-in symbol-level code RAG over the existing vector contract."""
+
+    enabled: bool = False
+    namespace: str = Field(default="coding-code", min_length=1)
+    top_k: int = Field(default=5, ge=1, le=50)
+
+    @field_validator("namespace")
+    @classmethod
+    def _namespace_is_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("coding.rag.namespace must not be blank")
+        return stripped
+
+
+class ReviewConfig(StrictModel):
+    """Reviewer cost policy; the reviewer role is optional for v0 configs.
+
+    ``always`` reviews every applied change, ``risky`` reviews diffs touching
+    auth/security-like paths or more than 100 diff lines, and ``sample`` reviews
+    a deterministic 25% sample keyed by run/task. ``off`` keeps the v0 flow.
+    """
+
+    mode: Literal["off", "always", "risky", "sample"] = "always"
 
 
 class LimitsConfig(StrictModel):
@@ -358,9 +460,19 @@ class HostToolConfig(StrictModel):
 
 
 class CompatConfig(StrictModel):
-    """v0 accepts and prints these keys; they have no behaviour until v1."""
+    """v1 compatibility keys; fields become active as their feature ships."""
 
     V1_MARKER: ClassVar[str] = "v1"
+    ACTIVE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "read_agents_md",
+            "agents_md_max_bytes",
+            "read_skill_md",
+            "skill_body_max_bytes",
+            "skill_paths",
+            "allow_skill_workspace_management",
+        }
+    )
 
     read_agents_md: bool = False
     read_skill_md: bool = False
@@ -382,14 +494,16 @@ class CompatConfig(StrictModel):
 class CodingConfig(StrictModel):
     """The optional ``coding:`` block.
 
-    ``memory`` and ``decisions`` are not fields: they are v1 contracts and a
-    silent no-op would be worse than a validation error.
+    ``decisions`` is not a field: the decision-point bindings live in the
+    framework-level ``decisions`` block. ``memory`` is optional and keeps the
+    coding store's promotion mechanism disabled until explicitly configured.
     """
 
     enabled: bool = True
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     target: TargetConfig = Field(default_factory=TargetConfig)
     roles: RolesConfig | None = None
+    review: ReviewConfig = Field(default_factory=ReviewConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
@@ -399,14 +513,26 @@ class CodingConfig(StrictModel):
     interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)
     host_tools: list[HostToolConfig] = Field(default_factory=list)
     compat: CompatConfig = Field(default_factory=CompatConfig)
+    memory: MemoryConfig | None = None
+    rag: RagConfig = Field(default_factory=RagConfig)
+    mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _enabled_requires_roles(self) -> CodingConfig:
         if self.enabled and self.roles is None:
             raise ValueError(
-                "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier"
+                "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
             )
         return self
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _mcp_server_names_are_unique(cls, value: list[McpServerConfig]) -> list[McpServerConfig]:
+        names = [server.name for server in value]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"mcp_servers[].name must be unique; repeated: {', '.join(duplicates)}")
+        return value
 
     @field_validator("host_tools")
     @classmethod

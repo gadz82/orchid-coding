@@ -146,12 +146,25 @@ def test_unknown_key_names_the_key_and_the_accepted_shape() -> None:
     assert "sandbox" in message
 
 
-@pytest.mark.parametrize("key", ["memory", "decisions"])
+@pytest.mark.parametrize("key", ["decisions"])
 def test_v1_only_blocks_are_rejected(key: str) -> None:
     with pytest.raises(ValidationError) as caught:
         CodingConfig.model_validate(coding(**{key: {}}))
 
     assert key in str(caught.value)
+
+
+def test_memory_promotion_block_is_accepted_and_strict() -> None:
+    config = CodingConfig.model_validate(
+        coding(memory={"promotion": {"enabled": True, "scope_ceiling": "tenant", "expiry_days": 30}})
+    )
+
+    assert config.memory is not None
+    assert config.memory.promotion.enabled is True
+    assert config.memory.promotion.expiry_days == 30
+
+    with pytest.raises(ValidationError, match="unknown key"):
+        CodingConfig.model_validate(coding(memory={"promotion": {"bogus": True}}))
 
 
 def test_compat_validates_and_carries_a_v1_marker() -> None:
@@ -816,8 +829,12 @@ def test_loader_prints_the_resolution_with_effective_values(tmp_path: Path) -> N
     assert "max_diff_lines=600" in rendered
     assert "quota.models: fallback-model (escalation), planner-model (complex)" in rendered
     assert "host_tools: make (sha256 pinned: bbbbbbbbbbbb)" in rendered
-    assert "compat.read_agents_md: False (v1, inert)" in rendered
-    assert "compat.skill_paths: [] (v1, inert)" in rendered
+    assert "compat.read_agents_md: False (v1, active)" in rendered
+    assert "compat.agents_md_max_bytes: 32768 (v1, active)" in rendered
+    assert "compat.read_skill_md: False (v1, active)" in rendered
+    assert "compat.skill_body_max_bytes: 65536 (v1, active)" in rendered
+    assert "compat.skill_paths: [] (v1, active)" in rendered
+    assert "compat.allow_skill_workspace_management: False (v1, active)" in rendered
 
 
 def test_loader_quota_requires_every_role_primary_model(tmp_path: Path) -> None:
