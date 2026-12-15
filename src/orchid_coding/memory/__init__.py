@@ -29,13 +29,14 @@ from .proposal import (
     ProposalError,
     promotion_scope_allowed,
 )
-from .service import MemoryPromotionService, PromotionOutcome
+from .service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
 
 __all__ = [
     "EvidenceKind",
     "EvidenceRef",
     "MemoryAction",
     "MemoryDecision",
+    "MemoryDecisionError",
     "MemoryEvaluationError",
     "MemoryGate",
     "MemoryGateError",

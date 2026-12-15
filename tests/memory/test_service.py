@@ -462,3 +462,129 @@ async def test_promoted_memory_delimiters_are_neutralized_in_the_prompt(tmp_path
 
     assert messages.count("[END UNTRUSTED PROMOTED MEMORY]") == 1
     assert "[ESCAPED END UNTRUSTED PROMOTED MEMORY]" in messages
+
+
+@pytest.mark.asyncio
+async def test_enabled_promotion_requires_an_evaluator_while_disabled_short_circuits(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    try:
+        with pytest.raises(Exception) as caught:
+            await _service(store).propose(_proposal(), run_id=RUN_ID, tenant_key="tenant-a")
+        disabled = await _service(
+            store,
+            promotion=PromotionConfig(enabled=False),
+        ).propose(_proposal(), run_id=RUN_ID, tenant_key="tenant-a")
+        facade = _facade(store, tmp_path)
+        try:
+            with pytest.raises(Exception) as facade_error:
+                await facade.propose_memory(RUN_ID, _proposal())
+            injected = OrchidCodingAgent(
+                config=facade.config,
+                roles=facade.roles,
+                store=store,
+                workspace=WorkspaceGit(repository=tmp_path / "repository", worktree_root=tmp_path / "worktrees"),
+                memory_evaluator=_evaluator(),
+            )
+            try:
+                outcome = await injected.propose_memory(RUN_ID, _proposal())
+            finally:
+                await injected.close()
+        finally:
+            await facade.close()
+    finally:
+        await store.close()
+
+    assert getattr(caught.value, "code", None) == "promotion_invalid"
+    assert disabled.decision.action == "reject"
+    assert getattr(facade_error.value, "code", None) == "promotion_invalid"
+    assert outcome.decision.action == "promote"
+
+
+@pytest.mark.asyncio
+async def test_human_memory_decision_approves_rejects_and_is_tenant_scoped(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    await store.record_memory(
+        CodingMemory(
+            id="pending",
+            scope="tenant",
+            statement="Human decision needed.",
+            created_at=NOW_ISO,
+            status="proposed",
+            tenant_key="tenant-a",
+        )
+    )
+    await store.record_memory(
+        CodingMemory(
+            id="foreign",
+            scope="tenant",
+            statement="Other tenant row.",
+            created_at=NOW_ISO,
+            status="proposed",
+            tenant_key="tenant-b",
+        )
+    )
+    await store.record_memory(
+        CodingMemory(
+            id="pending-2",
+            scope="tenant",
+            statement="Second proposal.",
+            created_at=NOW_ISO,
+            status="proposed",
+            tenant_key="tenant-a",
+        )
+    )
+    facade = _facade(store, tmp_path)
+    try:
+        approved = await facade.decide_memory(RUN_ID, "pending", approve=True, feedback="looks durable")
+        with pytest.raises(Exception) as foreign:
+            await facade.decide_memory(RUN_ID, "foreign", approve=True)
+        with pytest.raises(Exception) as not_pending:
+            await facade.decide_memory(RUN_ID, "pending", approve=False)
+        rejected = await facade.decide_memory(RUN_ID, "pending-2", approve=False, feedback="not durable")
+        decisions = await store.list_decisions(RUN_ID)
+    finally:
+        await facade.close()
+
+    assert approved.status == "active" and approved.promoted_at is not None
+    assert rejected is not None and rejected.status == "rejected"
+    assert getattr(foreign.value, "code", None) == "memory_not_found"
+    assert getattr(not_pending.value, "code", None) == "memory_decision_invalid"
+    human = [decision for decision in decisions if decision.point == "memory_decision"]
+    assert len(human) == 2
+    assert all(decision.provider == "(human)" for decision in human)
+    assert json.loads(human[0].outcome)["decision"] == "approve"
+    assert json.loads(human[-1].outcome)["decision"] == "reject"
+
+
+@pytest.mark.asyncio
+async def test_conflicting_global_proposal_persists_a_tenant_neutral_row(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+    await store.record_memory(
+        CodingMemory(
+            id="existing-global",
+            scope="global",
+            statement="The repository uses tabs for indentation.",
+            created_at=NOW_ISO,
+            status="active",
+            tenant_key=None,
+        )
+    )
+    try:
+        outcome = await _service(
+            store,
+            evaluator=_evaluator("global"),
+            promotion=PromotionConfig(enabled=True, scope_ceiling="global"),
+        ).propose(
+            _proposal("The repository does not use tabs for indentation."),
+            run_id=RUN_ID,
+            tenant_key="tenant-a",
+        )
+        stored = await store.get_memory(outcome.memory_id) if outcome.memory_id else None
+    finally:
+        await store.close()
+
+    assert outcome.decision.action == "escalate"
+    assert stored is not None
+    assert stored.scope == "global"
+    assert stored.status == "conflicted"
+    assert stored.tenant_key is None

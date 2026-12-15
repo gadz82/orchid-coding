@@ -157,6 +157,8 @@ def build_app(
     )
     host_tools_app = typer.Typer(name="host-tools", help="Inspect declared host tools.")
     app.add_typer(host_tools_app, name="host-tools")
+    memory_app = typer.Typer(name="memory", help="Inspect and decide promoted memory proposals.")
+    app.add_typer(memory_app, name="memory")
 
     def launch_repl(workspace: Path | None) -> None:
         target = Path(workspace).expanduser() if workspace is not None else Path.cwd()
@@ -422,6 +424,63 @@ def build_app(
                 f"calls={row.get('calls')} estimated={row.get('estimated')}"
             )
 
+    @memory_app.command("list")
+    def memory_list_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id whose tenant memory is listed.")],
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """List memory rows visible to the run tenant."""
+
+        async def action(coder: Any) -> None:
+            items = await coder.proposals(run_id)
+            rows = [_memory_payload(item) for item in items]
+            if json_output:
+                typer.echo(json.dumps(rows, sort_keys=True))
+                return
+            if not rows:
+                typer.echo("no memory rows")
+                return
+            for row in rows:
+                typer.echo(
+                    f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} "
+                    f"tenant={row.get('tenant_key')} {row.get('statement')}"
+                )
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @memory_app.command("approve")
+    def memory_approve_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        memory_id: Annotated[str, typer.Argument(help="The memory row id.")],
+        feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Approve one proposed or conflicted memory row."""
+
+        async def action(coder: Any) -> None:
+            item = await coder.decide_memory(run_id, memory_id, approve=True, feedback=feedback)
+            _print_memory(item, json_output=json_output)
+
+        _execute(factory, config, None, action, json_output=json_output)
+
+    @memory_app.command("reject")
+    def memory_reject_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        memory_id: Annotated[str, typer.Argument(help="The memory row id.")],
+        feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
+        config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+    ) -> None:
+        """Reject one proposed or conflicted memory row."""
+
+        async def action(coder: Any) -> None:
+            item = await coder.decide_memory(run_id, memory_id, approve=False, feedback=feedback)
+            _print_memory(item, json_output=json_output)
+
+        _execute(factory, config, None, action, json_output=json_output)
+
     @host_tools_app.command("list")
     def host_tools_list_command(
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
@@ -442,6 +501,35 @@ def build_app(
             typer.echo(f"{row.get('name')}: {state} sha256={str(row.get('sha256'))[:12]}")
 
     return app
+
+
+def _memory_payload(item: Any) -> dict[str, Any]:
+    def get(name: str, default: Any = None) -> Any:
+        if isinstance(item, Mapping):
+            return item.get(name, default)
+        return getattr(item, name, default)
+
+    evidence = get("evidence", ()) or ()
+    provenance = get("provenance", ()) or ()
+    return {
+        "id": get("id"),
+        "scope": get("scope"),
+        "status": get("status"),
+        "statement": get("statement"),
+        "tenant_key": get("tenant_key"),
+        "confidence": get("confidence"),
+        "evidence": [dict(entry) if isinstance(entry, Mapping) else entry for entry in evidence],
+        "provenance": list(provenance),
+        "expires_at": get("expires_at"),
+    }
+
+
+def _print_memory(item: Any, *, json_output: bool) -> None:
+    row = _memory_payload(item)
+    if json_output:
+        typer.echo(json.dumps(row, sort_keys=True))
+        return
+    typer.echo(f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} {row.get('statement')}")
 
 
 def _goal_from_options(goal: str | None, task_file: Path | None, *, json_output: bool) -> str:

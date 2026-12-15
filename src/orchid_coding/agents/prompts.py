@@ -24,6 +24,7 @@ from typing import Any, ClassVar
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..edit.ir import SymbolAnchor, SymbolEdit
+from ..memory.proposal import PromotionProposal, ProposalError
 from ..run.task import CodingTaskSpec
 from .roles import CodingRole
 
@@ -31,11 +32,13 @@ __all__ = [
     "IMPLEMENTER_SCHEMA",
     "PLANNER_SCHEMA",
     "ImplementerMessage",
+    "ImplementerResponse",
     "PlannerMessage",
     "PromptParseError",
     "build_implementer_messages",
     "build_planner_messages",
     "parse_implementer_response",
+    "parse_implementer_result",
     "parse_planner_response",
 ]
 
@@ -64,6 +67,16 @@ IMPLEMENTER_SCHEMA = """{
       "op": "replace",
       "new_text": "the exact text to emit",
       "rationale": "why this edit is needed"
+    }
+  ],
+  "memory_proposals": [
+    {
+      "kind": "convention",
+      "statement": "durable fact worth remembering",
+      "evidence": [{"kind": "path", "value": "repository/relative/path.py"}],
+      "source_scope": "run",
+      "proposed_scope": "tenant",
+      "confidence": 0.8
     }
   ]
 }"""
@@ -103,6 +116,14 @@ class PlannerMessage:
 
     def as_list(self) -> list[SystemMessage | HumanMessage]:
         return [self.system, self.human]
+
+
+@dataclass(frozen=True, slots=True)
+class ImplementerResponse:
+    """Parsed implementer edits plus any explicit memory proposals."""
+
+    edits: tuple[SymbolEdit, ...]
+    memory_proposals: tuple[PromotionProposal, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,16 +236,36 @@ def parse_planner_response(text: str) -> tuple[CodingTaskSpec, ...]:
 def parse_implementer_response(text: str) -> tuple[SymbolEdit, ...]:
     """Parse the implementer's edit list and reject every malformed anchor."""
 
+    return parse_implementer_result(text).edits
+
+
+def parse_implementer_result(text: str) -> ImplementerResponse:
+    """Parse edits plus optional explicit memory proposals from one response."""
+
     data = _extract_object(text, expected_key="edits", missing_code="missing_edits")
-    unknown = set(data) - {"edits"}
+    unknown = set(data) - {"edits", "memory_proposals"}
     if unknown:
         raise PromptParseError("invalid_edits", f"unknown top-level key(s): {', '.join(sorted(unknown))}")
     raw_edits = data["edits"]
     if not isinstance(raw_edits, Sequence) or isinstance(raw_edits, (str, bytes)):
         raise PromptParseError("invalid_edits", "edits must be a JSON array")
+    raw_proposals = data.get("memory_proposals", [])
+    if not isinstance(raw_proposals, Sequence) or isinstance(raw_proposals, (str, bytes)):
+        raise PromptParseError("invalid_memory_proposal", "memory_proposals must be a JSON array")
     if not raw_edits:
         raise PromptParseError("empty_edits", "the implementer returned no edits")
-    return tuple(_parse_edit(raw_edit, index) for index, raw_edit in enumerate(raw_edits, start=1))
+    proposals: list[PromotionProposal] = []
+    for index, raw in enumerate(raw_proposals, start=1):
+        if not isinstance(raw, Mapping):
+            raise PromptParseError("invalid_memory_proposal", f"memory proposal {index} must be an object")
+        try:
+            proposals.append(PromotionProposal.from_dict(dict(raw)))
+        except ProposalError as exc:
+            raise PromptParseError("invalid_memory_proposal", f"memory proposal {index}: {exc}") from exc
+    return ImplementerResponse(
+        edits=tuple(_parse_edit(raw_edit, index) for index, raw_edit in enumerate(raw_edits, start=1)),
+        memory_proposals=tuple(proposals),
+    )
 
 
 def _parse_edit(raw_edit: Any, index: int) -> SymbolEdit:

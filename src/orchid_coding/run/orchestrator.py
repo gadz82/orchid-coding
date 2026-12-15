@@ -42,7 +42,7 @@ from ..agents.prompts import (
     PromptParseError,
     build_implementer_messages,
     build_planner_messages,
-    parse_implementer_response,
+    parse_implementer_result,
     parse_planner_response,
 )
 from ..agents.reviewer import (
@@ -71,6 +71,7 @@ from ..context.assembler import (
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
+from ..memory.evaluator import MemoryPromotionEvaluator
 from ..memory.gates import MemoryGate
 from ..memory.service import MemoryPromotionService
 from ..quota.counting import CountingChatModel, extract_usage
@@ -219,6 +220,7 @@ class CodingOrchestrator:
         review_config: ReviewConfig | None = None,
         declared_tools: Mapping[str, Any] | None = None,
         promotion_config: PromotionConfig | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
         code_rag: Any | None = None,
     ) -> None:
         self._roles = roles
@@ -250,6 +252,7 @@ class CodingOrchestrator:
             self._memory_service = MemoryPromotionService(
                 self._store,
                 gate=MemoryGate(promotion_config, clock=self._now),
+                evaluator=memory_evaluator,
                 clock=self._now,
             )
         self._models: dict[str, BaseChatModel] = {}
@@ -393,11 +396,13 @@ class CodingOrchestrator:
             else:
                 tokens_used += _usage_total(response, messages)
                 try:
-                    edits = parse_implementer_response(_response_text(response))
+                    parsed = parse_implementer_result(_response_text(response))
+                    edits = parsed.edits
                 except PromptParseError as exc:
                     failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                 else:
                     last_edits = edits
+                    await self._record_memory_proposals(task, context, parsed.memory_proposals)
                     if edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
                         return await self._pause(
                             task,
@@ -619,6 +624,52 @@ class CodingOrchestrator:
             body = _clip(str(getattr(document, "page_content", "")), _FEEDBACK_OUTPUT_CHARS)
             rendered.append(f"[{path}:{lineno}] {qualname}\n{body}")
         return "\n\n".join(rendered)
+
+    async def _record_memory_proposals(
+        self,
+        task: RunTask,
+        context: RunContext,
+        proposals: Sequence[Any],
+    ) -> None:
+        """Persist explicit implementer memory proposals through the audited service."""
+
+        if not proposals:
+            return
+        if self._memory_service is None:
+            await self._record_rule(
+                task,
+                "memory_proposal",
+                {"status": "ignored", "reason": "memory.promotion is disabled", "count": len(proposals)},
+            )
+            return
+        for proposal in proposals:
+            normalized = replace(
+                proposal,
+                evidence=tuple(replace(entry, run_id=entry.run_id or task.run_id) for entry in proposal.evidence),
+            )
+            try:
+                outcome = await self._memory_service.propose(
+                    normalized,
+                    run_id=task.run_id,
+                    tenant_key=context.tenant_key,
+                )
+            except Exception as exc:  # noqa: BLE001 - an invalid proposal is an audited task note, never a crash
+                await self._record_rule(
+                    task,
+                    "memory_proposal",
+                    {"status": "rejected", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+                continue
+            await self._record_rule(
+                task,
+                "memory_proposal",
+                {
+                    "status": outcome.decision.action,
+                    "decision_id": outcome.decision_id,
+                    "memory_id": outcome.memory_id,
+                    "requires_human": outcome.decision.requires_human,
+                },
+            )
 
     async def _record_rule_global(self, run_id: str, point: str, payload: Mapping[str, Any]) -> None:
         try:

@@ -25,7 +25,15 @@ from .evaluator import MemoryPromotionEvaluator
 from .gates import MemoryDecision, MemoryGate, demote_if_stale
 from .proposal import PromotionProposal
 
-__all__ = ["MemoryPromotionService", "PromotionOutcome"]
+__all__ = ["MemoryDecisionError", "MemoryPromotionService", "PromotionOutcome"]
+
+
+class MemoryDecisionError(RuntimeError):
+    """A human memory decision targets an unknown, foreign or non-pending row."""
+
+    def __init__(self, detail: str, *, code: str = "memory_decision_invalid") -> None:
+        self.code = code
+        super().__init__(detail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,9 +86,15 @@ class MemoryPromotionService:
     ) -> PromotionOutcome:
         """Evaluate, gate, audit and persist one explicit proposal."""
 
-        now = self._now()
         if not self._gate.enabled:
             return PromotionOutcome(decision=MemoryDecision("reject", "memory.promotion is disabled"))
+        if self._evaluator is None:
+            raise MemoryDecisionError(
+                "memory.promotion is enabled but no evaluator was supplied; "
+                "inject MemoryPromotionEvaluator so every proposal is audited",
+                code="promotion_invalid",
+            )
+        now = self._now()
         effective = proposal
         evaluation = None
         decision_id: str | None = None
@@ -165,7 +179,7 @@ class MemoryPromotionService:
                     evidence=tuple(entry.as_dict() for entry in effective.evidence),
                     provenance=tuple(entry.run_id for entry in effective.evidence if entry.run_id is not None),
                     status="conflicted",
-                    tenant_key=tenant_key,
+                    tenant_key=None if effective.proposed_scope == "global" else tenant_key,
                     updated_at=_iso(now),
                 )
                 stored = await self._store.record_memory(item)
@@ -180,6 +194,51 @@ class MemoryPromotionService:
             decision_id=decision_id or gate_id,
             memory_id=memory_id,
         )
+
+    async def decide(
+        self,
+        memory_id: str,
+        *,
+        run_id: str,
+        tenant_key: str | None,
+        approve: bool,
+        feedback: str | None = None,
+    ) -> CodingMemory:
+        """Approve or reject one pending proposed/conflicted row with a durable decision."""
+
+        now = self._now()
+        item = await self._store.get_memory(memory_id)
+        if item is None or not self._visible([item], tenant_key):
+            raise MemoryDecisionError(f"coding memory {memory_id!r} was not found", code="memory_not_found")
+        if item.status not in {"proposed", "conflicted"}:
+            raise MemoryDecisionError(
+                f"coding memory {memory_id!r} is {item.status!r}; only proposed/conflicted rows can be decided"
+            )
+        updated = await self._store.update_memory(
+            memory_id,
+            at=_iso(now),
+            status="active" if approve else "rejected",
+            promoted_at=_iso(now) if approve else item.promoted_at,
+        )
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                point="memory_decision",
+                provider="(human)",
+                outcome=json.dumps(
+                    {
+                        "memory_id": memory_id,
+                        "decision": "approve" if approve else "reject",
+                        "feedback": feedback,
+                        "tenant_key": tenant_key,
+                    },
+                    sort_keys=True,
+                ),
+                created_at=_iso(now),
+            )
+        )
+        return updated
 
     async def active_memory(
         self,
