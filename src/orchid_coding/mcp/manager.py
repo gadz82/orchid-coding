@@ -93,10 +93,11 @@ class CodingMcpManager:
             host_env=host_env,
         )
         warm_cache = getattr(client, "warm_cache", None)
-        if callable(warm_cache):
-            await warm_cache(
-                OrchidAuthContext(access_token="coding-mcp", tenant_key="coding"),
-            )
+        if not callable(warm_cache):
+            raise TypeError("the MCP client factory returned a client without warm_cache()")
+        await warm_cache(
+            OrchidAuthContext(access_token="coding-mcp", tenant_key="coding"),
+        )
         now = self._now()
         if now.tzinfo is None:
             now = now.replace(tzinfo=UTC)

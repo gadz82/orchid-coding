@@ -212,6 +212,13 @@ class _NullExecutor:
         return None
 
 
+async def _dispose_best_effort(sandbox: OrchidSandbox) -> None:
+    try:
+        await sandbox.dispose()
+    except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+        pass
+
+
 class _CoordinatedSandbox(OrchidSandbox):
     """Proxy that serializes sandbox disposal against in-flight MCP launches."""
 
@@ -443,11 +450,13 @@ class OrchidCodingAgent:
             return
         self._closed = True
         sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
-        for sandbox in sandboxes.values():
-            try:
-                await sandbox.dispose()
-            except Exception:  # noqa: BLE001, S110 - closing the store still has to run
-                pass
+        for run_id, sandbox in sandboxes.items():
+            lock = self._mcp_locks.get(run_id)
+            if lock is None:
+                await _dispose_best_effort(sandbox)
+            else:
+                async with lock:
+                    await _dispose_best_effort(sandbox)
         self._run_sandboxes.clear()
         self._mcp_locks.clear()
         try:
