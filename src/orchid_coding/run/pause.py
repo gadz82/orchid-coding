@@ -112,6 +112,7 @@ class CodingApprovalRequest:
     path: str | None = None
     before_sha256: str | None = None
     after_sha256: str | None = None
+    context_content: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +259,7 @@ class PauseManager:
                 "path": request.path,
                 "before_sha256": request.before_sha256,
                 "after_sha256": request.after_sha256,
+                "context_content": request.context_content,
             },
             created_at=self._iso(self._now()),
         )
@@ -406,10 +408,18 @@ class PauseManager:
             raise ApprovalInvalidError("agents_md_write needs the context-file path it approves")
         for name in ("before_sha256", "after_sha256"):
             digest = getattr(request, name)
-            if digest is not None and (
-                not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
-            ):
+            if digest is not None and not _is_sha256(digest):
                 raise ApprovalInvalidError(f"agents_md_write {name} must be a lowercase 64-character SHA-256 digest")
+        if request.kind == "agents_md_write":
+            for name in ("before_sha256", "after_sha256"):
+                if getattr(request, name) is None:
+                    raise ApprovalInvalidError(f"agents_md_write needs {name} bound to the proposal")
+            if (
+                not isinstance(request.context_content, str)
+                or not request.context_content.strip()
+                or len(request.context_content) > 20_000
+            ):
+                raise ApprovalInvalidError("agents_md_write needs the context content it approves (max 20000 chars)")
         if not request.summary or not request.summary.strip():
             raise ApprovalInvalidError("the approval request needs a summary")
         if not isinstance(request.diff, str):
@@ -496,9 +506,12 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
     hashes = {}
     for name in ("before_sha256", "after_sha256"):
         digest = payload.get(name)
-        if digest is not None and not isinstance(digest, str):
+        if digest is not None and not _is_sha256(digest):
             raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed {name}")
         hashes[name] = digest
+    context_content = payload.get("context_content")
+    if context_content is not None and (not isinstance(context_content, str) or len(context_content) > 20_000):
+        raise ApprovalInvalidError(f"approval {approval.id!r} has malformed context_content")
     return CodingApprovalRequest(
         run_id=approval.run_id,
         task_id=task_id,
@@ -510,4 +523,9 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
         path=path,
         before_sha256=hashes["before_sha256"],
         after_sha256=hashes["after_sha256"],
+        context_content=context_content,
     )
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)

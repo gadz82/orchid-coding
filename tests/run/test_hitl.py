@@ -319,19 +319,27 @@ async def test_agents_md_write_must_be_high_risk(store: OrchidSQLiteCodingStore)
     run = await _seed_run(store)
     manager = PauseManager(store, clock=FakeClock())
 
-    with pytest.raises(ApprovalInvalidError, match="high-risk"):
-        await manager.pause(
-            run,
-            replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="medium"),
+    def bound(**changes):
+        base = _request(kind="agents_md_write", path="AGENTS.md")
+        base = replace(
+            base,
+            risk="high",
+            before_sha256="a" * 64,
+            after_sha256="b" * 64,
+            context_content="managed guidance",
         )
+        return replace(base, **changes)
 
-    with pytest.raises(ApprovalInvalidError, match="context-file path"):
-        await manager.pause(run, replace(_request(kind="agents_md_write"), risk="high"))
+    with pytest.raises(ApprovalInvalidError, match="high-risk"):
+        await manager.pause(run, bound(risk="medium"))
 
-    outcome = await manager.pause(
-        run,
-        replace(_request(kind="agents_md_write", path="AGENTS.md"), risk="high"),
-    )
+    with pytest.raises(ApprovalInvalidError, match="agents_md_write needs"):
+        await manager.pause(run, replace(bound(before_sha256=None, after_sha256=None), path="AGENTS.md"))
+
+    with pytest.raises(ApprovalInvalidError, match="context content"):
+        await manager.pause(run, bound(context_content=None))
+
+    outcome = await manager.pause(run, bound())
     assert outcome.required is True
 
 

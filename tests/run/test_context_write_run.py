@@ -23,6 +23,7 @@ from tests.run.test_orchestrator import (
     FakeModelFactory,
     FakeSandbox,
     _context,
+    _implementer_json,
     _ok,
     _roles,
     _task,
@@ -272,3 +273,48 @@ async def test_reviewer_sees_context_write_diff_and_outcome_records_it(tmp_path:
     assert "FIRST_CONTEXT_RULE" in reviewer_messages[0]
     assert "SECOND_CONTEXT_RULE" in reviewer_messages[1]
     assert "SECOND_CONTEXT_RULE" in (root / "AGENTS.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_resume_applies_approved_context_write_even_when_model_omits_it(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    clock = FakeClock(NOW)
+    long_content = "A" * 5000
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [
+                AIMessage(content=_context_write_json(content=long_content)),
+                AIMessage(content=_implementer_json()),
+            ]
+        }
+    )
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_ok()]),
+        applier_factory=FakeApplierFactory(),
+        pause_manager=PauseManager(store, clock=clock),
+        limits=LimitsConfig(max_attempts_per_task=1),
+        clock=clock,
+    )
+    context = replace(_context(root), tenant_key="tenant-a")
+    try:
+        first = await orchestrator.execute(_task(1), context)
+        approval = (await store.list_approvals(RUN_ID))[0]
+        await store.decide_approval(approval.id, "approve", at=NOW_ISO)
+        # Resume returns no context_write at all; the approved write must still apply.
+        second = await orchestrator.execute(_task(1), context)
+        written = (root / "AGENTS.md").read_text(encoding="utf-8")
+        edits = await store.list_edits(RUN_ID)
+    finally:
+        await store.close()
+
+    assert first.status == "paused"
+    assert second.status == "committed"
+    assert long_content in written
+    assert edits[0].op == "context_write"
+    payload = second.payload["edits"]
+    assert payload[0]["op"] == "context_write"
+    assert len(payload[0]["new_text"]) < len(long_content)

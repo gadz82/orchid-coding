@@ -224,7 +224,7 @@ also public for embedders). Managed context writes use the delimited
   `memory_decision` row; approving a `conflicted` row also marks conflicting active rows of the
   same scope/tenant `stale` so contradictory statements no longer enter prompts. Model-written
   `memory_proposals` are capped at 3 entries/1000 statement
-  chars/8 evidence entries per response, have their evidence stamped with the current run id, and
+  chars/8 evidence entries of 300 chars per response, have their evidence stamped with the current run id, and
   share the per-task call ceiling; duplicate pending/conflicted statements merge evidence without a
   new evaluator call. Memory rows carry `tenant_key` (v004 migration); every run report, facade
   read and run prompt is tenant-filtered. At task-context build, active memory is revalidated

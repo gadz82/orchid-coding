@@ -410,32 +410,35 @@ class CodingOrchestrator:
                     last_edits = edits
                     last_memory_proposals = parsed.memory_proposals
                     context_failure: _Failure | None = None
-                    if parsed.context_write is not None:
-                        try:
+                    try:
+                        if parsed.context_write is not None:
                             write_result = await self._process_context_write(task, context, parsed.context_write)
-                        except ContextWriteError as exc:
-                            context_failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                         else:
-                            if isinstance(write_result, tuple):
-                                detail, diff_text, path, before_sha, after_sha = write_result
-                                return await self._pause(
-                                    task,
-                                    "agents_md_write",
-                                    detail,
-                                    kind="agents_md_write",
-                                    verdict=last_verdict,
-                                    proposed=edits,
-                                    applied=tuple(applied),
-                                    verifier_runs=last_verifier,
-                                    attempt=attempt,
-                                    reviews=reviews,
-                                    diff=diff_text,
-                                    path=path,
-                                    before_sha256=before_sha,
-                                    after_sha256=after_sha,
-                                )
-                            if write_result is not None:
-                                applied.append(write_result)
+                            write_result = await self._apply_approved_context_write(task, context)
+                    except ContextWriteError as exc:
+                        context_failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
+                    else:
+                        if isinstance(write_result, tuple):
+                            detail, diff_text, path, before_sha, after_sha, content = write_result
+                            return await self._pause(
+                                task,
+                                "agents_md_write",
+                                detail,
+                                kind="agents_md_write",
+                                verdict=last_verdict,
+                                proposed=edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                                diff=diff_text,
+                                path=path,
+                                before_sha256=before_sha,
+                                after_sha256=after_sha,
+                                context_content=content,
+                            )
+                        if write_result is not None:
+                            applied.append(write_result)
                     if context_failure is not None:
                         failure = context_failure
                     elif edit_rounds + len(edits) > self._limits.max_edit_rounds_per_task:
@@ -669,7 +672,7 @@ class CodingOrchestrator:
         task: RunTask,
         context: RunContext,
         request: ContextWriteRequest,
-    ) -> _AppliedEdit | tuple[str, str, str, str, str] | None:
+    ) -> _AppliedEdit | tuple[str, str, str, str, str, str] | None:
         """Apply an approved managed-block write or return a pause description."""
 
         proposal = plan_context_write(
@@ -693,18 +696,7 @@ class CodingOrchestrator:
         approvals = await self._store.list_approvals(task.run_id)
         matching = []
         for approval in approvals:
-            if (
-                approval.kind != "agents_md_write"
-                or approval.task_id != task.id
-                or not isinstance(approval.request, Mapping)
-                or approval.request.get("path") != proposal.path
-            ):
-                continue
-            approved_before = approval.request.get("before_sha256")
-            approved_after = approval.request.get("after_sha256")
-            if approved_before is not None and approved_before != proposal.before_sha256:
-                continue
-            if approved_after is not None and approved_after != proposal.after_sha256:
+            if not self._approval_matches_proposal(approval, task, proposal):
                 continue
             matching.append(approval)
         approved = [
@@ -717,10 +709,85 @@ class CodingOrchestrator:
                 proposal.path,
                 proposal.before_sha256,
                 proposal.after_sha256,
+                request.content,
             )
+        return await self._apply_context_proposal(task, proposal, approved[-1])
+
+    async def _apply_approved_context_write(
+        self,
+        task: RunTask,
+        context: RunContext,
+    ) -> _AppliedEdit | None:
+        """Apply the latest hash-bound approved write even if the model omitted it."""
+
+        approvals = await self._store.list_approvals(task.run_id)
+        candidates = [
+            approval
+            for approval in approvals
+            if approval.kind == "agents_md_write"
+            and approval.task_id == task.id
+            and approval.decision == "approve"
+            and approval.decided_at is not None
+            and isinstance(approval.request, Mapping)
+            and isinstance(approval.request.get("context_content"), str)
+        ]
+        if not candidates:
+            return None
+        approval = candidates[-1]
+        request = approval.request
+        path = request.get("path")
+        content = request.get("context_content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ContextWriteError(
+                "the approved context write is malformed",
+                code="context_write_approval_mismatch",
+            )
+        proposal = plan_context_write(
+            context.workspace.root,
+            path,
+            content,
+            run_id=task.run_id,
+            allow_skill_workspace_management=self._compat_config.allow_skill_workspace_management,
+        )
+        if request.get("before_sha256") != proposal.before_sha256:
+            raise ContextWriteError(
+                "the context file changed after the approved plan",
+                code="context_write_stale",
+            )
+        if request.get("after_sha256") != proposal.after_sha256:
+            raise ContextWriteError(
+                "the stored content does not match the approved hashes",
+                code="context_write_approval_mismatch",
+            )
+        edits = await self._store.list_edits(task.run_id)
+        already = any(
+            edit.op == "context_write"
+            and edit.task_id == task.id
+            and edit.path == proposal.path
+            and edit.before_hash == proposal.before_sha256
+            and edit.after_hash == proposal.after_sha256
+            for edit in edits
+        )
+        if already or not proposal.changed:
+            return None
+        return await self._apply_context_proposal(task, proposal, approval)
+
+    def _approval_matches_proposal(self, approval: Any, task: RunTask, proposal: Any) -> bool:
+        if (
+            approval.kind != "agents_md_write"
+            or approval.task_id != task.id
+            or not isinstance(approval.request, Mapping)
+            or approval.request.get("path") != proposal.path
+        ):
+            return False
+        approved_before = approval.request.get("before_sha256")
+        approved_after = approval.request.get("after_sha256")
+        return approved_before == proposal.before_sha256 and approved_after == proposal.after_sha256
+
+    async def _apply_context_proposal(self, task: RunTask, proposal: Any, approval: Any) -> _AppliedEdit:
         result = await apply_context_write(
             proposal,
-            approval=approved[-1],
+            approval=approval,
             store=self._store,
             at=self._iso(self._now()),
         )
@@ -1066,6 +1133,7 @@ class CodingOrchestrator:
         path: str | None = None,
         before_sha256: str | None = None,
         after_sha256: str | None = None,
+        context_content: str | None = None,
     ) -> TaskOutcome:
         await self._record_rule(
             task,
@@ -1094,6 +1162,7 @@ class CodingOrchestrator:
                     path=path,
                     before_sha256=before_sha256,
                     after_sha256=after_sha256,
+                    context_content=context_content,
                 )
                 try:
                     outcome = await self._pause_manager.pause(run, request)
