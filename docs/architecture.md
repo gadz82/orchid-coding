@@ -137,11 +137,16 @@ router never synthesizes a token and never imports `orchid_api`. Its facade reso
 discovery can mount it before a facade/config is available (requests return `503` when truly
 unconfigured). A config path without a host signal emitter dispatches accepted submissions to a
 local background facade task (202 + `Location`); a host `signal_emitter` can be passed on the
-router config. Routes: `POST /coding/runs` (async submit, 202, `Location`), `GET /coding/runs`,
+router config. Accepted submissions are reported as tenant-filtered `queued` rows by
+`GET /coding/runs/{id}`/`GET /coding/runs` until the durable run row exists; a pre-row background
+failure is persisted as a failed tenant-owned run with detail, and `facade.close()` cancels/awaits
+the local dispatcher tasks before closing the store. Routes: `POST /coding/runs` (async submit,
+202, `Location`), `GET /coding/runs`,
 `GET /coding/runs/{id}` (status + pending approval), `GET /coding/runs/{id}/diff` (capped text),
 `POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and
 `POST /coding/runs/{id}/abort`. Every run read/decision is tenant-filtered by the durable
-`tenant_key`; missing or foreign runs return 404. `orchid-api` passes a request-shaped auth adapter
+`tenant_key`; missing or foreign runs return 404, and queued submissions return 404 on approval/
+diff/abort until a durable run exists. `orchid-api` passes a request-shaped auth adapter
 that extracts `Authorization`/`x-auth-domain` and calls `get_auth_context`; missing/bad auth never
 returns 500.
 

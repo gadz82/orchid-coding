@@ -314,7 +314,11 @@ excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are
   discovers and mounts the router with its request-shaped auth adapter; `orchid-coding` never
   imports `orchid_api`. A config path without an injected host `signal_emitter` uses a router-local
   in-process background dispatcher (so the 202 submission still starts asynchronously in that
-  process); pass `signal_emitter` on the router config to use the host emitter instead.
+  process); pass `signal_emitter` on the router config to use the host emitter instead. Before the
+  run row exists, tenant-filtered `GET /coding/runs/{id}`/`GET /coding/runs` report the submission
+  as `queued`; a background failure before row creation is persisted as a failed tenant-owned run
+  with its detail, and `facade.close()` cancels/awaits local dispatcher tasks before closing the
+  store.
 - **Live feedback:** facade `send_feedback(run_id, text, *, idempotency_key=None)` for live async
   runs (`start`/`start_run_task`/live resume), `submit_feedback` signal
   `coding.feedback.requested`, Bloom runner idempotent `send_feedback`/`handle_feedback_signal`,

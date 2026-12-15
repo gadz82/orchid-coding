@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -449,6 +450,12 @@ class OrchidCodingAgent:
         if self._closed:
             return
         self._closed = True
+        closer = getattr(self._signal_emitter, "aclose", None)
+        if callable(closer):
+            try:
+                await closer()
+            except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+                pass
         sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
         for run_id, sandbox in sandboxes.items():
             lock = self._mcp_locks.get(run_id)
@@ -519,6 +526,52 @@ class OrchidCodingAgent:
         )
         task.add_done_callback(lambda _task, rid=run_id: self._live_sessions.discard(rid))
         return run_id, task
+
+    async def record_submission_failure(
+        self,
+        run_id: str,
+        coding_input: Mapping[str, Any],
+        detail: str,
+    ) -> None:
+        """Persist one pre-row async submission failure as a failed, tenant-owned run."""
+
+        await self._ensure_open()
+        if not isinstance(run_id, str) or not run_id.strip():
+            return
+        if await self._store.get_run(run_id) is not None:
+            return
+        now = self._now().isoformat()
+        goal = coding_input.get("goal")
+        tenant_key = coding_input.get("tenant_key")
+        base_ref = coding_input.get("base_ref") or self._config.workspace.base_ref
+        try:
+            await self._store.create_run(
+                CodingRun(
+                    id=run_id,
+                    goal=str(goal) if goal else "coding run",
+                    status="failed",
+                    workspace_path="",
+                    created_at=now,
+                    updated_at=now,
+                    base_ref=str(base_ref) if base_ref else None,
+                    tenant_key=str(tenant_key) if tenant_key else None,
+                    finished_at=now,
+                )
+            )
+        except Exception:
+            if await self._store.get_run(run_id) is not None:
+                return
+            raise
+        await self._store.record_decision(
+            CodingDecision(
+                id=uuid.uuid4().hex,
+                run_id=run_id,
+                point="run_outcome",
+                provider="(session)",
+                outcome=json.dumps({"status": "failed", "detail": detail}, sort_keys=True),
+                created_at=now,
+            )
+        )
 
     async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""

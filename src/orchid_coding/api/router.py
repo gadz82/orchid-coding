@@ -84,6 +84,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
     facade = _LazyFacade(config)
     router = APIRouter(prefix="/coding", tags=["coding"])
     owners: dict[str, str] = {}
+    queued: dict[str, dict[str, str]] = {}
+    queued_marker = object()
 
     async def auth_dependency(request: Request) -> Any:
         auth = await _call_auth(get_auth, request)
@@ -134,9 +136,19 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             except CodingFacadeError:
                 run = None
         if run is None:
+            pending = queued.get(run_id)
+            if pending is not None and pending.get("tenant") == tenant_of(auth):
+                return queued_marker
             raise HTTPException(status_code=404, detail="coding run not found")
+        queued.pop(run_id, None)
         durable_owner = getattr(run, "tenant_key", None) if not isinstance(run, bool) else None
         if (durable_owner or owner_of(run_id)) != tenant_of(auth):
+            raise HTTPException(status_code=404, detail="coding run not found")
+        return run
+
+    async def ensure_durable_run(run_id: str, auth: Any) -> Any:
+        run = await ensure_run(run_id, auth)
+        if run is queued_marker:
             raise HTTPException(status_code=404, detail="coding run not found")
         return run
 
@@ -160,6 +172,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         owners[run_id] = tenant_of(auth)
+        queued[run_id] = {"tenant": tenant_of(auth), "goal": body.goal}
         return JSONResponse(
             status_code=202,
             content={"run_id": run_id, "status": "queued"},
@@ -177,12 +190,30 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         if store is None:
             return {"runs": [], "limit": limit, "offset": offset}
         rows = await store.list_runs(limit=None)
+        known = {run.id for run in rows}
+        queued_rows = []
+        for run_id, entry in list(queued.items()):
+            if run_id in known:
+                queued.pop(run_id, None)
+                continue
+            if entry.get("tenant") == tenant:
+                queued_rows.append({"id": run_id, "run_id": run_id, "goal": entry.get("goal"), "status": "queued"})
         visible = [_run_row(run) for run in rows if (getattr(run, "tenant_key", None) or owner_of(run.id)) == tenant]
+        visible.extend(queued_rows)
         return {"runs": visible[offset : offset + limit], "limit": limit, "offset": offset}
 
     @router.get("/runs/{run_id}")
     async def get_run(run_id: str, auth: Any = Depends(auth_dependency)) -> dict[str, Any]:  # noqa: B008
-        await ensure_run(run_id, auth)
+        ensured = await ensure_run(run_id, auth)
+        if ensured is queued_marker:
+            entry = queued.get(run_id) or {}
+            return {
+                "id": run_id,
+                "run_id": run_id,
+                "goal": entry.get("goal"),
+                "status": "queued",
+                "pending_approval": None,
+            }
         store = await open_store()
         try:
             status = await facade.status(run_id)
@@ -210,7 +241,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
 
     @router.get("/runs/{run_id}/diff")
     async def get_diff(run_id: str, auth: Any = Depends(auth_dependency)) -> PlainTextResponse:  # noqa: B008
-        await ensure_run(run_id, auth)
+        await ensure_durable_run(run_id, auth)
         try:
             status = await facade.status(run_id)
         except CodingFacadeError as exc:
@@ -229,7 +260,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         body: CodingDecisionBody,
         auth: Any = Depends(auth_dependency),  # noqa: B008
     ) -> dict[str, Any]:
-        await ensure_run(run_id, auth)
+        await ensure_durable_run(run_id, auth)
         store = await open_store()
         pending = await store.get_pending_approval(run_id) if store is not None else None
         if pending is None and store is not None:
@@ -270,7 +301,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
 
     @router.post("/runs/{run_id}/abort", status_code=202)
     async def abort_run(run_id: str, auth: Any = Depends(auth_dependency)) -> dict[str, Any]:  # noqa: B008
-        await ensure_run(run_id, auth)
+        await ensure_durable_run(run_id, auth)
         try:
             await facade.abort(run_id)
         except CodingFacadeError as exc:
@@ -333,14 +364,28 @@ class _LocalSignalEmitter:
     def __init__(self) -> None:
         self._facade: Any | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._closed = False
 
     def attach(self, facade: Any) -> None:
         self._facade = facade
+
+    async def aclose(self) -> None:
+        """Cancel and await background runs so shutdown cannot use a closed store."""
+
+        self._closed = True
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
 
     async def emit(self, envelope: Any) -> Any:
         facade = self._facade
         if facade is None:
             raise RuntimeError("the coding facade is not configured")
+        if self._closed:
+            raise RuntimeError("the coding local dispatcher is closed")
         signal_type = getattr(envelope, "type", None)
         if signal_type not in {None, "coding.task.requested"}:
             logger.warning("coding local dispatcher ignored unsupported signal type %r", signal_type)
@@ -351,8 +396,16 @@ class _LocalSignalEmitter:
         async def run() -> None:
             try:
                 await facade.start(payload)
-            except Exception:
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
                 logger.exception("coding background run %s failed before completion", run_id)
+                recorder = getattr(facade, "record_submission_failure", None)
+                if callable(recorder):
+                    try:
+                        await recorder(run_id, payload, f"{type(exc).__name__}: {exc}")
+                    except Exception:
+                        logger.exception("coding background run %s failure could not be persisted", run_id)
 
         task = asyncio.create_task(run())
         self._tasks.add(task)
