@@ -233,7 +233,7 @@ async def test_v0_store_rows_load_after_v1_migrations_without_rewriting(tmp_path
     assert [approval.id for approval in approvals] == ["approval-1"]
     assert approvals[0].feedback == "ok"
     assert usage and usage[0].calls == 1
-    assert versions == [("001",), ("002",), ("003",)]
+    assert versions == [("001",), ("002",), ("003",), ("004",)]
 
     assert _table_snapshot(path, legacy_tables) == before
     connection = sqlite3.connect(path)

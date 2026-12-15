@@ -206,13 +206,16 @@ that loads one body lazily, reports undeclared command references and journals o
 
 ### Memory promotion, code RAG and HTTP/MCP surfaces
 
-- **Memory promotion** is an explicit API (`orchid_coding.memory`): construct a `PromotionProposal`
-  with evidence, score it with `MemoryPromotionEvaluator` (the `memory_promotion` decision point),
-  then apply `MemoryGate` for deterministic dedup/merge, conflict escalation, scope/approval,
-  provenance and run-scope decisions; persist through the store's memory CRUD (`coding_memory`,
-  v002 columns). Expiry is stored (`expires_at`) and `is_stale`/`demote_if_stale` are explicit
-  helpers, not automatic report-time demotion. Promotion is disabled by default and never captures
-  ambient knowledge.
+- **Memory promotion** is explicit (`orchid_coding.memory`, `facade.propose_memory` /
+  `facade.proposals`): construct a `PromotionProposal` with evidence, evaluate through
+  `MemoryPromotionEvaluator` (the `memory_promotion` decision point, audited as a decision row plus
+  a `memory_promotion` usage row), then apply `MemoryGate` (audited as `memory_gate`) for exact
+  dedup/evidence merge, conflict escalation (persisted as `conflicted`), scope/approval,
+  provenance and run-scope decisions. Memory rows carry `tenant_key` (v004 migration); every run
+  report, facade read and run prompt is tenant-filtered. At task-context build, active memory is
+  revalidated (`demote_if_stale`) and stale rows are persisted as `stale` with a `memory_stale`
+  decision and excluded from prompts; healthy rows are injected as untrusted promoted memory.
+  Promotion is disabled by default and never captures ambient knowledge.
 - **Code RAG** is opt-in via `coding.rag`: `chunk_symbols`/`CodeRagIndex`/`build_code_rag` emit one
   document per symbol with `{path, qualname, kind, lineno}` metadata and a source hash, write/read
   through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace

@@ -248,6 +248,7 @@ class CodingMemory:
     expires_at: str | None = None
     promoted_at: str | None = None
     updated_at: str | None = None
+    tenant_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,7 +411,13 @@ class OrchidCodingStore(ABC):
         """Return one memory row or ``None``."""
 
     @abstractmethod
-    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
+    async def list_memory(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        tenant_key: str | None = None,
+    ) -> list[CodingMemory]:
         """List memory rows filtered by scope/status, oldest first."""
 
     @abstractmethod

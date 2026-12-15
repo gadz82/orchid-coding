@@ -1,0 +1,249 @@
+"""Composition service for explicit memory promotion, audit and stale demotion.
+
+The evaluator recommends, the gate decides, and this service owns the durable
+side effects: decision rows for the evaluator and gate, a usage row for the
+decision-point call, merged/promoted/conflicted memory persistence, tenant
+filtering and use-time demotion of stale rows. It never writes development
+process state and never calls a model except through an injected evaluator.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from ..config.schema import DEFAULT_QUOTA_WINDOWS
+from ..quota.ledger import window_keys
+from ..store.base import CodingDecision, CodingMemory, CodingUsage, OrchidCodingStore
+from ..symbols.repo_map import RepoMap
+from .evaluator import MemoryPromotionEvaluator
+from .gates import MemoryDecision, MemoryGate, demote_if_stale
+from .proposal import PromotionProposal
+
+__all__ = ["MemoryPromotionService", "PromotionOutcome"]
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionOutcome:
+    """The audited result of one explicit promotion proposal."""
+
+    decision: MemoryDecision
+    evaluation: Any = None
+    decision_id: str | None = None
+    memory_id: str | None = None
+
+
+def _iso(at: datetime) -> str:
+    return (at if at.tzinfo else at.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+
+
+# ORCHID-MEM: 01a27856-c864-7a95-8051-dbe80aa954b2 — Memory promotion composition: audited evaluator/gate, tenant-scoped persistence and stale demotion on use.
+class MemoryPromotionService:
+    """Compose evaluation, gates, persistence and stale demotion for one store."""
+
+    def __init__(
+        self,
+        store: OrchidCodingStore,
+        *,
+        gate: MemoryGate,
+        evaluator: MemoryPromotionEvaluator | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._store = store
+        self._gate = gate
+        self._evaluator = evaluator
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    def _now(self) -> datetime:
+        now = self._clock()
+        return now if now.tzinfo else now.replace(tzinfo=UTC)
+
+    def _visible(self, items: Sequence[CodingMemory], tenant_key: str | None) -> list[CodingMemory]:
+        if tenant_key is None:
+            return [item for item in items if item.tenant_key is None or item.scope == "global"]
+        return [item for item in items if item.tenant_key == tenant_key or item.scope == "global"]
+
+    async def propose(
+        self,
+        proposal: PromotionProposal,
+        *,
+        run_id: str,
+        tenant_key: str | None = None,
+        timeout: float | None = None,
+    ) -> PromotionOutcome:
+        """Evaluate, gate, audit and persist one explicit proposal."""
+
+        now = self._now()
+        if not self._gate.enabled:
+            return PromotionOutcome(decision=MemoryDecision("reject", "memory.promotion is disabled"))
+        effective = proposal
+        evaluation = None
+        decision_id: str | None = None
+        if self._evaluator is not None:
+            evaluation = await self._evaluator.evaluate(proposal, timeout=timeout)
+            effective = replace(proposal, proposed_scope=evaluation.scope)
+            decision_id = uuid.uuid4().hex
+            await self._store.record_decision(
+                CodingDecision(
+                    id=decision_id,
+                    run_id=run_id,
+                    point="memory_promotion",
+                    provider=evaluation.provider,
+                    model=evaluation.model,
+                    latency_ms=int(evaluation.latency_ms),
+                    confidence=evaluation.score,
+                    outcome=json.dumps(
+                        {
+                            "score": evaluation.score,
+                            "rationale": evaluation.rationale,
+                            "scope": evaluation.scope,
+                            "usage": dict(evaluation.usage),
+                        },
+                        sort_keys=True,
+                    ),
+                    created_at=_iso(now),
+                )
+            )
+            await self._record_usage(evaluation, run_id=run_id, at=now)
+        existing = self._visible(await self._store.list_memory(), tenant_key)
+        decision = self._gate.evaluate(effective, existing, now=now, tenant_key=tenant_key)
+        gate_id = uuid.uuid4().hex
+        await self._store.record_decision(
+            CodingDecision(
+                id=gate_id,
+                run_id=run_id,
+                point="memory_gate",
+                provider="(rule)",
+                outcome=json.dumps(
+                    {
+                        "action": decision.action,
+                        "reason": decision.reason,
+                        "requires_human": decision.requires_human,
+                        "merged_into": decision.merged_into,
+                        "scope": effective.proposed_scope,
+                    },
+                    sort_keys=True,
+                ),
+                created_at=_iso(now),
+            )
+        )
+        memory_id: str | None = None
+        if decision.action == "merge" and decision.item is not None and decision.requires_human:
+            candidate = replace(
+                decision.item,
+                id=uuid.uuid4().hex,
+                scope="global",
+                proposed_scope="global",
+                status="proposed",
+                tenant_key=None,
+                promoted_at=None,
+                created_at=_iso(now),
+                updated_at=_iso(now),
+            )
+            stored = await self._store.record_memory(candidate)
+            memory_id = stored.id
+            decision = replace(decision, item=stored)
+        elif decision.action in {"promote", "merge"} and decision.item is not None:
+            stored = await self._store.record_memory(decision.item)
+            memory_id = stored.id
+        elif decision.action == "escalate":
+            if decision.reason.startswith("conflicting"):
+                item = CodingMemory(
+                    id=uuid.uuid4().hex,
+                    scope=effective.proposed_scope,
+                    statement=effective.statement,
+                    created_at=_iso(now),
+                    kind=effective.kind,
+                    source_scope=effective.source_scope,
+                    proposed_scope=effective.proposed_scope,
+                    confidence=effective.confidence,
+                    evidence=tuple(entry.as_dict() for entry in effective.evidence),
+                    provenance=tuple(entry.run_id for entry in effective.evidence if entry.run_id is not None),
+                    status="conflicted",
+                    tenant_key=tenant_key,
+                    updated_at=_iso(now),
+                )
+                stored = await self._store.record_memory(item)
+                memory_id = stored.id
+                decision = replace(decision, item=stored)
+            elif decision.item is not None:
+                stored = await self._store.record_memory(decision.item)
+                memory_id = stored.id
+        return PromotionOutcome(
+            decision=decision,
+            evaluation=evaluation,
+            decision_id=decision_id or gate_id,
+            memory_id=memory_id,
+        )
+
+    async def active_memory(
+        self,
+        *,
+        run_id: str,
+        tenant_key: str | None,
+        root: str | Path,
+        repo_map: RepoMap | None = None,
+    ) -> tuple[CodingMemory, ...]:
+        """Return current active memory for the tenant, demoting stale rows on use."""
+
+        now = self._now()
+        root_path = Path(root).expanduser().resolve()
+        symbol_names = {symbol.qualname for symbol in repo_map.symbols} if repo_map is not None else None
+        items = self._visible(await self._store.list_memory(status="active"), tenant_key)
+        healthy: list[CodingMemory] = []
+        for item in items:
+            stale = demote_if_stale(
+                item,
+                now=now,
+                path_exists=lambda value, base=root_path: _safe_exists(base, value),
+                symbol_exists=(lambda value, names=symbol_names: value in names) if symbol_names is not None else None,
+            )
+            if stale is None:
+                healthy.append(item)
+                continue
+            await self._store.record_memory(stale)
+            await self._store.record_decision(
+                CodingDecision(
+                    id=uuid.uuid4().hex,
+                    run_id=run_id,
+                    point="memory_stale",
+                    provider="(rule)",
+                    outcome=json.dumps({"memory_id": item.id, "statement": item.statement}, sort_keys=True),
+                    created_at=_iso(now),
+                )
+            )
+        return tuple(healthy)
+
+    async def _record_usage(self, evaluation: Any, *, run_id: str, at: datetime) -> None:
+        usage = dict(getattr(evaluation, "usage", {}) or {})
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        estimated = prompt_tokens == 0 and completion_tokens == 0
+        keys = window_keys(at, tuple(DEFAULT_QUOTA_WINDOWS))
+        for window_key in keys.values():
+            await self._store.record_usage(
+                CodingUsage(
+                    id=uuid.uuid4().hex,
+                    run_id=run_id,
+                    agent="memory_promotion",
+                    role="memory_promotion",
+                    model=str(getattr(evaluation, "model", None) or "unknown"),
+                    window_key=window_key,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    created_at=_iso(at),
+                    estimated=estimated,
+                )
+            )
+
+
+def _safe_exists(root: Path, value: str) -> bool:
+    candidate = (root / value).resolve()
+    if not candidate.is_relative_to(root):
+        return False
+    return candidate.exists()

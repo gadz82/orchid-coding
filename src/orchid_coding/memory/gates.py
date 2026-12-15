@@ -75,12 +75,17 @@ class MemoryGate:
         self._config = config
         self._clock = clock or (lambda: datetime.now(UTC))
 
+    @property
+    def enabled(self) -> bool:
+        return self._config.enabled
+
     def evaluate(
         self,
         proposal: PromotionProposal,
         existing: Sequence[CodingMemory] = (),
         *,
         now: datetime | None = None,
+        tenant_key: str | None = None,
     ) -> MemoryDecision:
         if not self._config.enabled:
             return MemoryDecision("reject", "memory.promotion is disabled")
@@ -109,6 +114,7 @@ class MemoryGate:
                             )
                         ),
                         updated_at=now_value.astimezone(UTC).isoformat(),
+                        tenant_key=None if item.scope == "global" else (item.tenant_key or tenant_key),
                     ),
                     merged_into=item.id,
                     evidence=merged,
@@ -142,6 +148,7 @@ class MemoryGate:
             expires_at=expires_at,
             promoted_at=None if requires_human else now_value.isoformat(),
             updated_at=now_value.isoformat(),
+            tenant_key=None if proposal.proposed_scope == "global" else tenant_key,
         )
         return MemoryDecision(
             "escalate" if requires_human else "promote",

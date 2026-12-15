@@ -41,9 +41,13 @@ from .compat.context_write import (
     plan_context_write as _plan_context_write,
 )
 from .config.loader import load_coding_config
-from .config.schema import CodingConfig
+from .config.schema import CodingConfig, PromotionConfig
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
+from .memory.evaluator import MemoryPromotionEvaluator
+from .memory.gates import MemoryGate
+from .memory.proposal import PromotionProposal
+from .memory.service import MemoryPromotionService, PromotionOutcome
 from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .report import ReportBuilder, RunReport
@@ -695,9 +699,52 @@ class OrchidCodingAgent:
             raise _facade_error(exc) from exc
 
     async def proposals(self, run_id: str) -> list[Any]:
-        """Reserved for v1 memory promotion; v0 has no proposals."""
+        """Return memory rows visible to the run's tenant (empty for an unknown run)."""
 
-        return []
+        await self._ensure_open()
+        run = await self._store.get_run(run_id)
+        if run is None:
+            return []
+        tenant = run.tenant_key
+        items = await self._store.list_memory()
+        if tenant is None:
+            return [item for item in items if item.tenant_key is None or item.scope == "global"]
+        return [item for item in items if item.tenant_key == tenant or item.scope == "global"]
+
+    async def propose_memory(
+        self,
+        run_id: str,
+        proposal: PromotionProposal,
+        *,
+        evaluator: MemoryPromotionEvaluator | None = None,
+        timeout: float | None = None,
+    ) -> PromotionOutcome:
+        """Evaluate, gate, audit and persist one explicit memory proposal for a run."""
+
+        await self._ensure_open()
+        if not isinstance(proposal, PromotionProposal):
+            raise CodingFacadeError("promotion_invalid", "propose_memory needs a PromotionProposal")
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            promotion = self._config.memory.promotion if self._config.memory is not None else PromotionConfig()
+            service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion, clock=self._now),
+                evaluator=evaluator,
+                clock=self._now,
+            )
+            return await service.propose(
+                proposal,
+                run_id=run_id,
+                tenant_key=run.tenant_key,
+                timeout=timeout,
+            )
+        except CodingFacadeError:
+            raise
+        except Exception as exc:
+            raise _facade_error(exc) from exc
 
     async def plan_context_write(self, run_id: str, path: str, content: str) -> ContextWriteProposal:
         """Return a dry-run managed-block proposal for AGENTS.md or SKILL.md."""
@@ -965,6 +1012,7 @@ class OrchidCodingAgent:
             compat_config=self._config.compat,
             review_config=self._config.review,
             declared_tools={tool.name: tool for tool in self._config.host_tools},
+            promotion_config=(self._config.memory.promotion if self._config.memory is not None else None),
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 

@@ -29,6 +29,7 @@ from .proposal import (
     ProposalError,
     promotion_scope_allowed,
 )
+from .service import MemoryPromotionService, PromotionOutcome
 
 __all__ = [
     "EvidenceKind",
@@ -39,8 +40,10 @@ __all__ = [
     "MemoryGate",
     "MemoryGateError",
     "MemoryPromotionEvaluator",
+    "MemoryPromotionService",
     "PromotionEvaluation",
     "PromotionKind",
+    "PromotionOutcome",
     "PromotionProposal",
     "PromotionRubric",
     "PromotionScope",

@@ -259,6 +259,7 @@ def _memory_from_row(row: Any) -> CodingMemory:
         expires_at=row["expires_at"],
         promoted_at=row["promoted_at"],
         updated_at=row["updated_at"] or row["created_at"],
+        tenant_key=_row_optional(row, "tenant_key"),
     )
 
 
@@ -855,6 +856,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         "status",
         "expires_at",
         "promoted_at",
+        "tenant_key",
     }
 
     async def record_memory(self, item: CodingMemory) -> CodingMemory:
@@ -866,8 +868,8 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             INSERT OR REPLACE INTO coding_memory (
                 id, scope, content, statement, kind, source_scope, proposed_scope,
                 confidence, evidence_json, provenance_json, status, expires_at,
-                promoted_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                promoted_at, created_at, updated_at, tenant_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 item.id,
@@ -885,6 +887,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
                 item.promoted_at,
                 item.created_at,
                 item.updated_at or item.created_at,
+                item.tenant_key,
             ),
         )
         await connection.commit()
@@ -894,7 +897,13 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         row = await self._fetchone("SELECT * FROM coding_memory WHERE id = ?", (memory_id,))
         return _memory_from_row(row) if row is not None else None
 
-    async def list_memory(self, *, scope: str | None = None, status: str | None = None) -> list[CodingMemory]:
+    async def list_memory(
+        self,
+        *,
+        scope: str | None = None,
+        status: str | None = None,
+        tenant_key: str | None = None,
+    ) -> list[CodingMemory]:
         sql = "SELECT * FROM coding_memory"
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -904,6 +913,9 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         if status is not None:
             clauses.append("status = ?")
             parameters.append(status)
+        if tenant_key is not None:
+            clauses.append("tenant_key = ?")
+            parameters.append(tenant_key)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY created_at ASC, rowid ASC"
