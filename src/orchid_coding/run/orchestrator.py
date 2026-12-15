@@ -702,6 +702,13 @@ class CodingOrchestrator:
         approved = [
             approval for approval in matching if approval.decision == "approve" and approval.decided_at is not None
         ]
+        if approved:
+            stored_content = approved[-1].request.get("context_content")
+            if not isinstance(stored_content, str) or stored_content != request.content:
+                raise ContextWriteError(
+                    "the approved context content does not match the stored approval",
+                    code="context_write_approval_mismatch",
+                )
         if not approved:
             return (
                 f"context write planned for {proposal.path}; high-risk approval required",
@@ -742,6 +749,19 @@ class CodingOrchestrator:
                 "the approved context write is malformed",
                 code="context_write_approval_mismatch",
             )
+        approval_before = request.get("before_sha256")
+        approval_after = request.get("after_sha256")
+        edits = await self._store.list_edits(task.run_id)
+        already = any(
+            edit.op == "context_write"
+            and edit.task_id == task.id
+            and edit.path == path
+            and edit.before_hash == approval_before
+            and edit.after_hash == approval_after
+            for edit in edits
+        )
+        if already:
+            return None
         proposal = plan_context_write(
             context.workspace.root,
             path,
@@ -749,26 +769,19 @@ class CodingOrchestrator:
             run_id=task.run_id,
             allow_skill_workspace_management=self._compat_config.allow_skill_workspace_management,
         )
-        if request.get("before_sha256") != proposal.before_sha256:
+        if approval_after == proposal.after_sha256 and not proposal.changed:
+            return None
+        if approval_before != proposal.before_sha256:
             raise ContextWriteError(
                 "the context file changed after the approved plan",
                 code="context_write_stale",
             )
-        if request.get("after_sha256") != proposal.after_sha256:
+        if approval_after != proposal.after_sha256:
             raise ContextWriteError(
                 "the stored content does not match the approved hashes",
                 code="context_write_approval_mismatch",
             )
-        edits = await self._store.list_edits(task.run_id)
-        already = any(
-            edit.op == "context_write"
-            and edit.task_id == task.id
-            and edit.path == proposal.path
-            and edit.before_hash == proposal.before_sha256
-            and edit.after_hash == proposal.after_sha256
-            for edit in edits
-        )
-        if already or not proposal.changed:
+        if not proposal.changed:
             return None
         return await self._apply_context_proposal(task, proposal, approval)
 

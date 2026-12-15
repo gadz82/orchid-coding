@@ -512,6 +512,14 @@ def _request_from_approval(approval: CodingApproval) -> CodingApprovalRequest:
     context_content = payload.get("context_content")
     if context_content is not None and (not isinstance(context_content, str) or len(context_content) > 20_000):
         raise ApprovalInvalidError(f"approval {approval.id!r} has malformed context_content")
+    if kind == "agents_md_write":
+        if not isinstance(path, str) or not path.strip():
+            raise ApprovalInvalidError(f"approval {approval.id!r} has no agents_md_write path")
+        for name in ("before_sha256", "after_sha256"):
+            if not _is_sha256(hashes[name]):
+                raise ApprovalInvalidError(f"approval {approval.id!r} has a malformed or missing {name}")
+        if not isinstance(context_content, str) or not context_content.strip():
+            raise ApprovalInvalidError(f"approval {approval.id!r} has no agents_md_write context content")
     return CodingApprovalRequest(
         run_id=approval.run_id,
         task_id=task_id,
