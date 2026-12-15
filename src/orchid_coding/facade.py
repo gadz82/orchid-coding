@@ -44,6 +44,7 @@ from .config.loader import load_coding_config
 from .config.schema import CodingConfig, PromotionConfig
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
+from .mcp.manager import CodingMcpManager
 from .memory.evaluator import MemoryPromotionEvaluator
 from .memory.gates import MemoryGate
 from .memory.proposal import PromotionProposal
@@ -115,6 +116,8 @@ EXIT_CODES: dict[str, int] = {
     "host_tool_not_declared": 3,
     "host_tool_prefix_mismatch": 3,
     "host_tool_hash_mismatch": 3,
+    "mcp_stdio_refused": 3,
+    "mcp_transport_invalid": 2,
     "command_not_allowed": 3,
     "deadline_exceeded": 4,
     "call_ceiling_reached": 4,
@@ -287,6 +290,9 @@ class OrchidCodingAgent:
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
+        self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
+        self._run_sandboxes: dict[str, OrchidSandbox] = {}
+        self._mcp_locks: dict[str, asyncio.Lock] = {}
         self._pause_manager = PauseManager(
             self._store,
             clock=self._clock,
@@ -382,6 +388,12 @@ class OrchidCodingAgent:
         if self._closed:
             return
         self._closed = True
+        sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
+        for sandbox in sandboxes.values():
+            try:
+                await sandbox.dispose()
+            except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+                pass
         try:
             await self._store.close()
         except Exception as exc:
@@ -819,6 +831,62 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
 
+    async def start_mcp_server(self, run_id: str, name: str) -> Any:
+        """Start one declared stdio MCP server inside the run's coding sandbox."""
+
+        await self._ensure_open()
+        declared = next((server for server in self._config.mcp_servers if server.name == name), None)
+        if declared is None:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} is not declared in coding.mcp_servers",
+            )
+        if not declared.allow_stdio:
+            raise CodingFacadeError(
+                "mcp_stdio_refused",
+                f"stdio MCP server {name!r} requires allow_stdio=true",
+            )
+        lock = self._mcp_locks.setdefault(run_id, asyncio.Lock())
+        async with lock:
+            try:
+                run = await self._store.get_run(run_id)
+                if run is None:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+                workspace = await asyncio.to_thread(self._workspace.load, run)
+                workspace_root = workspace.root
+                sandbox = self._sandbox
+                owned_new = False
+                if sandbox is None:
+                    sandbox = self._run_sandboxes.get(run_id)
+                if sandbox is None:
+                    sandbox = self._mcp_sandboxes.get(run_id)
+                    if sandbox is None:
+                        sandbox = OrchidDockerSandbox(workspace=workspace, config=self._config.sandbox)
+                        self._mcp_sandboxes[run_id] = sandbox
+                        owned_new = True
+                manager = CodingMcpManager(
+                    self._config.mcp_servers,
+                    run_id=run_id,
+                    sandbox=sandbox,
+                    store=self._store,
+                    workspace_root=workspace_root,
+                    clock=self._clock,
+                )
+                try:
+                    return await manager.start(name)
+                except Exception:
+                    if owned_new and self._mcp_sandboxes.get(run_id) is sandbox:
+                        self._mcp_sandboxes.pop(run_id, None)
+                        try:
+                            await sandbox.dispose()
+                        except Exception:  # noqa: BLE001, S110 - preserve the launch failure
+                            pass
+                    raise
+            except CodingFacadeError:
+                raise
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
 
@@ -857,6 +925,7 @@ class OrchidCodingAgent:
         )
         try:
             sandbox = self._sandbox_for(workspace)
+            self._run_sandboxes[run_id] = sandbox
             orchestrator = self._build_orchestrator(sandbox)
             session = self._build_session(
                 run_id=run_id,
@@ -895,6 +964,8 @@ class OrchidCodingAgent:
         finally:
             self._active_sessions.pop(run_id, None)
             self._live_sessions.discard(run_id)
+            self._run_sandboxes.pop(run_id, None)
+            self._mcp_locks.pop(run_id, None)
         return await self._write_report(result)
 
     async def _resume_run(self, run_id: str, *, feedback: str | None) -> CodingRunResult:
@@ -905,6 +976,7 @@ class OrchidCodingAgent:
                 raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
             workspace = await asyncio.to_thread(self._workspace.load, run)
             sandbox = self._sandbox_for(workspace)
+            self._run_sandboxes[run_id] = sandbox
             orchestrator = self._build_orchestrator(sandbox)
             port = _GitWorkspacePort(
                 self._workspace,
@@ -931,6 +1003,8 @@ class OrchidCodingAgent:
             finally:
                 self._active_sessions.pop(run_id, None)
                 self._live_sessions.discard(run_id)
+                self._run_sandboxes.pop(run_id, None)
+                self._mcp_locks.pop(run_id, None)
         except Exception as exc:
             raise _facade_error(exc) from exc
         return await self._write_report(result)

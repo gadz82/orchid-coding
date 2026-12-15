@@ -29,6 +29,7 @@ __all__ = [
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
+    "McpServerConfig",
     "MemoryConfig",
     "PromotionConfig",
     "PromotionRubricConfig",
@@ -177,6 +178,37 @@ class MemoryConfig(StrictModel):
     """Coding-memory settings; promotion stays off without this block."""
 
     promotion: PromotionConfig = Field(default_factory=PromotionConfig)
+
+
+class McpServerConfig(StrictModel):
+    """One declared local stdio MCP server usable by a coding run."""
+
+    name: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
+    env: dict[str, str] = Field(default_factory=dict)
+    allow_stdio: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("mcp_servers[].name must not be blank")
+        return value.strip()
+
+    @field_validator("command")
+    @classmethod
+    def _command_is_declared(cls, value: list[str]) -> list[str]:
+        if not value or any(not item or "\x00" in item for item in value):
+            raise ValueError("mcp_servers[].command must be a non-empty argv list without NUL bytes")
+        return value
+
+    @field_validator("env")
+    @classmethod
+    def _env_entries_are_plain(cls, value: dict[str, str]) -> dict[str, str]:
+        for key, item in value.items():
+            if not _ENV_NAME.fullmatch(key) or "\x00" in item:
+                raise ValueError(f"mcp_servers[].env contains an invalid entry {key!r}")
+        return value
 
 
 class RagConfig(StrictModel):
@@ -483,6 +515,7 @@ class CodingConfig(StrictModel):
     compat: CompatConfig = Field(default_factory=CompatConfig)
     memory: MemoryConfig | None = None
     rag: RagConfig = Field(default_factory=RagConfig)
+    mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _enabled_requires_roles(self) -> CodingConfig:
@@ -491,6 +524,15 @@ class CodingConfig(StrictModel):
                 "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
             )
         return self
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _mcp_server_names_are_unique(cls, value: list[McpServerConfig]) -> list[McpServerConfig]:
+        names = [server.name for server in value]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"mcp_servers[].name must be unique; repeated: {', '.join(duplicates)}")
+        return value
 
     @field_validator("host_tools")
     @classmethod

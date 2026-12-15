@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, Self
 
@@ -128,6 +128,11 @@ class OrchidSandbox(ABC):
     @abstractmethod
     async def dispose(self) -> None:
         """Stop and remove the container; safe to call more than once."""
+
+    def stdio_command(self, argv: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
+        """Return the argv that launches one declared stdio process inside the sandbox."""
+
+        raise SandboxError("this sandbox does not support launching a stdio MCP server")
 
     async def __aenter__(self) -> Self:
         await self.start()
