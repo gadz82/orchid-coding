@@ -412,3 +412,52 @@ async def test_response_content_must_match_the_approved_stored_content(tmp_path:
     assert outcome.status == "paused"
     assert edits == []
     assert "ORIGINAL_SECRET_CONTENT" not in written
+
+
+@pytest.mark.asyncio
+async def test_omitted_resume_fails_closed_on_approval_without_stored_content(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    store = await _store(tmp_path)
+    clock = FakeClock(NOW)
+    proposal = plan_context_write(root, "AGENTS.md", "LEGACY_RULE", run_id=RUN_ID)
+    task = _task(1)
+    approval = await store.create_approval(
+        CodingApproval(
+            id="legacy-approval",
+            run_id=RUN_ID,
+            task_id=task.id,
+            kind="agents_md_write",
+            request={
+                "kind": "agents_md_write",
+                "summary": "legacy write",
+                "risk": "high",
+                "path": "AGENTS.md",
+                "diff": proposal.diff,
+                "before_sha256": proposal.before_sha256,
+                "after_sha256": proposal.after_sha256,
+            },
+            created_at=NOW_ISO,
+        )
+    )
+    await store.decide_approval(approval.id, "approve", at=NOW_ISO)
+    factory = FakeModelFactory({IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json())]})
+    orchestrator = CodingOrchestrator(
+        roles=_roles(),
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([]),
+        applier_factory=FakeApplierFactory(),
+        pause_manager=PauseManager(store, clock=clock),
+        limits=LimitsConfig(max_attempts_per_task=1),
+        clock=clock,
+    )
+    try:
+        outcome = await orchestrator.execute(task, replace(_context(root), tenant_key="tenant-a"))
+        edits = await store.list_edits(RUN_ID)
+        written = (root / "AGENTS.md").read_text(encoding="utf-8")
+    finally:
+        await store.close()
+
+    assert outcome.status == "paused"
+    assert edits == []
+    assert "LEGACY_RULE" not in written

@@ -204,7 +204,8 @@ index into the same instructions segment; a task constraint `skill:<name>` or
 lazily into the implementer prompt, reports undeclared command references and journals one
 `coding_skill_activations` row plus a `skill_activation` decision (`SkillCatalog.activate` is
 also public for embedders). Managed context writes use the delimited
-`<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk `agents_md_write` approval before an
+`<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk, hash/content-bound `agents_md_write`
+approval (`before_sha256`/`after_sha256` plus stored `context_content`) before an
 `AGENTS.md`/`SKILL.md` write is journaled as `op="context_write"`.
 
 ### Memory promotion, code RAG and HTTP/MCP surfaces
@@ -221,8 +222,8 @@ also public for embedders). Managed context writes use the delimited
   (or records `memory_proposal ignored` when promotion is disabled). Pending `proposed`/
   `conflicted` rows (including global conflicts, stored tenant-neutral) are decided through
   `facade.decide_memory` or `orchid coding memory list|approve|reject`, recorded as a
-  `memory_decision` row; approving a `conflicted` row also marks conflicting active rows of the
-  same scope/tenant `stale` so contradictory statements no longer enter prompts. Model-written
+  `memory_decision` row; approving a `conflicted` or `proposed` row also marks conflicting active
+  rows of the same scope/tenant `stale` so contradictory statements no longer enter prompts. Model-written
   `memory_proposals` are capped at 3 entries/1000 statement
   chars/8 evidence entries of 300 chars per response, have their evidence stamped with the current run id, and
   share the per-task call ceiling; duplicate pending/conflicted statements merge evidence without a

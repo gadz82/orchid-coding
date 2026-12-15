@@ -162,6 +162,12 @@ async def apply_context_write(
             "the proposed context write does not match the approved plan",
             code="context_write_approval_mismatch",
         )
+    approved_content = _request_value(approval, "context_content")
+    if not isinstance(approved_content, str) or not approved_content.strip() or len(approved_content) > 20_000:
+        raise ContextWriteError(
+            "the agents_md_write approval must include the approved context content",
+            code="context_write_approval_mismatch",
+        )
     if not proposal.changed:
         return ContextWriteResult(proposal=proposal, applied=False)
     root_path = Path(proposal.root).expanduser().resolve()

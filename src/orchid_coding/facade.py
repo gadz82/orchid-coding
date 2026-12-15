@@ -339,6 +339,7 @@ class OrchidCodingAgent:
         self._opened = False
         self._closed = False
         self._closing = False
+        self._close_event = asyncio.Event()
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
@@ -449,7 +450,10 @@ class OrchidCodingAgent:
     async def close(self) -> None:
         """Close the store this facade opened; run sandboxes are session-owned."""
 
-        if self._closed or self._closing:
+        if self._closed:
+            return
+        if self._closing:
+            await self._close_event.wait()
             return
         self._closing = True
         try:
@@ -476,6 +480,7 @@ class OrchidCodingAgent:
         finally:
             self._closed = True
             self._closing = False
+            self._close_event.set()
 
     # ── Run entry points ──────────────────────────────────────────────────
 
@@ -583,13 +588,13 @@ class OrchidCodingAgent:
         """Commit ``coding.task.requested`` and return its run id without running."""
 
         _require_spec(spec)
+        await self._ensure_open()
         if self._signal_emitter is None:
             raise CodingFacadeError(
                 "async_unavailable",
                 "async submission needs a signal emitter; pass signal_emitter=... to "
                 "OrchidCodingAgent.from_config_path or use run() instead",
             )
-        await self._ensure_open()
         run_id = self._new_run_id()
         envelope = _CodingSignalEnvelope(
             type="coding.task.requested",

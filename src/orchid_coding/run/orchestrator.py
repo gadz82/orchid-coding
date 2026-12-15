@@ -738,18 +738,22 @@ class CodingOrchestrator:
             and approval.task_id == task.id
             and approval.decision == "approve"
             and approval.decided_at is not None
-            and isinstance(approval.request, Mapping)
-            and isinstance(approval.request.get("context_content"), str)
         ]
         if not candidates:
             return None
         approval = candidates[-1]
-        request = approval.request
+        request = approval.request if isinstance(approval.request, Mapping) else {}
         path = request.get("path")
         content = request.get("context_content")
-        if not isinstance(path, str) or not isinstance(content, str):
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or not isinstance(content, str)
+            or not content.strip()
+            or len(content) > 20_000
+        ):
             raise ContextWriteError(
-                "the approved context write is malformed",
+                "the approved context write is malformed or lacks stored content",
                 code="context_write_approval_mismatch",
             )
         approval_before = request.get("before_sha256")
