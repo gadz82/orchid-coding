@@ -135,7 +135,9 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             try:
                 await facade.status(run_id)
                 run = True
-            except CodingFacadeError:
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
                 run = None
         if run is None:
             pending = queued.get(run_id)
@@ -238,6 +240,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             status = await facade.status(run_id)
         except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             if exc.code in {"run_not_found", "approval_not_found"}:
                 raise HTTPException(status_code=404, detail="coding run not found") from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -265,6 +269,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             status = await facade.status(run_id)
         except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             if exc.code == "run_not_found":
                 raise HTTPException(status_code=404, detail="coding run not found") from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -305,6 +311,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             result = await facade.resume(run_id, decision)
         except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             if exc.code == "approval_conflict":
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             if exc.code in {"run_not_found", "approval_not_found"}:
@@ -325,6 +333,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             await facade.abort(run_id)
         except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             if exc.code == "run_not_found":
                 raise HTTPException(status_code=404, detail="coding run not found") from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc

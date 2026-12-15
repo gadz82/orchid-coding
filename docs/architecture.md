@@ -154,26 +154,32 @@ returns 500.
 
 ## Context writes and memory promotion
 
-Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without writing,
-then apply only with a matching high-risk `agents_md_write` approval bound to the run/path; the
-write is journaled as a `context_write` edit (counted separately in the report). Implementer
+Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without
+writing, then apply only with a matching high-risk `agents_md_write` approval bound to the
+run/task/path, before/after SHA-256 hashes and stored approved content; the write is journaled as a
+`context_write` edit (counted separately in the report). Implementer
 responses can carry an optional `context_write` (`path`/`content`): the orchestrator plans it,
-pauses for the high-risk approval, and applies it on resume when approved; refused targets fail
-the attempt without writing. Memory promotion
+pauses for the high-risk approval bound to run/task/path, before/after SHA-256 hashes and stored
+approved content, applies it on resume deterministically even when the model omits it (content/file
+changes or missing hashes/content require re-approval and fail closed; each approved hash applies
+once per task); the applied diff is included in reviewer input and task outcome payload (context
+text clipped to 4000 chars plus notice), and refused targets fail the attempt without writing. Memory promotion
 is composed by `MemoryPromotionService` (used by `facade.propose_memory` / `proposals`):
 `PromotionProposal` requires evidence/provenance, `MemoryPromotionEvaluator` is the only
 model-calling step (`memory_promotion` decision point audited with a decision + usage row) and
 `MemoryGate` makes deterministic dedup/merge, conflict escalation, scope/approval, expiry and stale
 decisions persisted with tenant ownership (v004). With promotion enabled an evaluator is required;
 implementer responses may carry optional `memory_proposals` that the orchestrator feeds through the
-same service (bounded to 3 proposals/1000-char statements/8 evidence entries, evidence run ids
-stamped from the current run, evaluator calls charged to the per-task call ceiling, pending/
-conflicted duplicates merged without re-evaluation), and `facade.decide_memory` / `orchid coding
-memory approve|reject` decide pending `proposed`/`conflicted` rows as `memory_decision` (global
-conflicts are tenant-neutral). At task-context build the orchestrator revalidates active tenant
-memory, demotes stale rows with a `memory_stale` decision, injects healthy memory (clipped to 500
-chars, at most 20 entries) as untrusted promoted memory, and the report/facade filter rows by the
-run tenant. Neither feature captures ambient knowledge or makes hidden model
+same service (bounded to 3 proposals/1000-char statements/8 evidence entries of 300 chars, evidence
+run ids stamped from the current run, evaluator calls charged to the per-task call ceiling,
+pending dedupe using gate normalization and re-applied after evaluator scope resolution, pending/
+conflicted duplicates merged without a second evaluation), and `facade.decide_memory` / `orchid
+coding memory approve|reject` decide pending `proposed`/`conflicted` rows as `memory_decision`
+(approving either supersedes conflicting same-scope/tenant active rows to `stale`; global conflicts
+are tenant-neutral). At task-context build the orchestrator revalidates active tenant memory,
+demotes stale rows with a `memory_stale` decision, injects healthy memory (500-char prefix plus
+`... [N characters clipped] ...` notice, at most 20 entries) as untrusted promoted memory, and the
+report/facade filter rows by the run tenant. Neither feature captures ambient knowledge or makes hidden model
 calls.
 
 ## Code RAG
@@ -294,7 +300,7 @@ The v0 seams remain tests and the v1 features plug into them additively:
 | Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer prompt, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
 | Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
 | Reviewer | Optional `roles.reviewer` + `review.mode`; load-time model-independence check; request-changes retry loop; payload/report/usage audit. |
-| Memory promotion | `MemoryPromotionService` (`facade.propose_memory` / `proposals` / `decide_memory`, CLI `memory list|approve|reject`) composes evaluator/gate/human-decision audit (conflict approval supersedes same-scope/tenant active rows to stale), optional implementer `memory_proposals` (bounded/stamped/pending-deduped), merge/conflict/global persistence, v004 tenant ownership, stale demotion on use and active-memory prompt injection; explicit API, no ambient capture, disabled by default. |
+| Memory promotion | `MemoryPromotionService` (`facade.propose_memory` / `proposals` / `decide_memory`, CLI `memory list|approve|reject`) composes evaluator/gate/human-decision audit (conflict/proposed approval supersedes same-scope/tenant active rows to stale), optional implementer `memory_proposals` (bounded/stamped/pending-deduped), merge/conflict/global persistence, v004 tenant ownership, stale demotion on use and active-memory prompt injection; explicit API, no ambient capture, disabled by default. |
 | Live feedback | Facade/session/Bloom/CLI/REPL typed active-run channel, durable cross-process delivery, consumed markers and idempotent signals; sync `run()` refuses. |
 | Code RAG | `rag.chunker` opt-in symbol chunks over the public vector contract; facade reader/writer injection into the orchestrator with content-fingerprint reindexing across tasks, per-task tenant-scoped retrieval with stale over-fetch, untrusted prompt section and stale-source exclusion; no plugin change. |
 | HTTP approvals | `api.router` optional FastAPI router mounted by `orchid-api` discovery with injected auth, tenant ownership (v003), capped diffs and store-CAS approvals; path-config submissions dispatch in-process when no host emitter is injected. |
