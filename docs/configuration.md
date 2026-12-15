@@ -293,7 +293,9 @@ cross-tenant documents. No vector plugin or backend change is required. `build_c
   ownership is durable (`coding_runs.tenant_key`) and cross-tenant/missing runs return 404, approval
   conflicts return 409 and malformed edit decisions return 422. Diff output is capped. `orchid-api`
   discovers and mounts the router with its request-shaped auth adapter; `orchid-coding` never
-  imports `orchid_api`.
+  imports `orchid_api`. A config path without an injected host `signal_emitter` uses a router-local
+  in-process background dispatcher (so the 202 submission still starts asynchronously in that
+  process); pass `signal_emitter` on the router config to use the host emitter instead.
 - **Live feedback:** facade `send_feedback(run_id, text, *, idempotency_key=None)` for live async
   runs (`start`/`start_run_task`/live resume), `submit_feedback` signal
   `coding.feedback.requested`, Bloom runner idempotent `send_feedback`/`handle_feedback_signal`,
