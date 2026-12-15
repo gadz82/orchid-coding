@@ -739,6 +739,7 @@ async def test_facade_close_is_single_shot_and_rejects_work_while_closing() -> N
     await asyncio.wait_for(emitter.started.wait(), timeout=1.0)
     second = asyncio.create_task(facade.close())
     await asyncio.sleep(0)
+    assert not second.done()
     with pytest.raises(CodingFacadeError) as closed:
         await facade.status("run-1")
     with pytest.raises(CodingFacadeError) as refused_submit:
@@ -750,3 +751,35 @@ async def test_facade_close_is_single_shot_and_rejects_work_while_closing() -> N
     assert refused_submit.value.code == "facade_closed"
     assert emitter.calls == 1
     assert store.closes == 1
+    with pytest.raises(CodingFacadeError) as after_close:
+        await facade.submit(__import__("orchid_coding.run.task", fromlist=["CodingTaskSpec"]).CodingTaskSpec(goal="x"))
+    assert after_close.value.code == "facade_closed"
+
+
+def test_closed_facade_returns_503_on_all_coding_endpoints() -> None:
+    from orchid_coding.facade import CodingFacadeError
+
+    class ClosedFacade(FakeFacade):
+        async def status(self, run_id: str):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
+
+        async def resume(self, run_id, decision):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
+
+        async def abort(self, run_id: str):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
+
+    store = FakeStore([_run()], [_approval()])
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            SimpleNamespace(facade=ClosedFacade(store), run_tenants={"run-1": "t1"}),
+            lambda: SimpleNamespace(tenant_key="t1", user_id="u1"),
+        )
+    )
+    client = TestClient(app)
+
+    assert client.get("/coding/runs/run-1").status_code == 503
+    assert client.get("/coding/runs/run-1/diff").status_code == 503
+    assert client.post("/coding/runs/run-1/approve", json={"decision": "approve"}).status_code == 503
+    assert client.post("/coding/runs/run-1/abort").status_code == 503

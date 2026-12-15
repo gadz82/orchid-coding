@@ -282,6 +282,8 @@ re-evaluating (requiring human approval; invalid/out-of-ceiling scopes are not m
 evaluator rejects without consuming the call budget, and conflicting global proposals persist with
 `tenant_key=None`. Approving a `conflicted` row supersedes conflicting active rows of the same
 scope/tenant to `stale` and records their ids; model evidence values are capped at 300 chars.
+Pending dedupe is also applied after evaluator scope resolution when the declared scope was
+skipped, and approved context-write approvals without valid stored content fail closed on resume.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,

@@ -54,6 +54,7 @@ def _approval(
         "path": path,
         "before_sha256": proposal.before_sha256 if proposal is not None else "a" * 64,
         "after_sha256": proposal.after_sha256 if proposal is not None else "b" * 64,
+        "context_content": "managed",
     }
     return CodingApproval(
         id="approval-1",
@@ -687,6 +688,24 @@ async def test_approval_without_hashes_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ContextWriteError) as caught:
         await apply_context_write(proposal, approval=unbound)
+
+    assert caught.value.code == "context_write_approval_mismatch"
+    assert not (root / "AGENTS.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_approval_without_context_content_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    root.mkdir()
+    proposal = _plan(root)
+    approval = _approval(proposal)
+    approval = replace(
+        approval,
+        request={key: value for key, value in approval.request.items() if key != "context_content"},
+    )
+
+    with pytest.raises(ContextWriteError) as caught:
+        await apply_context_write(proposal, approval=approval)
 
     assert caught.value.code == "context_write_approval_mismatch"
     assert not (root / "AGENTS.md").exists()

@@ -96,65 +96,14 @@ class MemoryPromotionService:
             )
         now = self._now()
         existing = self._visible(await self._store.list_memory(), tenant_key)
-        duplicate = None
-        if proposal.proposed_scope != "run" and promotion_scope_allowed(proposal, self._gate.scope_ceiling):
-            duplicate = next(
-                (
-                    item
-                    for item in existing
-                    if item.status in {"proposed", "conflicted"}
-                    and normalise_statement(item.statement) == normalise_statement(proposal.statement)
-                ),
-                None,
-            )
-        if duplicate is not None:
-            merged_evidence = _merge_evidence(duplicate.evidence, proposal)
-            provenance = tuple(
-                dict.fromkeys(
-                    (
-                        *duplicate.provenance,
-                        *(entry.run_id for entry in proposal.evidence if entry.run_id is not None),
-                    )
-                )
-            )
-            updated = await self._store.update_memory(
-                duplicate.id,
-                at=_iso(now),
-                evidence=merged_evidence,
-                provenance=provenance,
-            )
-            gate_id = uuid.uuid4().hex
-            reason = f"exact duplicate of pending {duplicate.status} {duplicate.id}; evaluation skipped"
-            await self._store.record_decision(
-                CodingDecision(
-                    id=gate_id,
-                    run_id=run_id,
-                    point="memory_gate",
-                    provider="(rule)",
-                    outcome=json.dumps(
-                        {
-                            "action": "merge",
-                            "reason": reason,
-                            "requires_human": True,
-                            "merged_into": duplicate.id,
-                            "scope": duplicate.scope,
-                        },
-                        sort_keys=True,
-                    ),
-                    created_at=_iso(now),
-                )
-            )
-            return PromotionOutcome(
-                decision=MemoryDecision(
-                    "merge",
-                    reason,
-                    requires_human=True,
-                    item=updated,
-                    merged_into=duplicate.id,
-                ),
-                decision_id=gate_id,
-                memory_id=duplicate.id,
-            )
+        merged = await self._merge_pending_duplicate(
+            existing,
+            proposal,
+            now=now,
+            run_id=run_id,
+        )
+        if merged is not None:
+            return merged
         effective = proposal
         evaluation = None
         decision_id: str | None = None
@@ -184,6 +133,16 @@ class MemoryPromotionService:
                 )
             )
             await self._record_usage(evaluation, run_id=run_id, at=now)
+        if effective.proposed_scope != proposal.proposed_scope:
+            merged = await self._merge_pending_duplicate(
+                existing,
+                effective,
+                now=now,
+                run_id=run_id,
+                evaluation=evaluation,
+            )
+            if merged is not None:
+                return merged
         decision = self._gate.evaluate(effective, existing, now=now, tenant_key=tenant_key)
         gate_id = uuid.uuid4().hex
         await self._store.record_decision(
@@ -254,6 +213,77 @@ class MemoryPromotionService:
             memory_id=memory_id,
         )
 
+    async def _merge_pending_duplicate(
+        self,
+        existing: Sequence[CodingMemory],
+        proposal: PromotionProposal,
+        *,
+        now: datetime,
+        run_id: str,
+        evaluation: Any = None,
+    ) -> PromotionOutcome | None:
+        if proposal.proposed_scope == "run" or not promotion_scope_allowed(proposal, self._gate.scope_ceiling):
+            return None
+        duplicate = next(
+            (
+                item
+                for item in existing
+                if item.status in {"proposed", "conflicted"}
+                and normalise_statement(item.statement) == normalise_statement(proposal.statement)
+            ),
+            None,
+        )
+        if duplicate is None:
+            return None
+        merged_evidence = _merge_evidence(duplicate.evidence, proposal)
+        provenance = tuple(
+            dict.fromkeys(
+                (
+                    *duplicate.provenance,
+                    *(entry.run_id for entry in proposal.evidence if entry.run_id is not None),
+                )
+            )
+        )
+        updated = await self._store.update_memory(
+            duplicate.id,
+            at=_iso(now),
+            evidence=merged_evidence,
+            provenance=provenance,
+        )
+        gate_id = uuid.uuid4().hex
+        reason = f"exact duplicate of pending {duplicate.status} {duplicate.id}; evaluation skipped"
+        await self._store.record_decision(
+            CodingDecision(
+                id=gate_id,
+                run_id=run_id,
+                point="memory_gate",
+                provider="(rule)",
+                outcome=json.dumps(
+                    {
+                        "action": "merge",
+                        "reason": reason,
+                        "requires_human": True,
+                        "merged_into": duplicate.id,
+                        "scope": duplicate.scope,
+                    },
+                    sort_keys=True,
+                ),
+                created_at=_iso(now),
+            )
+        )
+        return PromotionOutcome(
+            decision=MemoryDecision(
+                "merge",
+                reason,
+                requires_human=True,
+                item=updated,
+                merged_into=duplicate.id,
+            ),
+            evaluation=evaluation,
+            decision_id=gate_id,
+            memory_id=duplicate.id,
+        )
+
     async def decide(
         self,
         memory_id: str,
@@ -274,7 +304,7 @@ class MemoryPromotionService:
                 f"coding memory {memory_id!r} is {item.status!r}; only proposed/conflicted rows can be decided"
             )
         superseded: list[str] = []
-        if approve and item.status == "conflicted":
+        if approve:
             visible = self._visible(await self._store.list_memory(status="active"), tenant_key)
             for other in visible:
                 if (
