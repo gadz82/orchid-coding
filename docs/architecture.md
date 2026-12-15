@@ -164,7 +164,12 @@ feature captures ambient knowledge or makes hidden model calls.
 metadata and the file SHA-256. `CodeRagIndex` upserts through the public `OrchidVectorWriter` and
 reads through `OrchidVectorReader` with `OrchidRAGScope`, stores tenant metadata/deterministic ids
 and re-hashes worktree files on retrieval, excluding stale/missing/escaping/cross-tenant documents.
-No vector plugin or background indexing is involved; the repo map stays the deterministic baseline.
+The facade injects `vector_reader`/`vector_writer` (or a `code_rag` index) into the orchestrator;
+on task-context build the orchestrator indexes the repo map once per run when a writer is
+configured, retrieves `top_k` results for the task goal with the run tenant scope, and appends
+neutralized results to the instructions segment as untrusted `[UNTRUSTED CODE RAG RESULTS]`. No
+vector plugin or background indexing is involved; disabled/unconfigured RAG makes no RAG calls and
+the repo map stays the deterministic baseline.
 
 ## Store compare-and-set
 

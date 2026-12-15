@@ -138,6 +138,14 @@ class CodeRagIndex:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def has_reader(self) -> bool:
+        return self._reader is not None
+
+    @property
+    def has_writer(self) -> bool:
+        return self._writer is not None
+
     @classmethod
     def from_config(
         cls,

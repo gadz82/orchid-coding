@@ -281,7 +281,13 @@ caller's `OrchidRAGScope`; deterministic ids are SHA-256-derived from the scope 
 symbol identity (path/qualname/kind/lineno, excluding the source hash so reindexing replaces the
 same document). Retrieval re-hashes the worktree file and excludes stale, missing, escaping or
 cross-tenant documents. No vector plugin or backend change is required. `build_code_rag` returns
-`None` when disabled.
+`None` when disabled. Run wiring: `OrchidCodingAgent.from_config_path(..., vector_reader=...,
+vector_writer=...)` (or an injected `code_rag` index) builds `CodeRagIndex` from `coding.rag`; when
+enabled and a writer is present the orchestrator indexes the repo map once per run (on demand, in
+the task-context build) and retrieves `top_k` results for the task goal with the run's tenant
+scope, appending them to the instructions segment as `[UNTRUSTED CODE RAG RESULTS]` (neutralized
+against delimiter escapes). Stale, escaping or cross-tenant documents are excluded; without a
+reader/writer (or with `rag.enabled=false`) no RAG calls are made.
 
 
 ## Integration surfaces (outside the `coding:` block)

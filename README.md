@@ -219,8 +219,13 @@ that loads one body lazily, reports undeclared command references and journals o
 - **Code RAG** is opt-in via `coding.rag`: `chunk_symbols`/`CodeRagIndex`/`build_code_rag` emit one
   document per symbol with `{path, qualname, kind, lineno}` metadata and a source hash, write/read
   through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace
-  with tenant scope, and exclude stale or escaping documents on retrieval. No vector plugin change
-  or background indexing is needed.
+  with tenant scope, and exclude stale or escaping documents on retrieval. `OrchidCodingAgent` /
+  `from_config_path` accept optional `vector_reader`/`vector_writer` (or an injected `code_rag`
+  index); when enabled and configured, the orchestrator indexes the repo map on demand once per
+  run through the writer and retrieves `top_k` tenant-scoped results for the task goal into an
+  untrusted `[UNTRUSTED CODE RAG RESULTS]` prompt section; stale or other-tenant docs are excluded.
+  No vector plugin change or background indexing is needed, and disabled/unconfigured RAG makes no
+  reader/writer call.
 - **HTTP approvals** are an optional FastAPI router at `orchid_coding.api:build_router`
   (entry point `orchid_api.routers` → `coding`; requires an `orchid-api` build with the P-109
   discovery/auth adapter, post-`v1.10.0`). `orchid-api` discovery mounts it with its request-shaped
