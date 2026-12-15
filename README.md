@@ -250,16 +250,20 @@ also public for embedders). Managed context writes use the delimited
   returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
   additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes
-  `1c53d57`/`0682bea`) with command
-  validation, strict `env -i` child environments (only declared variables; declared `PATH` is used
-  to resolve a bare command) and `MCPStdioRefusedError`/`MCPTransportError` typed failures. A coding
-  run declares local servers in `coding.mcp_servers` (`name`, absolute `command` or declared
-  `env.PATH`, valid env variable names, `allow_stdio`); `facade.start_mcp_server(run_id, name)`
-  refuses undeclared/disallowed servers before loading the worktree, reuses one owned sandbox per
-  run, starts the process inside the run sandbox through `docker exec -i -w /workspace ...
+  `1c53d57`/`0682bea` and the P-119 declared-PATH-only resolution) with command validation,
+  strict `env -i` child environments (only declared variables; a bare command must be backed by a
+  declared `env.PATH`, host PATH is never used for discovery) and
+  `MCPStdioRefusedError`/`MCPTransportError` typed failures. A coding run declares local servers in
+  `coding.mcp_servers` (`name`, absolute `command` or declared `env.PATH`, valid env variable
+  names, `allow_stdio`); `facade.start_mcp_server(run_id, name)` refuses undeclared/disallowed
+  servers before loading the worktree, reuses one owned/active sandbox per run, starts and
+  initializes the process inside the run sandbox through `docker exec -i -w /workspace ...
   /usr/bin/env -i ...` (the image must provide `/usr/bin/env`; Docker CLI connection env is
-  preserved for the launcher), and records a `mcp:<name>` host-tool launch audit row without
-  persisting env values.
+  preserved for the launcher), and records a `mcp:<name>` host-tool launch audit row only after the
+  MCP session connects, without persisting env values. Sandbox teardown is serialized with MCP
+  launches so a finishing run cannot dispose a sandbox mid-launch. The started client is
+  host-consumed (v1 roles do not run an autonomous MCP tool loop); declared env values appear in
+  the container `docker exec` argv by Docker CLI design and must not be treated as secret storage.
 - **Tree-sitter**: install `orchid-coding[treesitter]`. `.go/.js/.jsx/.ts/.tsx/.rs` edits use exact
   byte spans when the grammar is available and repo-map symbols are parsed with the same
   tree-sitter backend (line ranges/signatures; `SymbolEntry` stores line numbers, not byte spans);

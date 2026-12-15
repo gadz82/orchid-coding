@@ -326,17 +326,21 @@ excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are
   additive: `command`/`env`/`allow_stdio` are validated (env names must match
   `[A-Za-z_][A-Za-z0-9_]*`, values cannot contain NUL), `url`/auth are refused for stdio, child
   processes receive only declared variables (`env -i`, no inherited HOME/PATH/USER defaults; a
-  declared `PATH` controls bare-command resolution), and runtime failures are typed
-  (`mcp_transport_invalid`, `mcp_stdio_refused`). Coding runs opt in through
+  bare command requires a declared `env.PATH` and is refused otherwise—host PATH is never used),
+  and runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). Coding runs opt in
+  through
   `coding.mcp_servers` entries (`name`, `command`, `env`, `allow_stdio` default false; names
   unique). Inside the Docker sandbox the command must use an absolute executable or declare
   `env.PATH`, and the image must provide `/usr/bin/env`. `facade.start_mcp_server(run_id, name)`
   refuses undeclared/disallowed servers before loading the worktree, keeps one sandbox per run,
   launches the declared argv inside the container via `docker exec -i -w /workspace ...
   /usr/bin/env -i ...` (the Docker CLI launcher keeps only Docker connection env such as
-  `DOCKER_HOST`/`DOCKER_CONFIG`/`HOME`), disposes a newly created sandbox on launch failure, and
-  records a `mcp:<name>` `coding_host_tool_invocations` launch row (argv is the declared command;
-  env values are never persisted). `mcp_stdio_refused` maps to exit 3 in the coding facade; no
+  `DOCKER_HOST`/`DOCKER_CONFIG`/`HOME`), serializes sandbox teardown with in-flight launches,
+  disposes a newly created sandbox on launch failure, and records a `mcp:<name>`
+  `coding_host_tool_invocations` launch row only after `warm_cache` connects to the server (argv is
+  the declared command; env values are never persisted). The started client is host-consumed; v1
+  roles do not run an autonomous MCP tool loop, and container `docker exec` argv contains declared
+  env values by Docker CLI design. `mcp_stdio_refused` maps to exit 3 in the coding facade; no
   `coding:` key is required for the library transport.
 - **Reviewer independence / error codes:** `reviewer_not_independent` maps to exit 2;
   `feedback_not_active` maps to exit 3; `feedback_invalid` maps to exit 2. Other implemented coding

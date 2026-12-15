@@ -27,6 +27,30 @@ NOW = "2026-12-15T10:00:00+00:00"
 RUN_ID = "run-1"
 
 
+@pytest.fixture(autouse=True)
+def _fake_mcp_client(monkeypatch) -> None:
+    import orchid_coding.mcp.manager as manager_module
+
+    monkeypatch.setattr(manager_module, "MCPStdioClient", FakeMcpClient)
+
+
+class FakeMcpClient:
+    def __init__(self, argv, env, *, allow_stdio, server_name, host_env=None) -> None:
+        self.command = tuple(argv)
+        self.env = dict(env)
+        self.allow_stdio = allow_stdio
+        self.server_name = server_name
+        self._host_env = dict(host_env or {})
+        self.warm_calls = 0
+        self.warm_error: Exception | None = None
+
+    async def warm_cache(self, auth) -> None:
+        del auth
+        self.warm_calls += 1
+        if self.warm_error is not None:
+            raise self.warm_error
+
+
 class FakeMcpSandbox:
     def __init__(self) -> None:
         self.starts = 0
@@ -152,6 +176,7 @@ async def test_the_manager_launches_through_the_sandbox_and_audits_without_env_v
     assert secret not in audit[0].cwd
     assert client._host_env.get("DOCKER_HOST") == "unix:///tmp/docker.sock"
     assert secret not in client._host_env.values()
+    assert client.warm_calls == 1
 
 
 @pytest.mark.asyncio
@@ -453,3 +478,60 @@ async def test_concurrent_server_starts_share_one_owned_sandbox(tmp_path: Path, 
     assert first.command == ("/sandbox/launcher", "python", "one.py")
     assert second.command == ("/sandbox/launcher", "python", "two.py")
     assert OwnedSandbox.instances[0].disposed == 1
+
+
+@pytest.mark.asyncio
+async def test_the_manager_writes_no_launch_audit_when_initialization_fails(tmp_path: Path) -> None:
+    store = await _store(tmp_path)
+
+    def failing_factory(*args, **kwargs):
+        client = FakeMcpClient(*args, **kwargs)
+        client.warm_error = RuntimeError("spawn refused")
+        return client
+
+    manager = CodingMcpManager(
+        [McpServerConfig(name="echo", command=["python", "server.py"], allow_stdio=True)],
+        run_id=RUN_ID,
+        sandbox=FakeMcpSandbox(),  # type: ignore[arg-type]
+        store=store,
+        workspace_root=tmp_path / "worktree",
+        client_factory=failing_factory,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="spawn refused"):
+            await manager.start("echo")
+        audit = await store.list_host_tool_invocations(RUN_ID)
+    finally:
+        await store.close()
+
+    assert audit == []
+
+
+@pytest.mark.asyncio
+async def test_teardown_waits_for_an_in_flight_launch_and_then_refuses_new_starts(tmp_path: Path) -> None:
+    import asyncio
+
+    from orchid_coding.facade import _CoordinatedSandbox
+    from orchid_coding.sandbox.base import SandboxNotStartedError
+
+    class Inner(FakeMcpSandbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.disposed = 0
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    inner = Inner()
+    lock = asyncio.Lock()
+    coordinated = _CoordinatedSandbox(inner, lock)  # type: ignore[arg-type]
+    await coordinated.start()
+    await lock.acquire()
+    dispose_task = asyncio.create_task(coordinated.dispose())
+    await asyncio.sleep(0)
+    assert inner.disposed == 0
+    lock.release()
+    await dispose_task
+    with pytest.raises(SandboxNotStartedError):
+        await coordinated.start()
+    assert inner.disposed == 1
