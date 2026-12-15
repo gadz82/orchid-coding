@@ -256,10 +256,17 @@ audits and persists it: the evaluator call writes a `memory_promotion` decision 
 model, latency, confidence, score/rationale/scope/usage) plus a `memory_promotion` usage row; the
 deterministic `MemoryGate` writes a `memory_gate` decision and persists healthy/merged items,
 `conflicted` rows for conflicts, `proposed` rows for human-required scopes, and rejects disabled/
-provenance/scope/run proposals. `evaluator` is optional: when omitted there is no
-`memory_promotion` decision/usage row and the gate uses the caller-supplied confidence, so
-embedders that want model-evaluated promotion must inject an evaluator. `facade.proposals(run_id)`
-lists memory visible to the run tenant.
+provenance/scope/run proposals. With `memory.promotion.enabled=true` an evaluator is required:
+pass `evaluator=` to `propose_memory` or `memory_evaluator=` to `OrchidCodingAgent`/
+`from_config_path`; omitting it raises `promotion_invalid` (disabled promotion still short-circuits
+without an evaluator). `facade.proposals(run_id)` lists memory visible to the run tenant;
+`facade.decide_memory(run_id, memory_id, approve=..., feedback=...)` or
+`orchid coding memory list|approve|reject` decides pending `proposed`/`conflicted` rows (tenant
+scoped, recorded as `memory_decision`). Implementer responses may include optional
+`memory_proposals` arrays (at most 3 per response, 1000-char statements, 8 evidence entries);
+their evidence run ids are stamped from the run, evaluator calls consume the per-task call ceiling,
+duplicate pending/conflicted statements merge evidence without re-evaluating, and conflicting
+global proposals persist with `tenant_key=None`.
 The store applies v002/v004 additive columns and CRUD (`record_memory`, `get_memory`,
 `list_memory(scope,status,tenant_key)`, `update_memory`); `memory_*` report counters and redaction
 cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflicted`,

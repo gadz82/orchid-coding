@@ -48,7 +48,7 @@ from .mcp.manager import CodingMcpManager
 from .memory.evaluator import MemoryPromotionEvaluator
 from .memory.gates import MemoryGate
 from .memory.proposal import PromotionProposal
-from .memory.service import MemoryPromotionService, PromotionOutcome
+from .memory.service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
 from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
@@ -118,6 +118,8 @@ EXIT_CODES: dict[str, int] = {
     "host_tool_prefix_mismatch": 3,
     "host_tool_hash_mismatch": 3,
     "mcp_stdio_refused": 3,
+    "memory_not_found": 5,
+    "memory_decision_invalid": 3,
     "mcp_transport_invalid": 2,
     "command_not_allowed": 3,
     "deadline_exceeded": 4,
@@ -275,6 +277,7 @@ class OrchidCodingAgent:
         vector_reader: Any | None = None,
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -297,6 +300,7 @@ class OrchidCodingAgent:
         self._vector_reader = vector_reader
         self._vector_writer = vector_writer
         self._code_rag = code_rag
+        self._memory_evaluator = memory_evaluator
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
         self._run_sandboxes: dict[str, OrchidSandbox] = {}
         self._mcp_locks: dict[str, asyncio.Lock] = {}
@@ -322,6 +326,7 @@ class OrchidCodingAgent:
         vector_reader: Any | None = None,
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
+        memory_evaluator: MemoryPromotionEvaluator | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -366,6 +371,7 @@ class OrchidCodingAgent:
             vector_reader=vector_reader,
             vector_writer=vector_writer,
             code_rag=code_rag,
+            memory_evaluator=memory_evaluator,
         )
 
     @property
@@ -757,7 +763,7 @@ class OrchidCodingAgent:
             service = MemoryPromotionService(
                 self._store,
                 gate=MemoryGate(promotion, clock=self._now),
-                evaluator=evaluator,
+                evaluator=evaluator or self._memory_evaluator,
                 clock=self._now,
             )
             return await service.propose(
@@ -768,6 +774,44 @@ class OrchidCodingAgent:
             )
         except CodingFacadeError:
             raise
+        except MemoryDecisionError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+
+    async def decide_memory(
+        self,
+        run_id: str,
+        memory_id: str,
+        *,
+        approve: bool,
+        feedback: str | None = None,
+    ) -> Any:
+        """Approve or reject one pending memory row visible to the run tenant."""
+
+        await self._ensure_open()
+        try:
+            run = await self._store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            promotion = self._config.memory.promotion if self._config.memory is not None else PromotionConfig()
+            service = MemoryPromotionService(
+                self._store,
+                gate=MemoryGate(promotion, clock=self._now),
+                evaluator=self._memory_evaluator,
+                clock=self._now,
+            )
+            return await service.decide(
+                memory_id,
+                run_id=run_id,
+                tenant_key=run.tenant_key,
+                approve=approve,
+                feedback=feedback,
+            )
+        except CodingFacadeError:
+            raise
+        except MemoryDecisionError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:
             raise _facade_error(exc) from exc
 
@@ -1110,6 +1154,7 @@ class OrchidCodingAgent:
             review_config=self._config.review,
             declared_tools={tool.name: tool for tool in self._config.host_tools},
             promotion_config=(self._config.memory.promotion if self._config.memory is not None else None),
+            memory_evaluator=self._memory_evaluator,
             code_rag=code_rag,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )

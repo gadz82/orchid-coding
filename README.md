@@ -214,11 +214,21 @@ also public for embedders). Managed context writes use the delimited
   `MemoryPromotionEvaluator` (the `memory_promotion` decision point, audited as a decision row plus
   a `memory_promotion` usage row), then apply `MemoryGate` (audited as `memory_gate`) for exact
   dedup/evidence merge, conflict escalation (persisted as `conflicted`), scope/approval,
-  provenance and run-scope decisions. Memory rows carry `tenant_key` (v004 migration); every run
-  report, facade read and run prompt is tenant-filtered. At task-context build, active memory is
-  revalidated (`demote_if_stale`) and stale rows are persisted as `stale` with a `memory_stale`
-  decision and excluded from prompts; healthy rows are injected as untrusted promoted memory.
-  Promotion is disabled by default and never captures ambient knowledge.
+  provenance and run-scope decisions. When promotion is enabled an evaluator is required
+  (`facade.propose_memory(..., evaluator=...)` or `OrchidCodingAgent(..., memory_evaluator=...)`);
+  omitting it raises `promotion_invalid` instead of skipping the audit. Implementer responses may
+  carry optional `memory_proposals` that the orchestrator routes through the same audited service
+  (or records `memory_proposal ignored` when promotion is disabled). Pending `proposed`/
+  `conflicted` rows (including global conflicts, stored tenant-neutral) are decided through
+  `facade.decide_memory` or `orchid coding memory list|approve|reject`, recorded as a
+  `memory_decision` row. Model-written `memory_proposals` are capped at 3 entries/1000 statement
+  chars/8 evidence entries per response, have their evidence stamped with the current run id, and
+  share the per-task call ceiling; duplicate pending/conflicted statements merge evidence without a
+  new evaluator call. Memory rows carry `tenant_key` (v004 migration); every run report, facade
+  read and run prompt is tenant-filtered. At task-context build, active memory is revalidated
+  (`demote_if_stale`) and stale rows are persisted as `stale` with a `memory_stale` decision and
+  excluded from prompts; healthy rows are injected as untrusted promoted memory. Promotion is
+  disabled by default and never captures ambient knowledge.
 - **Code RAG** is opt-in via `coding.rag`: `chunk_symbols`/`CodeRagIndex`/`build_code_rag` emit one
   document per symbol with `{path, qualname, kind, lineno}` metadata and a source hash, write/read
   through the existing `OrchidVectorWriter`/`OrchidVectorReader` contract in a dedicated namespace
@@ -270,7 +280,7 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
 | `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
 | `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
 | `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |

@@ -104,6 +104,9 @@ class FakeFacade:
         self.pending: CodingApprovalRequest | None = None
         self.report_result = make_report()
         self.report_error: Exception | None = None
+        self.memory_items: list[Any] = []
+        self.memory_decision_calls: list[tuple[str, str, bool, str | None]] = []
+        self.memory_decision_error: Exception | None = None
         self.entered = 0
 
     async def __aenter__(self) -> Self:
@@ -155,7 +158,17 @@ class FakeFacade:
 
     async def proposals(self, run_id: str) -> list[Any]:
         self.calls.append("proposals")
-        return []
+        self.run_ids.append(run_id)
+        return list(self.memory_items)
+
+    async def decide_memory(self, run_id: str, memory_id: str, *, approve: bool, feedback: str | None = None) -> Any:
+        self.calls.append("decide_memory")
+        self.run_ids.append(run_id)
+        self.memory_decision_calls.append((run_id, memory_id, approve, feedback))
+        if self.memory_decision_error is not None:
+            raise self.memory_decision_error
+        row = {"id": memory_id, "scope": "tenant", "status": "active" if approve else "rejected", "statement": "fact"}
+        return row
 
     async def report(self, run_id: str) -> RunReport:
         self.calls.append("report")
@@ -1525,3 +1538,37 @@ def test_an_unset_host_tool_env_is_a_disabled_tool(tmp_path: Path, monkeypatch: 
 
     assert rows[0]["ready"] is False
     assert rows[0]["code"] == "host_tool_unavailable"
+
+
+def test_memory_list_and_decisions_are_exposed_by_the_cli(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    fake_facade.memory_items = [
+        {
+            "id": "mem-1",
+            "scope": "tenant",
+            "status": "proposed",
+            "statement": "Remember this.",
+            "tenant_key": "tenant-a",
+            "evidence": [{"kind": "path", "value": "Makefile", "run_id": "run-1"}],
+            "provenance": ["run-1"],
+        }
+    ]
+
+    listed = runner.invoke(cli_app, ["memory", "list", "run-1", "--config", "agents.yaml", "--json"])
+    approved = runner.invoke(
+        cli_app,
+        ["memory", "approve", "run-1", "mem-1", "--feedback", "yes", "--config", "agents.yaml", "--json"],
+    )
+    rejected = runner.invoke(cli_app, ["memory", "reject", "run-1", "mem-2", "--config", "agents.yaml"])
+
+    assert listed.exit_code == 0
+    assert json.loads(listed.output)[0]["id"] == "mem-1"
+    assert approved.exit_code == 0
+    assert json.loads(approved.output)["status"] == "active"
+    assert rejected.exit_code == 0
+    assert "rejected" in rejected.output
+    assert fake_facade.memory_decision_calls == [
+        ("run-1", "mem-1", True, "yes"),
+        ("run-1", "mem-2", False, None),
+    ]
