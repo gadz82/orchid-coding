@@ -126,6 +126,15 @@ are additive.
 - `tests/conftest.py` and `tests/run/test_session.py` — the fake workspace/sandbox/store seams.
 - `tests/benchmark/` — the three-profile benchmark gate and the live model mode.
 
+## v1.0.x hardening
+
+P-125 (`fix/orchid-coding-v1-hardening`, 2026-12-15) closed R-16..R-20: pending memory dedupe also
+runs after evaluator scope resolution and reports `merged after evaluation` with the evaluator
+decision id; approving `proposed` or `conflicted` rows supersedes same-scope/tenant active rows;
+`apply_context_write` and omitted resume require valid stored `context_content` and fail closed;
+router maps `facade_closed` to 503 on all coding endpoints; concurrent `close()` waits for the
+first. Full suite 1351 passed/1 skipped; Ruff clean (153 files).
+
 ## Repository flow
 
 Use `feat/<feature>` (or `fix/<feature>`) branches from an up-to-date `main`, one prompt/outcome per
