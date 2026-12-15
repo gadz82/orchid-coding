@@ -248,6 +248,10 @@ also public for embedders). Managed context writes use the delimited
   mounts the router from a config path without injecting a signal emitter, the router dispatches
   the accepted submission to an in-process background facade task so `POST /coding/runs` still
   returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
+  Until the run row exists, tenant-filtered `GET /coding/runs/{id}` and `GET /coding/runs` report
+  the accepted run as `queued`; a background failure before row creation is persisted as a failed
+  tenant-owned run with its detail (not only logged), and `facade.close()` cancels/awaits local
+  dispatcher tasks before closing the store.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
   additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes
   `1c53d57`/`0682bea` and the P-119 declared-PATH-only resolution) with command validation,

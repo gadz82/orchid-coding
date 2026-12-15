@@ -138,6 +138,43 @@ def test_submission_is_async_and_carries_location() -> None:
     assert facade.submitted[0].goal == "Add pagination"
 
 
+def test_get_after_submit_returns_queued_before_the_run_row_exists() -> None:
+    client, _ = _client(FakeStore([]))
+
+    accepted = client.post("/coding/runs", json={"goal": "Add pagination", "acceptance": ["pytest -q"]})
+    response = client.get("/coding/runs/run-new")
+    foreign_client, _ = _client(
+        FakeStore([]),
+        auth=lambda: SimpleNamespace(tenant_key="t2", user_id="u2"),
+    )
+
+    assert accepted.status_code == 202
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": "run-new",
+        "run_id": "run-new",
+        "goal": "Add pagination",
+        "status": "queued",
+        "pending_approval": None,
+    }
+    assert foreign_client.get("/coding/runs/run-new").status_code == 404
+
+
+def test_list_includes_queued_submissions_for_the_tenant() -> None:
+    client, _ = _client(FakeStore([]))
+
+    client.post("/coding/runs", json={"goal": "Queued goal", "acceptance": []})
+    listed = client.get("/coding/runs")
+    other = _client(
+        FakeStore([]),
+        auth=lambda: SimpleNamespace(tenant_key="t2", user_id="u2"),
+    )[0].get("/coding/runs")
+
+    assert listed.status_code == 200
+    assert listed.json()["runs"] == [{"id": "run-new", "run_id": "run-new", "goal": "Queued goal", "status": "queued"}]
+    assert other.json()["runs"] == []
+
+
 def test_list_is_tenant_filtered_and_paginated() -> None:
     store = FakeStore([_run("run-1"), _run("run-2")])
     client, _ = _client(store, tenants={"run-1": "t1", "run-2": "t2"})
@@ -439,14 +476,20 @@ async def test_a_background_failure_before_the_run_row_is_logged_with_the_run_id
         accepted = await client.post("/coding/runs", json={"goal": "Fix", "acceptance": []})
         run_id = accepted.json()["run_id"]
         assert accepted.status_code == 202
+        response = None
         for _ in range(100):
             if run_id in caplog.text:
-                break
+                response = await client.get(f"/coding/runs/{run_id}")
+                if response.status_code == 200 and response.json().get("status") == "failed":
+                    break
             await asyncio.sleep(0.01)
-        missing = await client.get(f"/coding/runs/{run_id}")
-    assert missing.status_code == 404
+    assert response is not None
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["run_id"] == run_id
+    assert payload["status"] == "failed"
+    assert "git create exploded" in payload["detail"]
     assert run_id in caplog.text
-    assert "git create exploded" in caplog.text
     for facade in created:
         await facade.close()
 
@@ -477,3 +520,34 @@ async def test_the_local_dispatcher_ignores_non_task_signals(caplog) -> None:
 
     assert facade.starts == []
     assert "unsupported signal type" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_local_dispatcher_aclose_cancels_and_awaits_background_runs() -> None:
+    import asyncio
+
+    from orchid_coding.api.router import _LocalSignalEmitter
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class BlockingFacade:
+        async def start(self, payload):
+            del payload
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    emitter = _LocalSignalEmitter()
+    emitter.attach(BlockingFacade())
+    await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "r-1"}))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await emitter.aclose()
+
+    assert cancelled.is_set()
+    assert not emitter._tasks
+    with pytest.raises(RuntimeError, match="closed"):
+        await emitter.emit(SimpleNamespace(type="coding.task.requested", payload={"run_id": "r-2"}))
