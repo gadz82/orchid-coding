@@ -293,3 +293,108 @@ def test_abort_is_accepted() -> None:
 
     assert response.status_code == 202
     assert facade.aborted == ["run-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_real_path_config_submits_asynchronously_with_local_dispatcher(tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    import orchid_coding.facade as facade_module
+    from orchid_coding.run.task import TaskOutcome
+    from tests.cli.test_commands import FakeGit, _write_config
+
+    class CommittingOrchestrator:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def plan(self, context):
+            return [context.request]
+
+        async def execute(self, task, context):
+            return TaskOutcome.committed(verifier_verdict="pass")
+
+        async def dispose(self):
+            return None
+
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    monkeypatch.setattr(facade_module, "CodingOrchestrator", CommittingOrchestrator)
+    created = _capture_facades(monkeypatch, facade_module)
+    app = FastAPI()
+    router = build_router(
+        SimpleNamespace(coding=str(config_path)),
+        lambda: SimpleNamespace(tenant_key="t1", user_id="u1"),
+    )
+    app.include_router(router)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        accepted = await client.post(
+            "/coding/runs",
+            json={"goal": "Add pagination", "acceptance": ["pytest -q"]},
+        )
+        assert accepted.status_code == 202
+        run_id = accepted.json()["run_id"]
+        assert accepted.headers["location"] == f"/coding/runs/{run_id}"
+        response = None
+        for _ in range(100):
+            response = await client.get(f"/coding/runs/{run_id}")
+            if response.status_code == 200:
+                break
+            await asyncio.sleep(0.01)
+        assert response is not None
+        assert response.status_code == 200
+        assert response.json()["run_id"] == run_id
+    for facade in created:
+        await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_a_host_signal_emitter_is_used_when_injected(tmp_path, monkeypatch) -> None:
+    import orchid_coding.facade as facade_module
+    from tests.cli.test_commands import FakeGit, _write_config
+
+    class RecordingEmitter:
+        def __init__(self) -> None:
+            self.envelopes = []
+
+        async def emit(self, envelope):
+            self.envelopes.append(envelope)
+            return envelope
+
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    created = _capture_facades(monkeypatch, facade_module)
+    emitter = RecordingEmitter()
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            SimpleNamespace(coding=str(config_path), signal_emitter=emitter),
+            lambda: SimpleNamespace(tenant_key="t1", user_id="u1"),
+        )
+    )
+    client = TestClient(app)
+
+    response = client.post("/coding/runs", json={"goal": "Fix", "acceptance": []})
+
+    assert response.status_code == 202
+    assert len(emitter.envelopes) == 1
+    assert emitter.envelopes[0].type == "coding.task.requested"
+    assert emitter.envelopes[0].payload["run_id"] == response.json()["run_id"]
+    for facade in created:
+        await facade.close()
+
+
+def _capture_facades(monkeypatch, facade_module):
+    created = []
+    original = facade_module.OrchidCodingAgent.from_config_path.__func__
+
+    def capture(cls, *args, **kwargs):
+        instance = original(cls, *args, **kwargs)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(facade_module.OrchidCodingAgent, "from_config_path", classmethod(capture))
+    return created

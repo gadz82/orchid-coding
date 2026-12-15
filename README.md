@@ -226,7 +226,10 @@ that loads one body lazily, reports undeclared command references and journals o
   discovery/auth adapter, post-`v1.10.0`). `orchid-api` discovery mounts it with its request-shaped
   auth adapter; routes under `/coding` submit runs asynchronously, list/get runs and capped diffs
   with tenant filtering, decide approvals through the store CAS (`409` on conflict) and abort.
-  `v003` persists `tenant_key` on `coding_runs`.
+  `v003` persists `tenant_key` on `coding_runs`; `v004` adds memory tenant ownership. When a host
+  mounts the router from a config path without injecting a signal emitter, the router dispatches
+  the accepted submission to an in-process background facade task so `POST /coding/runs` still
+  returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
   additive declared transport (post-`v1.14.0`, see the floor note above) with command validation
   and `MCPStdioRefusedError`/`MCPTransportError` typed failures. No orchid-coding plugin change is

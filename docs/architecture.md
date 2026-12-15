@@ -132,7 +132,9 @@ rewritten. The v0 store tests remain green.
 `orchid-api` through the `orchid_api.routers` entry point (`coding`). `get_auth` is injected; the
 router never synthesizes a token and never imports `orchid_api`. Its facade resolution is lazy so
 discovery can mount it before a facade/config is available (requests return `503` when truly
-unconfigured). Routes: `POST /coding/runs` (async submit, 202, `Location`), `GET /coding/runs`,
+unconfigured). A config path without a host signal emitter dispatches accepted submissions to a
+local background facade task (202 + `Location`); a host `signal_emitter` can be passed on the
+router config. Routes: `POST /coding/runs` (async submit, 202, `Location`), `GET /coding/runs`,
 `GET /coding/runs/{id}` (status + pending approval), `GET /coding/runs/{id}/diff` (capped text),
 `POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and
 `POST /coding/runs/{id}/abort`. Every run read/decision is tenant-filtered by the durable

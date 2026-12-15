@@ -8,6 +8,7 @@ decision is tenant-filtered; approval decisions use the facade's store CAS.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
@@ -324,11 +325,55 @@ class _LazyFacade:
         return getattr(self._resolve(), name)
 
 
-def _resolve_facade(config: Any) -> Any:
-    if isinstance(config, (str, bytes)) or hasattr(config, "__fspath__"):
-        from ..facade import OrchidCodingAgent
+class _LocalSignalEmitter:
+    """Run async submissions in-process when no host signal emitter is injected."""
 
-        return OrchidCodingAgent.from_config_path(config)
+    def __init__(self) -> None:
+        self._facade: Any | None = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    def attach(self, facade: Any) -> None:
+        self._facade = facade
+
+    async def emit(self, envelope: Any) -> Any:
+        facade = self._facade
+        if facade is None:
+            raise RuntimeError("the coding facade is not configured")
+        payload = dict(getattr(envelope, "payload", {}) or {})
+
+        async def run() -> None:
+            try:
+                await facade.start(payload)
+            except Exception:  # noqa: BLE001, S110 - the run row records the failure; the HTTP request already returned 202
+                pass
+
+        task = asyncio.create_task(run())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return envelope
+
+
+def _facade_from_path(path: Any, signal_emitter: Any | None) -> Any:
+    from ..facade import OrchidCodingAgent
+
+    if signal_emitter is not None:
+        return OrchidCodingAgent.from_config_path(path, signal_emitter=signal_emitter)
+    emitter = _LocalSignalEmitter()
+    facade = OrchidCodingAgent.from_config_path(path, signal_emitter=emitter)
+    emitter.attach(facade)
+    return facade
+
+
+def _configured_emitter(config: Any) -> Any | None:
+    if isinstance(config, Mapping):
+        return config.get("signal_emitter")
+    return getattr(config, "signal_emitter", None)
+
+
+def _resolve_facade(config: Any) -> Any:
+    emitter = _configured_emitter(config)
+    if isinstance(config, (str, bytes)) or hasattr(config, "__fspath__"):
+        return _facade_from_path(config, emitter)
     if hasattr(config, "submit") and hasattr(config, "status"):
         return config
     factory = getattr(config, "facade_factory", None)
@@ -340,9 +385,7 @@ def _resolve_facade(config: Any) -> Any:
             return facade
     coding = getattr(config, "coding", None)
     if isinstance(coding, (str, bytes)) or hasattr(coding, "__fspath__"):
-        from ..facade import OrchidCodingAgent
-
-        return OrchidCodingAgent.from_config_path(coding)
+        return _facade_from_path(coding, emitter)
     if coding is not None and hasattr(coding, "submit"):
         return coding
     for name in ("facade", "agent", "coding_agent"):
@@ -352,9 +395,7 @@ def _resolve_facade(config: Any) -> Any:
     if isinstance(config, Mapping):
         coding = config.get("coding")
         if isinstance(coding, (str, bytes)) or hasattr(coding, "__fspath__"):
-            from ..facade import OrchidCodingAgent
-
-            return OrchidCodingAgent.from_config_path(coding)
+            return _facade_from_path(coding, emitter)
         if coding is not None and hasattr(coding, "submit"):
             return coding
         for name in ("facade", "agent", "coding_agent"):
