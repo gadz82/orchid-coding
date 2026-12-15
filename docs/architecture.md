@@ -154,9 +154,10 @@ returns 500.
 
 ## Context writes and memory promotion
 
-Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without writing,
-then apply only with a matching high-risk `agents_md_write` approval bound to the run/path; the
-write is journaled as a `context_write` edit (counted separately in the report). Implementer
+Managed context writes plan a delimited block replacement in `AGENTS.md`/`SKILL.md` without
+writing, then apply only with a matching high-risk `agents_md_write` approval bound to the
+run/task/path, before/after SHA-256 hashes and stored approved content; the write is journaled as a
+`context_write` edit (counted separately in the report). Implementer
 responses can carry an optional `context_write` (`path`/`content`): the orchestrator plans it,
 pauses for the high-risk approval, and applies it on resume when approved; refused targets fail
 the attempt without writing. Memory promotion

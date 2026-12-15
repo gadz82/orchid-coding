@@ -140,6 +140,7 @@ class MemoryPromotionService:
                 now=now,
                 run_id=run_id,
                 evaluation=evaluation,
+                decision_id=decision_id,
             )
             if merged is not None:
                 return merged
@@ -221,6 +222,7 @@ class MemoryPromotionService:
         now: datetime,
         run_id: str,
         evaluation: Any = None,
+        decision_id: str | None = None,
     ) -> PromotionOutcome | None:
         if proposal.proposed_scope == "run" or not promotion_scope_allowed(proposal, self._gate.scope_ceiling):
             return None
@@ -251,7 +253,8 @@ class MemoryPromotionService:
             provenance=provenance,
         )
         gate_id = uuid.uuid4().hex
-        reason = f"exact duplicate of pending {duplicate.status} {duplicate.id}; evaluation skipped"
+        suffix = "evaluation skipped" if evaluation is None else "merged after evaluation"
+        reason = f"exact duplicate of pending {duplicate.status} {duplicate.id}; {suffix}"
         await self._store.record_decision(
             CodingDecision(
                 id=gate_id,
@@ -280,7 +283,7 @@ class MemoryPromotionService:
                 merged_into=duplicate.id,
             ),
             evaluation=evaluation,
-            decision_id=gate_id,
+            decision_id=decision_id or gate_id,
             memory_id=duplicate.id,
         )
 

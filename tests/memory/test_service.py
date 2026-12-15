@@ -754,7 +754,10 @@ async def test_evaluator_resolved_scope_still_dedupes_existing_pending_row(tmp_p
     assert outcome.decision.action == "merge"
     assert len(items) == 1
     assert len(items[0].evidence) == 2
-    assert any(item.point == "memory_gate" and json.loads(item.outcome)["action"] == "merge" for item in decisions)
+    gate_rows = [item for item in decisions if item.point == "memory_gate"]
+    assert gate_rows and json.loads(gate_rows[-1].outcome)["action"] == "merge"
+    assert "merged after evaluation" in json.loads(gate_rows[-1].outcome)["reason"]
+    assert outcome.decision_id == [item for item in decisions if item.point == "memory_promotion"][-1].id
 
 
 @pytest.mark.asyncio
