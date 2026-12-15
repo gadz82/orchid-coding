@@ -290,6 +290,15 @@ Counter limitations are deliberate and visible:
 - applied edits are the journal rows; stale and invalid edits are counted from failure decisions
   and terminal task payloads, because the journal only contains writes that succeeded.
 
+## Benchmark and gates
+
+`tests/benchmark/` holds the fixed 20-task edit-quality suite across the Python framework,
+TypeScript application and Go/shell polyglot fixtures. The recorded implementer is the release
+regression gate (20/20 first attempt, 0 escaped edits on the v1.0.1 baseline); model mode is an
+explicit operator run with one benchmark model and never runs in the default suite. Reports add
+per-profile/per-backend summaries and a Markdown publication summary, and the gate is selected by
+an explicit `release` (70/98/0) or `target` (85/98/0) profile. See [`benchmark.md`](benchmark.md).
+
 ## v1 features and seams
 
 The v0 seams remain tests and the v1 features plug into them additively:
