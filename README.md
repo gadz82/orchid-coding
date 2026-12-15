@@ -231,9 +231,13 @@ that loads one body lazily, reports undeclared command references and journals o
   the accepted submission to an in-process background facade task so `POST /coding/runs` still
   returns 202 + `Location`; a host-provided `signal_emitter` on the router config takes precedence.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
-  additive declared transport (post-`v1.14.0`, see the floor note above) with command validation
-  and `MCPStdioRefusedError`/`MCPTransportError` typed failures. No orchid-coding plugin change is
-  needed.
+  additive declared transport (post-`v1.14.0`, see the floor note above) with command validation,
+  strict `env -i` child environments (only declared variables) and
+  `MCPStdioRefusedError`/`MCPTransportError` typed failures. A coding run declares local servers
+  in `coding.mcp_servers` (`name`, `command`, `env`, `allow_stdio`); `facade.start_mcp_server(run_id,
+  name)` refuses undeclared/disallowed servers, starts the process inside the run sandbox through
+  the sandbox's `stdio_command` boundary (Docker `exec -i` with `env -i`), and records a
+  `mcp:<name>` host-tool launch audit row without persisting env values.
 - **Tree-sitter**: install `orchid-coding[treesitter]`. `.go/.js/.jsx/.ts/.tsx/.rs` edits use exact
   byte spans when the grammar is available and repo-map symbols are parsed with the same
   tree-sitter backend (line ranges/signatures; `SymbolEntry` stores line numbers, not byte spans);

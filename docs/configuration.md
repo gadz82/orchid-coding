@@ -44,6 +44,7 @@ effective values so the operator can see which layer supplied what.
 | `compat` | object | — | `AGENTS.md`/`SKILL.md` loading, byte caps and skill paths. |
 | `memory` | object or null | `null` | Explicit memory promotion policy; disabled unless configured. |
 | `rag` | object | — | Opt-in code RAG symbol chunker settings. |
+| `mcp_servers` | list | `[]` | Declared local stdio MCP servers for coding runs. |
 
 ## `workspace`
 
@@ -304,9 +305,15 @@ cross-tenant documents. No vector plugin or backend change is required. `build_c
   appears in the report/JSON, and never starts a second run/worktree. Sync `run()` and inactive
   runs return `feedback_not_active` (exit 3); blank input returns `feedback_invalid` (exit 2).
 - **MCP:** HTTP/SSE MCP server configs in `orchid-ai` are unchanged. `transport: stdio` is
-  additive: `command`/`env`/`allow_stdio` are validated, `url`/auth are refused for stdio, and
-  runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). No `coding:` key is
-  required.
+  additive: `command`/`env`/`allow_stdio` are validated, `url`/auth are refused for stdio, child
+  processes receive only declared variables (`env -i`, no inherited HOME/PATH/USER defaults), and
+  runtime failures are typed (`mcp_transport_invalid`, `mcp_stdio_refused`). Coding runs opt in
+  through `coding.mcp_servers` entries (`name`, `command`, `env`, `allow_stdio` default false;
+  names unique); `facade.start_mcp_server(run_id, name)` refuses undeclared/disallowed servers,
+  launches the declared argv inside the run sandbox via the sandbox `stdio_command` boundary
+  (Docker `exec -i -w /workspace ... /usr/bin/env -i ...`), and records a `mcp:<name>`
+  `coding_host_tool_invocations` launch row (argv is the declared command; env values are never
+  persisted). No `coding:` key is required for the library transport.
 - **Reviewer independence / error codes:** `reviewer_not_independent` maps to exit 2;
   `feedback_not_active` maps to exit 3; `feedback_invalid` maps to exit 2. Other implemented coding
   codes include `skill_invalid`, `skill_not_found`, `context_write_invalid`, `review_invalid` and

@@ -30,10 +30,11 @@ import io
 import math
 import os
 import re
+import shutil
 import tarfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -283,6 +284,34 @@ class OrchidDockerSandbox(OrchidSandbox):
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self._abort_sync)
                 raise
+
+    def stdio_command(self, argv: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
+        """Launch the declared stdio process inside the running container via docker exec."""
+
+        if self._container is None:
+            raise SandboxNotStartedError("the sandbox container is not running; call start() first")
+        command = [str(part) for part in argv]
+        if not command or any(not part or "\x00" in part for part in command):
+            raise SandboxInvalidError("stdio command must be a non-empty argv list without NUL bytes")
+        for key, value in env.items():
+            if not key or "=" in key or "\x00" in key or "\x00" in value:
+                raise SandboxInvalidError(f"invalid stdio environment entry {key!r}")
+        docker_bin = shutil.which("docker")
+        if docker_bin is None:
+            raise SandboxUnavailableError("the docker CLI is required to launch a sandboxed stdio MCP server")
+        pairs = [f"{key}={value}" for key, value in sorted(env.items())]
+        return (
+            docker_bin,
+            "exec",
+            "-i",
+            "-w",
+            WORKSPACE_MOUNT,
+            self.container_name,
+            "/usr/bin/env",
+            "-i",
+            *pairs,
+            *command,
+        )
 
     async def read_text(self, path: str) -> str:
         relative = validate_relative_path(path)

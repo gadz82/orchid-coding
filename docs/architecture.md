@@ -38,6 +38,7 @@ surface are adapters outside the package.
 | Code RAG | `rag/chunker.py` | Opt-in one-document-per-symbol chunker and tenant-scoped `OrchidVectorWriter`/`Reader` adapter with source-hash revalidation. |
 | Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal, reconciliation, idempotent feedback signals and live-session heartbeat/polling. |
 | HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads, capped diff, async submit and store-CAS approvals. |
+| Coding MCP | `mcp/manager.py`, `sandbox/base.py`, `sandbox/docker.py` | Declared stdio MCP servers launched inside the run sandbox with strict env isolation and launch audit. |
 | Report | `report/builder.py` | Deterministic Markdown, JSON summary, redaction, review sections and v0/v1 counters. |
 | CLI | `cli/app.py`, `cli/repl.py`, `cli/approvals.py` | Typer commands (including `feedback`), ask/task REPL with background/live feedback and resumed-run pumping, and inline approval editing. |
 
