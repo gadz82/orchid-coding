@@ -190,6 +190,22 @@ class CodeRagIndex:
             indexed += await self.index_symbols(self._root / entry.path, entry.symbols, scope=scope)
         return indexed
 
+    async def index_repo_map_for_tenant(self, repo_map: RepoMap, *, tenant_key: str | None) -> int:
+        """Index the repo map for a run tenant; missing tenants use the default scope."""
+
+        return await self.index_repo_map(repo_map, scope=_scope_for_tenant(tenant_key))
+
+    async def retrieve_for_tenant(
+        self,
+        query: str,
+        *,
+        tenant_key: str | None,
+        k: int | None = None,
+    ) -> tuple[OrchidSearchResult, ...]:
+        """Retrieve code context for a run tenant; missing tenants use the default scope."""
+
+        return await self.retrieve(query, scope=_scope_for_tenant(tenant_key), k=k)
+
     async def retrieve(
         self,
         query: str,
@@ -266,3 +282,7 @@ def build_code_rag(
     if not config.rag.enabled:
         return None
     return CodeRagIndex.from_config(config, root=root, reader=reader, writer=writer)
+
+
+def _scope_for_tenant(tenant_key: str | None) -> OrchidRAGScope:
+    return OrchidRAGScope(tenant_id=tenant_key or "default")

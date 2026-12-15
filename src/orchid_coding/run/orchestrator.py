@@ -37,7 +37,6 @@ from typing import Any, ClassVar
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
-from orchid_ai.rag.scopes import OrchidRAGScope
 
 from ..agents.prompts import (
     PromptParseError,
@@ -62,7 +61,13 @@ from ..config.schema import (
     SandboxConfig,
     TargetConfig,
 )
-from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext, neutralize_untrusted
+from ..context.assembler import (
+    AssembledPrompt,
+    ContextAssembler,
+    InstructionsContext,
+    neutralize_label,
+    neutralize_untrusted,
+)
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
@@ -311,7 +316,7 @@ class CodingOrchestrator:
         counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
         model = self._role_model(self._roles.implementer, counter, context.run_id)
         applier = self._applier_factory(context.workspace.root)
-        task_context = await self._task_context(context.workspace.root, context)
+        task_context = await self._task_context(context.workspace.root, context, task.goal)
         skill_sections = await self._activate_requested_skills(task, context)
         applied: list[_AppliedEdit] = []
         attempt_notes: list[str] = []
@@ -578,21 +583,23 @@ class CodingOrchestrator:
         root: Path,
         repo_map: RepoMap | None,
         context: RunContext,
+        query: str,
     ) -> str:
         """Index on demand when a writer is configured, then retrieve tenant-scoped chunks."""
 
-        scope = OrchidRAGScope(tenant_id=context.tenant_key or "default")
+        del root
         results: Sequence[Any] = ()
         try:
+            tenant_key = context.tenant_key
             if (
                 getattr(self._code_rag, "has_writer", False)
                 and repo_map is not None
                 and context.run_id not in self._code_rag_indexed
             ):
-                await self._code_rag.index_repo_map(repo_map, scope=scope)
+                await self._code_rag.index_repo_map_for_tenant(repo_map, tenant_key=tenant_key)
                 self._code_rag_indexed.add(context.run_id)
             if getattr(self._code_rag, "has_reader", False):
-                results = await self._code_rag.retrieve(context.request.goal, scope=scope)
+                results = await self._code_rag.retrieve_for_tenant(query, tenant_key=tenant_key)
         except Exception as exc:  # noqa: BLE001 - optional RAG failure is audited, never blocks the run
             await self._record_rule_global(
                 context.run_id,
@@ -606,8 +613,8 @@ class CodingOrchestrator:
             if document is None:
                 continue
             metadata = getattr(document, "metadata", {}) or {}
-            path = metadata.get("path", "?")
-            qualname = metadata.get("qualname", "?")
+            path = _clip(neutralize_label(str(metadata.get("path", "?"))), _SUMMARY_CHARS)
+            qualname = _clip(neutralize_label(str(metadata.get("qualname", "?"))), _SUMMARY_CHARS)
             lineno = metadata.get("lineno", "?")
             body = _clip(str(getattr(document, "page_content", "")), _FEEDBACK_OUTPUT_CHARS)
             rendered.append(f"[{path}:{lineno}] {qualname}\n{body}")
@@ -931,7 +938,12 @@ class CodingOrchestrator:
 
     # ── Construction seams ────────────────────────────────────────────────
 
-    async def _task_context(self, root: Path, context: RunContext | None = None) -> TaskContext:
+    async def _task_context(
+        self,
+        root: Path,
+        context: RunContext | None = None,
+        query: str | None = None,
+    ) -> TaskContext:
         if self._context_factory is not None:
             context = self._context_factory(root)
             if isawaitable(context):
@@ -966,7 +978,7 @@ class CodingOrchestrator:
                 memory_text = "\n".join(f"- {item.statement}" for item in active_memory)
                 provider = _with_memory_section(provider, memory_text)
         if self._code_rag is not None and getattr(self._code_rag, "enabled", False) and context is not None:
-            rag_snippets = await self._code_rag_snippets(root, repo_map, context)
+            rag_snippets = await self._code_rag_snippets(root, repo_map, context, query or context.request.goal)
             if rag_snippets:
                 provider = _with_code_rag(provider, rag_snippets)
         assembler = ContextAssembler(

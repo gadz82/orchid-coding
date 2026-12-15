@@ -154,7 +154,7 @@ async def test_an_opt_in_run_indexes_on_demand_and_retrieves_tenant_scoped_code(
     assert index.has_reader and index.has_writer
     assert len(writer.calls) == 1
     assert writer.calls[0][0] == "code-ns"
-    assert reader.calls[0][0] == "Add pagination"
+    assert reader.calls[0][0] == "add pagination"
     assert reader.calls[0][1] == "code-ns"
     assert reader.calls[0][2] == 2
     assert reader.calls[0][3] is not None
