@@ -221,7 +221,9 @@ also public for embedders). Managed context writes use the delimited
   (or records `memory_proposal ignored` when promotion is disabled). Pending `proposed`/
   `conflicted` rows (including global conflicts, stored tenant-neutral) are decided through
   `facade.decide_memory` or `orchid coding memory list|approve|reject`, recorded as a
-  `memory_decision` row. Model-written `memory_proposals` are capped at 3 entries/1000 statement
+  `memory_decision` row; approving a `conflicted` row also marks conflicting active rows of the
+  same scope/tenant `stale` so contradictory statements no longer enter prompts. Model-written
+  `memory_proposals` are capped at 3 entries/1000 statement
   chars/8 evidence entries per response, have their evidence stamped with the current run id, and
   share the per-task call ceiling; duplicate pending/conflicted statements merge evidence without a
   new evaluator call. Memory rows carry `tenant_key` (v004 migration); every run report, facade
