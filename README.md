@@ -204,7 +204,8 @@ index into the same instructions segment; a task constraint `skill:<name>` or
 lazily into the implementer prompt, reports undeclared command references and journals one
 `coding_skill_activations` row plus a `skill_activation` decision (`SkillCatalog.activate` is
 also public for embedders). Managed context writes use the delimited
-`<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk `agents_md_write` approval before an
+`<!-- ORCHID-CODING:BEGIN -->` block and require a high-risk, hash/content-bound `agents_md_write`
+approval (`before_sha256`/`after_sha256` plus stored `context_content`) before an
 `AGENTS.md`/`SKILL.md` write is journaled as `op="context_write"`.
 
 ### Memory promotion, code RAG and HTTP/MCP surfaces

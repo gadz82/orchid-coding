@@ -224,8 +224,9 @@ exit code, duration and approver; environment values are never written.
 Managed context writes (`orchid_coding.compat.context_write`) only touch a delimited
 `<!-- ORCHID-CODING:BEGIN -->` … `<!-- ORCHID-CODING:END -->` block in `AGENTS.md` or `SKILL.md`,
 refuse symlinks/escapes and `.orchid`/`.knowledge`, produce a dry-run diff, and apply only with a
-matching high-risk `agents_md_write` approval bound to the run and path; the write is journaled as
-`op="context_write"` and counted separately from code edits. The facade exposes
+matching high-risk `agents_md_write` approval bound to the run, path, before/after SHA-256 hashes
+and stored approved content; the write is journaled as `op="context_write"` and counted separately
+from code edits. The facade exposes
 `plan_context_write(run_id, path, content)` and `apply_context_write(run_id, proposal, approval_id)`
 as the agent-facing API over the same guardrails. Implementer responses may also carry an optional
 `context_write` object (`path` plus non-empty `content`, max 20,000 chars) with empty or populated
@@ -235,7 +236,7 @@ and applies/journals it on resume deterministically even when the implementer om
 `context_write` (content or file changes require re-approval; approvals without hashes/content are
 refused; each approved hash applies once per task, so a later distinct write needs a new
 approval); the applied context edit is part of reviewer diff input and the task outcome payload
-(context `new_text` clipped to 4000 chars). A refused target becomes a failed attempt without
+(context `new_text` clipped to 4000 chars plus a `... [N characters clipped] ...` notice). A refused target becomes a failed attempt without
 writing or requesting an `agents_md_write` approval (after max attempts the task may pause with the
 generic edit approval).
 
