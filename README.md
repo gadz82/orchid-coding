@@ -259,7 +259,8 @@ also public for embedders). Managed context writes use the delimited
   with the durable fields); a background failure or cancellation before row creation is persisted
   as a failed tenant-owned run with its detail, failure logs redact secrets, `facade.close()`
   cancels/awaits local dispatcher tasks (excluding a task closing itself) before closing the store,
-  and POST after close maps to 503. Injected sandbox teardown also shares the per-run lock with
+  close is single-shot and rejects new work with `facade_closed` while in progress, and POST after
+  close maps to 503. Injected sandbox teardown also shares the per-run lock with
   in-flight MCP launches while keeping the injected instance identity.
 - **MCP**: the v0 HTTP/SSE configuration remains unchanged in `orchid-ai`; `transport: stdio` is an
   additive declared transport (post-`v1.14.0`; includes the strict-env/launcher fixes

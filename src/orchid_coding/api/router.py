@@ -170,7 +170,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         try:
             run_id = await facade.submit(spec, tenant_key=tenant_of(auth))
         except CodingFacadeError as exc:
-            if exc.code == "async_unavailable" or "closed" in str(exc).lower():
+            if exc.code in {"async_unavailable", "facade_closed"}:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         owners[run_id] = tenant_of(auth)
@@ -219,7 +219,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             else []
         )
         visible = queued_rows + durable
-        visible.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+        visible.sort(key=lambda row: _timestamp_key(row.get("created_at")), reverse=True)
         return {"runs": visible[offset : offset + limit], "limit": limit, "offset": offset}
 
     @router.get("/runs/{run_id}")
@@ -399,7 +399,8 @@ class _LocalSignalEmitter:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        self._tasks.clear()
+        for task in tasks:
+            self._tasks.discard(task)
 
     async def emit(self, envelope: Any) -> Any:
         facade = self._facade
@@ -428,11 +429,11 @@ class _LocalSignalEmitter:
                                 "coding background run was cancelled before the run row was created",
                             )
                         )
-                    except Exception:  # noqa: BLE001 - shutdown must still re-raise cancellation
+                    except Exception as record_exc:  # noqa: BLE001 - shutdown must still re-raise cancellation
                         logger.error(
                             "coding background run %s cancellation could not be persisted: %s",
                             run_id,
-                            redact_value("persistence failed"),
+                            redact_value(f"{type(record_exc).__name__}: {record_exc}"),
                         )
                 raise
             except Exception as exc:  # noqa: BLE001 - background boundary logs and persists every failure
@@ -442,11 +443,11 @@ class _LocalSignalEmitter:
                 if callable(recorder):
                     try:
                         await recorder(run_id, payload, detail)
-                    except Exception:  # noqa: BLE001 - persistence failure must not hide the original failure
+                    except Exception as record_exc:  # noqa: BLE001 - persistence failure must not hide the original failure
                         logger.error(
                             "coding background run %s failure could not be persisted: %s",
                             run_id,
-                            redact_value("persistence failed"),
+                            redact_value(f"{type(record_exc).__name__}: {record_exc}"),
                         )
 
         task = asyncio.create_task(run())
@@ -520,6 +521,18 @@ async def _call_auth(get_auth: Callable[..., Any], request: Request) -> Any:
     if inspect.isawaitable(result):
         return await result
     return result
+
+
+def _timestamp_key(value: Any) -> datetime:
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return datetime.min.replace(tzinfo=UTC)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+    return datetime.min.replace(tzinfo=UTC)
 
 
 def _run_row(run: Any) -> dict[str, Any]:

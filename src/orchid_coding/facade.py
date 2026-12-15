@@ -100,6 +100,7 @@ EXIT_CODES: dict[str, int] = {
     "workspace_exists": 2,
     "workspace_invalid": 2,
     "async_unavailable": 2,
+    "facade_closed": 2,
     "workspace_lost": 3,
     "workspace_has_children": 3,
     "workspace_dirty": 3,
@@ -337,6 +338,7 @@ class OrchidCodingAgent:
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
+        self._closing = False
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
@@ -447,29 +449,33 @@ class OrchidCodingAgent:
     async def close(self) -> None:
         """Close the store this facade opened; run sandboxes are session-owned."""
 
-        if self._closed:
+        if self._closed or self._closing:
             return
-        closer = getattr(self._signal_emitter, "aclose", None)
-        if callable(closer):
-            try:
-                await closer()
-            except Exception:  # noqa: BLE001, S110 - closing the store still has to run
-                pass
-        self._closed = True
-        sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
-        for run_id, sandbox in sandboxes.items():
-            lock = self._mcp_locks.get(run_id)
-            if lock is None:
-                await _dispose_best_effort(sandbox)
-            else:
-                async with lock:
-                    await _dispose_best_effort(sandbox)
-        self._run_sandboxes.clear()
-        self._mcp_locks.clear()
+        self._closing = True
         try:
-            await self._store.close()
-        except Exception as exc:
-            raise _facade_error(exc) from exc
+            closer = getattr(self._signal_emitter, "aclose", None)
+            if callable(closer):
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001, S110 - closing the store still has to run
+                    pass
+            sandboxes, self._mcp_sandboxes = self._mcp_sandboxes, {}
+            for run_id, sandbox in sandboxes.items():
+                lock = self._mcp_locks.get(run_id)
+                if lock is None:
+                    await _dispose_best_effort(sandbox)
+                else:
+                    async with lock:
+                        await _dispose_best_effort(sandbox)
+            self._run_sandboxes.clear()
+            self._mcp_locks.clear()
+            try:
+                await self._store.close()
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+        finally:
+            self._closed = True
+            self._closing = False
 
     # ── Run entry points ──────────────────────────────────────────────────
 
@@ -535,7 +541,7 @@ class OrchidCodingAgent:
     ) -> None:
         """Persist one pre-row async submission failure as a failed, tenant-owned run."""
 
-        await self._ensure_open()
+        await self._ensure_open(allow_closing=True)
         if not isinstance(run_id, str) or not run_id.strip():
             return
         if await self._store.get_run(run_id) is not None:
@@ -1308,9 +1314,9 @@ class OrchidCodingAgent:
         now = self._clock.now()
         return now if now.tzinfo is not None else now.replace(tzinfo=UTC)
 
-    async def _ensure_open(self) -> None:
-        if self._closed:
-            raise CodingFacadeError("internal_error", "the coding facade is closed")
+    async def _ensure_open(self, *, allow_closing: bool = False) -> None:
+        if self._closed or (self._closing and not allow_closing):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
         if self._opened:
             return
         try:

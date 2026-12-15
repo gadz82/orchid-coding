@@ -584,7 +584,7 @@ def test_post_after_facade_close_maps_to_503() -> None:
 
     class ClosedFacade(FakeFacade):
         async def submit(self, spec, *, tenant_key=None):
-            raise CodingFacadeError("internal_error", "the coding facade is closed")
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
 
     app = FastAPI()
     app.include_router(
@@ -683,3 +683,70 @@ async def test_close_from_own_background_task_does_not_self_cancel() -> None:
     await asyncio.wait_for(done.wait(), timeout=1.0)
 
     assert emitter._closed
+
+
+@pytest.mark.asyncio
+async def test_facade_close_is_single_shot_and_rejects_work_while_closing() -> None:
+    import asyncio
+
+    from orchid_coding.config.schema import CodingConfig, WorkspaceConfig
+    from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
+    from orchid_coding.store.sqlite import OrchidSQLiteCodingStore
+    from tests.cli.test_commands import FakeGit
+    from tests.mcp.test_coding_mcp import _roles
+
+    class BlockingEmitter:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.release = asyncio.Event()
+            self.started = asyncio.Event()
+
+        async def emit(self, envelope):
+            return envelope
+
+        async def aclose(self) -> None:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+
+    class CountingStore(OrchidSQLiteCodingStore):
+        def __init__(self, path) -> None:
+            super().__init__(path)
+            self.closes = 0
+
+        async def close(self) -> None:
+            self.closes += 1
+            await super().close()
+
+    import tempfile
+    from pathlib import Path
+
+    tmp = Path(tempfile.mkdtemp())
+    store = CountingStore(tmp / "coding.db")
+    await store.open()
+    emitter = BlockingEmitter()
+    facade = OrchidCodingAgent(
+        config=CodingConfig(
+            enabled=False,
+            workspace=WorkspaceConfig(repository=tmp, worktree_root=tmp / "worktrees"),
+        ),
+        roles=_roles(),
+        store=store,
+        workspace=FakeGit(repository=tmp, worktree_root=tmp / "worktrees"),  # type: ignore[arg-type]
+        signal_emitter=emitter,
+    )
+    first = asyncio.create_task(facade.close())
+    await asyncio.wait_for(emitter.started.wait(), timeout=1.0)
+    second = asyncio.create_task(facade.close())
+    await asyncio.sleep(0)
+    with pytest.raises(CodingFacadeError) as closed:
+        await facade.status("run-1")
+    with pytest.raises(CodingFacadeError) as refused_submit:
+        await facade.submit(__import__("orchid_coding.run.task", fromlist=["CodingTaskSpec"]).CodingTaskSpec(goal="x"))
+    emitter.release.set()
+    await asyncio.gather(first, second)
+
+    assert closed.value.code == "facade_closed"
+    assert refused_submit.value.code == "facade_closed"
+    assert emitter.calls == 1
+    assert store.closes == 1

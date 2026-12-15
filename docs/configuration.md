@@ -337,7 +337,8 @@ fingerprinting runs only when a writer is configured.
   as `queued` (storeless list included; newest-first combined rows with durable fields); a
   background failure/cancellation before row creation is persisted as a failed tenant-owned run
   with its detail (failure logs redact secrets), POST after close returns 503, and `facade.close()`
-  cancels/awaits local dispatcher tasks (excluding a task closing itself) before closing the store.
+  is single-shot (rejecting new work with `facade_closed` while closing) and cancels/awaits local
+  dispatcher tasks (excluding a task closing itself) before closing the store.
   Injected and owned sandbox teardown both share the per-run lock with MCP launches.
 - **Live feedback:** facade `send_feedback(run_id, text, *, idempotency_key=None)` for live async
   runs (`start`/`start_run_task`/live resume), `submit_feedback` signal
