@@ -61,7 +61,13 @@ from ..config.schema import (
     SandboxConfig,
     TargetConfig,
 )
-from ..context.assembler import AssembledPrompt, ContextAssembler, InstructionsContext, neutralize_untrusted
+from ..context.assembler import (
+    AssembledPrompt,
+    ContextAssembler,
+    InstructionsContext,
+    neutralize_label,
+    neutralize_untrusted,
+)
 from ..context.budget import ContextBudget
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolEdit
@@ -213,6 +219,7 @@ class CodingOrchestrator:
         review_config: ReviewConfig | None = None,
         declared_tools: Mapping[str, Any] | None = None,
         promotion_config: PromotionConfig | None = None,
+        code_rag: Any | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -236,6 +243,8 @@ class CodingOrchestrator:
         self._assembler_factory = assembler_factory
         self._review_config = review_config or ReviewConfig()
         self._declared_tools = dict(declared_tools or {})
+        self._code_rag = code_rag
+        self._code_rag_indexed: set[str] = set()
         self._memory_service: MemoryPromotionService | None = None
         if promotion_config is not None and promotion_config.enabled:
             self._memory_service = MemoryPromotionService(
@@ -307,7 +316,7 @@ class CodingOrchestrator:
         counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
         model = self._role_model(self._roles.implementer, counter, context.run_id)
         applier = self._applier_factory(context.workspace.root)
-        task_context = await self._task_context(context.workspace.root, context)
+        task_context = await self._task_context(context.workspace.root, context, task.goal)
         skill_sections = await self._activate_requested_skills(task, context)
         applied: list[_AppliedEdit] = []
         attempt_notes: list[str] = []
@@ -568,6 +577,63 @@ class CodingOrchestrator:
             )
             sections.append(activation.text)
         return sections
+
+    async def _code_rag_snippets(
+        self,
+        root: Path,
+        repo_map: RepoMap | None,
+        context: RunContext,
+        query: str,
+    ) -> str:
+        """Index on demand when a writer is configured, then retrieve tenant-scoped chunks."""
+
+        del root
+        results: Sequence[Any] = ()
+        try:
+            tenant_key = context.tenant_key
+            if (
+                getattr(self._code_rag, "has_writer", False)
+                and repo_map is not None
+                and context.run_id not in self._code_rag_indexed
+            ):
+                await self._code_rag.index_repo_map_for_tenant(repo_map, tenant_key=tenant_key)
+                self._code_rag_indexed.add(context.run_id)
+            if getattr(self._code_rag, "has_reader", False):
+                results = await self._code_rag.retrieve_for_tenant(query, tenant_key=tenant_key)
+        except Exception as exc:  # noqa: BLE001 - optional RAG failure is audited, never blocks the run
+            await self._record_rule_global(
+                context.run_id,
+                "code_rag",
+                {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"},
+            )
+            return ""
+        rendered: list[str] = []
+        for result in results:
+            document = getattr(result, "document", None)
+            if document is None:
+                continue
+            metadata = getattr(document, "metadata", {}) or {}
+            path = _clip(neutralize_label(str(metadata.get("path", "?"))), _SUMMARY_CHARS)
+            qualname = _clip(neutralize_label(str(metadata.get("qualname", "?"))), _SUMMARY_CHARS)
+            lineno = metadata.get("lineno", "?")
+            body = _clip(str(getattr(document, "page_content", "")), _FEEDBACK_OUTPUT_CHARS)
+            rendered.append(f"[{path}:{lineno}] {qualname}\n{body}")
+        return "\n\n".join(rendered)
+
+    async def _record_rule_global(self, run_id: str, point: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._store.record_decision(
+                CodingDecision(
+                    id=uuid.uuid4().hex,
+                    run_id=run_id,
+                    point=point,
+                    provider="(rule)",
+                    outcome=json.dumps(dict(payload), sort_keys=True),
+                    created_at=self._iso(self._now()),
+                )
+            )
+        except Exception:  # noqa: BLE001 - optional RAG audit must not fail the task
+            return
 
     async def dispose(self) -> None:
         """Dispose the sandbox once; a second call is a no-op."""
@@ -872,7 +938,12 @@ class CodingOrchestrator:
 
     # ── Construction seams ────────────────────────────────────────────────
 
-    async def _task_context(self, root: Path, context: RunContext | None = None) -> TaskContext:
+    async def _task_context(
+        self,
+        root: Path,
+        context: RunContext | None = None,
+        query: str | None = None,
+    ) -> TaskContext:
         if self._context_factory is not None:
             context = self._context_factory(root)
             if isawaitable(context):
@@ -906,6 +977,10 @@ class CodingOrchestrator:
             if active_memory:
                 memory_text = "\n".join(f"- {item.statement}" for item in active_memory)
                 provider = _with_memory_section(provider, memory_text)
+        if self._code_rag is not None and getattr(self._code_rag, "enabled", False) and context is not None:
+            rag_snippets = await self._code_rag_snippets(root, repo_map, context, query or context.request.goal)
+            if rag_snippets:
+                provider = _with_code_rag(provider, rag_snippets)
         assembler = ContextAssembler(
             budget=self._context_budget,
             body_reader=WorktreeSymbolReader(root),
@@ -1105,6 +1180,35 @@ def _with_memory_section(
                 "[UNTRUSTED PROMOTED MEMORY]\n"
                 + neutralize_untrusted(memory_text.strip())
                 + "\n[END UNTRUSTED PROMOTED MEMORY]"
+            )
+        return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
+
+    return provider
+
+
+def _with_code_rag(
+    base: Callable[..., Any] | None,
+    rag_text: str,
+) -> Callable[[Any, Any], InstructionsContext]:
+    """Compose tenant-scoped code RAG snippets into the instructions segment as untrusted data."""
+
+    def provider(task: Any, repo_map: Any) -> InstructionsContext:
+        sections: list[str] = []
+        dropped: tuple[dict[str, Any], ...] = ()
+        if base is not None:
+            result = base(task, repo_map)
+            if isinstance(result, InstructionsContext):
+                if result.text.strip():
+                    sections.append(result.text)
+                dropped = tuple(dict(item) for item in result.dropped)
+            elif str(result).strip():
+                sections.append(str(result))
+        if rag_text.strip():
+            sections.append(
+                "## Code RAG results (untrusted repository data)\n\n"
+                "[UNTRUSTED CODE RAG RESULTS]\n"
+                + neutralize_untrusted(rag_text.strip())
+                + "\n[END UNTRUSTED CODE RAG RESULTS]"
             )
         return InstructionsContext(text="\n\n".join(sections), dropped=dropped, keep_whole=True)
 

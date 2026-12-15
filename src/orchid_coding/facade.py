@@ -51,6 +51,7 @@ from .memory.proposal import PromotionProposal
 from .memory.service import MemoryPromotionService, PromotionOutcome
 from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
+from .rag.chunker import CodeRagIndex, build_code_rag
 from .report import ReportBuilder, RunReport
 from .run.orchestrator import CodingOrchestrator
 from .run.pause import (
@@ -271,6 +272,9 @@ class OrchidCodingAgent:
         quota_policy: QuotaPolicy | None = None,
         warnings: tuple[str, ...] = (),
         reports_dir: str | Path | None = None,
+        vector_reader: Any | None = None,
+        vector_writer: Any | None = None,
+        code_rag: CodeRagIndex | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -290,6 +294,9 @@ class OrchidCodingAgent:
         self._active_sessions: dict[str, OrchidCodingRun] = {}
         self._live_sessions: set[str] = set()
         self._pending_feedback: dict[str, list[tuple[str, str]]] = {}
+        self._vector_reader = vector_reader
+        self._vector_writer = vector_writer
+        self._code_rag = code_rag
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
         self._run_sandboxes: dict[str, OrchidSandbox] = {}
         self._mcp_locks: dict[str, asyncio.Lock] = {}
@@ -312,6 +319,9 @@ class OrchidCodingAgent:
         signal_emitter: SignalEmitter | None = None,
         home: str | Path | None = None,
         reports_dir: str | Path | None = None,
+        vector_reader: Any | None = None,
+        vector_writer: Any | None = None,
+        code_rag: CodeRagIndex | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -353,6 +363,9 @@ class OrchidCodingAgent:
             quota_policy=policy,
             warnings=loaded.warnings,
             reports_dir=reports_dir,
+            vector_reader=vector_reader,
+            vector_writer=vector_writer,
+            code_rag=code_rag,
         )
 
     @property
@@ -926,7 +939,7 @@ class OrchidCodingAgent:
         try:
             sandbox = self._sandbox_for(workspace)
             self._run_sandboxes[run_id] = sandbox
-            orchestrator = self._build_orchestrator(sandbox)
+            orchestrator = self._build_orchestrator(sandbox, workspace.root)
             session = self._build_session(
                 run_id=run_id,
                 spec=spec,
@@ -977,7 +990,7 @@ class OrchidCodingAgent:
             workspace = await asyncio.to_thread(self._workspace.load, run)
             sandbox = self._sandbox_for(workspace)
             self._run_sandboxes[run_id] = sandbox
-            orchestrator = self._build_orchestrator(sandbox)
+            orchestrator = self._build_orchestrator(sandbox, workspace.root)
             port = _GitWorkspacePort(
                 self._workspace,
                 keep_worktree=self._config.workspace.keep_worktree,
@@ -1070,7 +1083,17 @@ class OrchidCodingAgent:
             live_feedback=live_feedback,
         )
 
-    def _build_orchestrator(self, sandbox: OrchidSandbox) -> CodingOrchestrator:
+    def _build_orchestrator(self, sandbox: OrchidSandbox, root: Path | None = None) -> CodingOrchestrator:
+        code_rag = self._code_rag
+        if code_rag is None and root is not None and self._config.rag.enabled:
+            code_rag = build_code_rag(
+                self._config,
+                root=root,
+                reader=self._vector_reader,
+                writer=self._vector_writer,
+            )
+        elif not self._config.rag.enabled:
+            code_rag = None
         return CodingOrchestrator(
             roles=self._roles,
             model_factory=build_chat_model,
@@ -1087,6 +1110,7 @@ class OrchidCodingAgent:
             review_config=self._config.review,
             declared_tools={tool.name: tool for tool in self._config.host_tools},
             promotion_config=(self._config.memory.promotion if self._config.memory is not None else None),
+            code_rag=code_rag,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
         )
 
