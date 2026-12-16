@@ -73,6 +73,52 @@ light terminal themes without automatic light/dark probing or a UI dependency.
   proposed edits (file, operation, symbol, anchor kind, rationale) and proposed diff, or explicit
   `(none)`/`(no diff)` markers. Prompts keep the `a/r/e/q` answers.
 
+## REPL help, validation and discovery
+
+The interactive REPL keeps the existing slash commands and adds `/help`:
+
+| Slash command | Usage | Examples |
+|---|---|---|
+| `/help` | `/help [command]` | `/help`, `/help /task` |
+| `/task` | `/task <goal>` | `/task Fix the parser` |
+| `/status` | `/status` | `/status` |
+| `/diff` | `/diff` | `/diff` |
+| `/approvals` | `/approvals` | `/approvals` |
+| `/quota` | `/quota` | `/quota` |
+| `/workspace` | `/workspace` | `/workspace` |
+| `/model` | `/model [planner|implementer|verifier]` | `/model`, `/model implementer` |
+| `/resume` | `/resume [run-id]` | `/resume`, `/resume run-1` |
+| `/quit` | `/quit` | `/quit` |
+
+- `/help` with no argument lists every slash command with its usage and examples;
+  `/help COMMAND` (with or without the leading slash) prints contextual usage and examples.
+- An unknown slash command prints a clear message with the known commands and an unambiguous
+  closest-match suggestion (`Did you mean /status?`) when one is available. `/help UNKNOWN` uses
+  the same message.
+- Invalid slash arguments return a concise stable `invalid_argument` message with the accepted
+  usage instead of a traceback: `/task` needs a non-empty goal, `/resume` accepts at most one run
+  id (and needs one when no run is current), `/model` accepts only
+  `planner|implementer|verifier`, and commands with no arguments reject extra arguments.
+  `/help` accepts at most one command.
+- The shell-escape refusal (`!command`) is unchanged: commands still run only inside a task's
+  sandbox or through the declared host-tool policy with approval; there is no shell escape.
+- Prompt prefixes are consistent and start with the lane: `[ask] ` or `[task] `, plus the active
+  run id when relevant (`[task RUN_ID] `). The prompt helper is testable without a terminal and
+  the `input_func` test seam is never altered.
+
+### Stdlib readline completion
+
+Completion is built on Python's standard library `readline` module when it is importable and
+standard input appears to be a TTY:
+
+- slash command names complete on the first word (`/ta` → `/task`);
+- first arguments complete for `/help` (slash commands) and `/model` (roles);
+- repository-relative file paths complete for `/task` arguments and ordinary ask/feedback input;
+- completion is skipped deterministically when `readline` is unavailable, the stream is not a
+  TTY, or a scripted `input_func` is injected, so tests/CI never depend on a real terminal;
+- the previous readline completer and delimiter settings are restored when the session ends;
+- no `prompt_toolkit`, Rich, host `orchid-cli` change or new runtime dependency is added.
+
 ## Plain, non-TTY and JSON guarantees
 
 - On a non-TTY stream (`--color auto`) or with `NO_COLOR` set non-empty, output contains no ANSI

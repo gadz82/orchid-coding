@@ -234,12 +234,19 @@ orchid coding interactive --workspace /path/to/repository
 
 The ask lane answers from the repository map and file reads without a worktree, sandbox or model
 call. `/task <goal> --accept "pytest -q"` shows the goal, acceptance, target and diff cap, asks one
-confirmation and only then starts a run. `/approvals`, `/status`, `/diff`, `/resume`, `/quota`,
-`/workspace`, `/model` and `/quit` are available; `/quit` asks whether to keep or discard the
-session. Runs execute in the background while the REPL keeps reading input: typed text while a run
-is active (including a resumed run) is delivered as live feedback, and `/status` shows the current
-status and any pending approval. A pause is reported as `paused`, never as failed; a failed resume
-keeps the run paused and resumable for `/approvals`.
+confirmation and only then starts a run. `/help [command]` shows contextual usage and examples for
+every slash command; `/approvals`, `/status`, `/diff`, `/resume`, `/quota`, `/workspace`, `/model`
+and `/quit` are available; `/quit` asks whether to keep or discard the session. Unknown commands
+list the known commands with an unambiguous suggestion, and invalid slash arguments return a
+concise stable `invalid_argument` message (no traceback). Prompt prefixes show the lane and active
+run (`[task RUN_ID] `). When stdin is a TTY and stdlib `readline` is available, Tab completion
+covers slash commands, `/help`/`/model` arguments and repository-relative file paths; non-TTY,
+scripted-input and CI runs skip completion deterministically. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the help table, validation rules and completion seams. Runs
+execute in the background while the REPL keeps reading input: typed text while a run is active
+(including a resumed run) is delivered as live feedback, and `/status` shows the current status and
+any pending approval. A pause is reported as `paused`, never as failed; a failed resume keeps the
+run paused and resumable for `/approvals`.
 
 With `compat.read_agents_md: true`, scoped `AGENTS.md` files from the repository root to the target
 directory are injected into the instructions segment as untrusted data (nearest file wins under

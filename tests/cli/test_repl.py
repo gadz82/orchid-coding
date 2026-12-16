@@ -803,7 +803,9 @@ def test_slash_registry_recognises_every_documented_command(tmp_path: Path) -> N
     assert "planner: agent=planner" in text
     assert "usage: /resume" in text
     assert "unknown command: /bogus" in text
-    assert "Known commands: /task, /status, /diff, /approvals, /quota, /workspace, /model, /resume, /quit" in text
+    assert (
+        "Known commands: /task, /status, /diff, /approvals, /quota, /workspace, /model, /resume, /quit, /help" in text
+    )
     assert harness.facade.calls == []
 
 
