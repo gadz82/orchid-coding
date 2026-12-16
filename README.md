@@ -24,7 +24,9 @@ keep working, and every v1 feature is opt-in or off by default.
   are counted per quota window when `coding.quota.models` is configured.
 - Writes a deterministic Markdown report and a JSON summary with edit, call, latency, sandbox and
   host counters.
-- Offers a scriptable Typer CLI and an interactive ask/task REPL.
+- Offers a scriptable Typer CLI and an interactive ask/task REPL with an accessible semantic
+  human-output theme (colour controls, plain/non-TTY fallback, ANSI-free JSON and clear approval
+  rendering; see [`docs/cli-ux.md`](docs/cli-ux.md)).
 - Injects directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
   delimiters) and, with `compat.read_skill_md`, a body-free `SKILL.md` index into the task prompt;
   a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer
@@ -199,6 +201,28 @@ second run: live in-process runs receive it at the current task's next role turn
 process can reach a run in another process through the durable store (fresh heartbeat + polling).
 Sync `run()` keeps v0 blocking semantics and refuses feedback with `feedback_not_active` (exit 3);
 blank feedback is `feedback_invalid` (exit 2).
+
+### CLI colour, accessibility and JSON
+
+Human CLI/REPL output uses a semantic theme with non-colour cues (status/risk labels and symbols,
+diff prefixes, explicit approval kind/summary/edits/diff) and no new runtime dependency. Every
+human-output command (`run`, `status`, `show`, `report`, `approve`, `reject`, `abort`, `feedback`,
+`map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color auto|always|never`:
+
+```bash
+orchid coding status RUN_ID --color always   # force semantic colour
+orchid coding status RUN_ID --color never    # plain, no ANSI
+NO_COLOR=1 orchid coding status RUN_ID       # auto falls back to plain
+orchid coding status RUN_ID --json           # machine output: always ANSI-free JSON
+```
+
+`--color auto` (default) is plain when `NO_COLOR` is set non-empty or the stream is not a TTY.
+`--json` and `report --output json` never contain ANSI or Rich markup and keep the v1 keys;
+command names, exit codes, lane semantics and approval keys `a`/`r`/`e`/`q` are unchanged.
+Human formatting may include semantic symbols/colour in v2; scripts should use `--json` for
+machine data or `--color never`/`NO_COLOR` for plain human text. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the token palette, contrast/accessibility rationale and
+migration notes.
 
 ### 4. Work interactively
 
@@ -431,7 +455,7 @@ src/orchid_coding/
   bloom/       job runner, heartbeat and reconciliation
   agents/      roles, prompts and parsers
   report/      audit report and counters
-  cli/         Typer app, REPL and inline approvals
+  cli/         Typer app, REPL, semantic theme/render helpers and inline approvals
 ```
 
 ## License

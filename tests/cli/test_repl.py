@@ -557,8 +557,26 @@ def test_approve_renders_the_diff_and_risk_and_resumes(tmp_path: Path) -> None:
     assert facade.calls == ["run", "pending_approval", "resume"]
     assert facade.decisions[0] == CodingApprovalDecision(decision="approve")
     assert "risk: high" in harness.io.text
+    assert "summary: the acceptance command needs approval" in harness.io.text
+    assert "proposed diff:" in harness.io.text
     assert DIFF.rstrip() in harness.io.text
     assert "approval required: command" in harness.io.text
+
+
+def test_approval_q_leaves_the_run_paused_and_keeps_the_request_visible(tmp_path: Path) -> None:
+    facade = _paused_facade(with_edits=True)
+    harness = _harness(tmp_path, ["/task Fix", "y", "q", "/quit", "k"], facade=facade)
+
+    assert harness.run() == 0
+    assert facade.calls == ["run", "pending_approval"]
+    assert "approval required: edit" in harness.io.text
+    assert "risk: high" in harness.io.text
+    assert "summary: the acceptance command needs approval" in harness.io.text
+    assert "edits:" in harness.io.text
+    assert "src/app.py: replace main (function)" in harness.io.text
+    assert "rationale: keep the helper" in harness.io.text
+    assert DIFF.rstrip() in harness.io.text
+    assert "the run stays paused" in harness.io.text
 
 
 def test_reject_passes_feedback_to_the_decision(tmp_path: Path) -> None:
@@ -647,6 +665,51 @@ def test_a_missing_editor_leaves_the_run_paused_and_never_discards_it(
     assert "$EDITOR" in harness.io.text
     assert "stays paused" in harness.io.text
     assert "nothing was discarded" in harness.io.text
+
+
+def test_repl_color_mode_styles_prompts_and_output_without_changing_plain_text(tmp_path: Path) -> None:
+    repository = _make_repo(tmp_path)
+    plain = _harness(tmp_path, ["/status", "/quit", "k"], repository=repository)
+    colored = _harness(tmp_path, ["/status", "/quit", "k"], repository=repository, color_mode="color")
+
+    assert plain.run() == 0
+    assert colored.run() == 0
+    assert all("\x1b[" not in prompt for prompt in plain.io.prompts)
+    assert any("\x1b[" in prompt for prompt in colored.io.prompts)
+    assert all("\x1b[" not in line for line in plain.io.lines)
+    assert any("\x1b[" in line for line in colored.io.lines)
+
+    import re
+
+    ansi = re.compile(r"\x1b\[[0-9;]*m")
+    session = re.compile(r"session:? [0-9a-f]{32}")
+    normalized = [session.sub("session ID", ansi.sub("", line)) for line in colored.io.lines]
+    expected = [session.sub("session ID", line) for line in plain.io.lines]
+    assert normalized == expected
+    assert [ansi.sub("", prompt) for prompt in colored.io.prompts] == plain.io.prompts
+
+
+def test_repl_color_mode_renders_approval_with_semantic_cues(tmp_path: Path) -> None:
+    facade = _paused_facade(with_edits=True)
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "q", "/quit", "k"],
+        facade=facade,
+        color_mode="color",
+    )
+
+    assert harness.run() == 0
+    import re
+
+    ansi = re.compile(r"\x1b\[[0-9;]*m")
+    visible = ansi.sub("", harness.io.text)
+    assert "\x1b[" in harness.io.text
+    assert "approval required: edit" in visible
+    assert "risk: high" in visible
+    assert "summary: the acceptance command needs approval" in visible
+    assert "src/app.py: replace main (function)" in visible
+    assert "+value = 2" in visible
+    assert facade.calls == ["run", "pending_approval"]
 
 
 # ── Active-run feedback and quit ──────────────────────────────

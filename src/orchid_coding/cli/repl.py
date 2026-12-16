@@ -42,6 +42,16 @@ from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.query import search as search_symbols
 from ..symbols.repo_map import RepoMap, RepoMapBuilder
 from .approvals import InlineApprovals, Output
+from .render import (
+    ColorMode,
+    render_diff,
+    render_error,
+    render_metadata,
+    render_prompt,
+    render_status,
+    render_success,
+    render_warning,
+)
 
 __all__ = ["CodingRepl", "RepositoryAskResponder"]
 
@@ -187,6 +197,7 @@ class CodingRepl:
         input_func: InputFunc = input,
         output: Output = print,
         clock: Clock | None = None,
+        color_mode: ColorMode = "plain",
     ) -> None:
         self.workspace = Path(workspace).expanduser()
         self._home = Path(home).expanduser() if home is not None else None
@@ -204,6 +215,7 @@ class CodingRepl:
         self._input = input_func
         self._output = output
         self._clock = clock or SystemClock()
+        self._color_mode = color_mode
 
         self.repository = self._repository_resolver(self.workspace)
         self.loaded: LoadedCodingConfig | None = None
@@ -238,7 +250,7 @@ class CodingRepl:
             code = getattr(exc, "code", None)
             if not isinstance(code, str) or not code:
                 code = "internal_error"
-            self._output(f"{code}: {exc}")
+            self._output(render_error(code, str(exc), mode=self._color_mode))
             return exit_code_for(code)
         finally:
             asyncio.set_event_loop(None)
@@ -246,12 +258,12 @@ class CodingRepl:
 
     async def _run(self) -> int:
         if self.repository is None:
-            self._output(_not_git_message(self.workspace))
+            self._output(render_warning(_not_git_message(self.workspace), mode=self._color_mode, prefix=""))
             return 2
         try:
             self._load_configuration()
         except CodingConfigError as exc:
-            self._output(f"config_invalid: {exc}")
+            self._output(render_error("config_invalid", str(exc), mode=self._color_mode))
             return 2
         self._print_resolution()
         try:
@@ -259,7 +271,10 @@ class CodingRepl:
             await self._open_facade()
             await self._create_session()
             self._output(
-                f"session {self._session.id} open on {self.repository}; lane: {self._lane}; store: {self._store_path()}"
+                render_metadata(
+                    f"session {self._session.id} open on {self.repository}; lane: {self._lane}; store: {self._store_path()}",
+                    mode=self._color_mode,
+                )
             )
             await self._loop()
         finally:
@@ -280,14 +295,14 @@ class CodingRepl:
             try:
                 await self._facade_context.__aexit__(None, None, None)
             except Exception as exc:  # noqa: BLE001 - shutdown must not hide the session outcome
-                self._output(f"warning: closing the coding facade failed: {exc}")
+                self._output(render_warning(f"closing the coding facade failed: {exc}", mode=self._color_mode))
             self._facade_context = None
             self._facade = None
         if self._store is not None and self._store_opened:
             try:
                 await self._store.close()
             except Exception as exc:  # noqa: BLE001 - shutdown must not hide the session outcome
-                self._output(f"warning: closing the coding store failed: {exc}")
+                self._output(render_warning(f"closing the coding store failed: {exc}", mode=self._color_mode))
             self._store_opened = False
 
     # ── Configuration ─────────────────────────────────────────────────────
@@ -310,22 +325,34 @@ class CodingRepl:
         assert loaded is not None
         if not loaded.config.interactive.show_resolution:
             return
-        self._output(loaded.render_resolution())
+        self._output(render_metadata(loaded.render_resolution(), mode=self._color_mode))
         interactive = loaded.config.interactive
         self._output(
-            "  interactive:"
-            f" default_mode={interactive.default_mode}"
-            f" confirm_task_start={interactive.confirm_task_start}"
-            f" editor={interactive.editor}"
+            render_metadata(
+                "  interactive:"
+                f" default_mode={interactive.default_mode}"
+                f" confirm_task_start={interactive.confirm_task_start}"
+                f" editor={interactive.editor}",
+                mode=self._color_mode,
+            )
         )
         if self.using_defaults:
-            self._output("  note: built-in role templates loaded from the versioned preset")
+            self._output(
+                render_metadata(
+                    "  note: built-in role templates loaded from the versioned preset",
+                    mode=self._color_mode,
+                )
+            )
         if loaded.missing_models:
             self._output(
-                "  model: missing for "
-                + ", ".join(loaded.missing_models)
-                + "; set agents.<role>.llm.model or ORCHID_CODING_MODEL before starting a task "
-                "(the ask lane remains available)"
+                render_warning(
+                    "  model: missing for "
+                    + ", ".join(loaded.missing_models)
+                    + "; set agents.<role>.llm.model or ORCHID_CODING_MODEL before starting a task "
+                    "(the ask lane remains available)",
+                    mode=self._color_mode,
+                    prefix="",
+                )
             )
 
     # ── Store, facade and session ─────────────────────────────────────────
@@ -363,7 +390,7 @@ class CodingRepl:
             self._facade_context = candidate
         except Exception as exc:  # noqa: BLE001 - a broken task lane must not disable ask
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"task lane unavailable ({code}): {exc}")
+            self._output(render_warning(f"task lane unavailable ({code}): {exc}", mode=self._color_mode, prefix=""))
             self._facade = None
 
     async def _create_session(self) -> None:
@@ -399,7 +426,7 @@ class CodingRepl:
         try:
             await self._store.update_session(self._session)
         except Exception as exc:  # noqa: BLE001 - session persistence must not kill an answer
-            self._output(f"warning: could not persist the session: {exc}")
+            self._output(render_warning(f"could not persist the session: {exc}", mode=self._color_mode))
 
     async def _switch_lane(self, lane: str) -> None:
         self._lane = lane
@@ -418,9 +445,9 @@ class CodingRepl:
                     return
                 continue
             try:
-                raw = await self._read_line(f"[{self._lane}] ")
+                raw = await self._read_line(self._prompt_text(f"[{self._lane}] "))
             except EOFError:
-                self._output("end of input; asking about the session")
+                self._output(render_metadata("end of input; asking about the session", mode=self._color_mode))
                 await self._quit()
                 return
             except KeyboardInterrupt:
@@ -441,6 +468,9 @@ class CodingRepl:
             return await task
         return await asyncio.to_thread(self._input, prompt)
 
+    def _prompt_text(self, prompt: str) -> str:
+        return render_prompt(prompt, mode=self._color_mode)
+
     async def _pump_active_run(self) -> bool:
         """Keep reading input while the background coding run is active."""
 
@@ -451,7 +481,9 @@ class CodingRepl:
             await self._finish_run_task(task)
             return self._quit_requested
         if self._pending_input is None:
-            self._pending_input = asyncio.create_task(asyncio.to_thread(self._input, f"[{self._lane}] "))
+            self._pending_input = asyncio.create_task(
+                asyncio.to_thread(self._input, self._prompt_text(f"[{self._lane}] "))
+            )
         reader = self._pending_input
         done, _ = await asyncio.wait({reader, task}, return_when=asyncio.FIRST_COMPLETED)
         if task in done:
@@ -469,7 +501,7 @@ class CodingRepl:
         try:
             raw = reader.result()
         except EOFError:
-            self._output("end of input; asking about the session")
+            self._output(render_metadata("end of input; asking about the session", mode=self._color_mode))
             await self._quit()
             return True
         except KeyboardInterrupt:
@@ -483,7 +515,7 @@ class CodingRepl:
 
     async def _handle_line(self, text: str) -> bool:
         if text.startswith("!"):
-            self._output(_SHELL_ESCAPE_MESSAGE)
+            self._output(render_warning(_SHELL_ESCAPE_MESSAGE, mode=self._color_mode, prefix=""))
             return False
         if text.startswith("/"):
             await self._slash(text)
@@ -496,18 +528,22 @@ class CodingRepl:
 
     async def _ask_lane(self, text: str) -> None:
         if self._ask is None:
-            self._output("the ask lane is unavailable")
+            self._output(render_warning("the ask lane is unavailable", mode=self._color_mode, prefix=""))
             return
         try:
             answer = await self._ask.answer(text)
         except Exception as exc:  # noqa: BLE001 - an ask failure must not become a run
-            self._output(f"ask failed: {exc}")
+            self._output(render_error("ask failed", str(exc), mode=self._color_mode))
             return
         self._output(answer)
         if _INSTRUCTION.search(text):
             self._output(
-                "ask lane only: no coding run was started. Use /task <goal> when you want a run "
-                "with a worktree, sandbox, diff approval and a kept branch."
+                render_warning(
+                    "ask lane only: no coding run was started. Use /task <goal> when you want a run "
+                    "with a worktree, sandbox, diff approval and a kept branch.",
+                    mode=self._color_mode,
+                    prefix="",
+                )
             )
 
     async def _deliver_feedback(self, text: str) -> None:
@@ -516,17 +552,21 @@ class CodingRepl:
         send = getattr(self._facade, "send_feedback", None) if self._facade is not None else None
         if not callable(send):
             self._output(
-                "live feedback is not supported by this facade; this message was not sent and no "
-                "second run was started. Wait for the run to pause, then reject with feedback from "
-                "/approvals."
+                render_warning(
+                    "live feedback is not supported by this facade; this message was not sent and no "
+                    "second run was started. Wait for the run to pause, then reject with feedback from "
+                    "/approvals.",
+                    mode=self._color_mode,
+                    prefix="",
+                )
             )
             return
         try:
             await send(self._active_run_id, text)
         except Exception as exc:  # noqa: BLE001 - feedback is best effort, never a second run
-            self._output(f"feedback was not delivered: {exc}")
+            self._output(render_error("feedback was not delivered", str(exc), mode=self._color_mode))
             return
-        self._output(f"feedback sent to run {self._active_run_id}")
+        self._output(render_success(f"feedback sent to run {self._active_run_id}", mode=self._color_mode))
 
     # ── Slash registry ────────────────────────────────────────────────────
 
@@ -552,61 +592,110 @@ class CodingRepl:
         elif name == "/quit":
             await self._quit()
         else:
-            self._output(f"unknown command: {command}. Known commands: {', '.join(KNOWN_COMMANDS)}")
+            self._output(
+                render_error(
+                    "unknown command",
+                    f"{command}. Known commands: {', '.join(KNOWN_COMMANDS)}",
+                    mode=self._color_mode,
+                )
+            )
 
     async def _cmd_task(self, goal: str) -> None:
         if not goal:
-            self._output("usage: /task <goal>")
+            self._output(render_warning("usage: /task <goal>", mode=self._color_mode, prefix=""))
             return
         if self._running:
-            self._output("a coding run is already in progress; a second run was not started.")
+            self._output(
+                render_warning(
+                    "a coding run is already in progress; a second run was not started.",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         if self._active_run_id is not None:
             self._output(
-                f"a run is already active (run {self._active_run_id}); type feedback or use "
-                "/approvals. A second run was not started."
+                render_warning(
+                    f"a run is already active (run {self._active_run_id}); type feedback or use "
+                    "/approvals. A second run was not started.",
+                    mode=self._color_mode,
+                    prefix="",
+                )
             )
             return
         if self._facade is None:
             if self.config is not None and not self.config.enabled:
-                self._output("the task lane is disabled by configuration (coding.enabled is false)")
+                self._output(
+                    render_warning(
+                        "the task lane is disabled by configuration (coding.enabled is false)",
+                        mode=self._color_mode,
+                        prefix="",
+                    )
+                )
                 return
             self._output(
-                "the task lane is unavailable: no coding configuration with roles and agents was "
-                "loaded. The ask lane still works; create .orchid-coding.yaml or "
-                "~/.orchid/coding/agents.yaml to enable runs."
+                render_warning(
+                    "the task lane is unavailable: no coding configuration with roles and agents was "
+                    "loaded. The ask lane still works; create .orchid-coding.yaml or "
+                    "~/.orchid/coding/agents.yaml to enable runs.",
+                    mode=self._color_mode,
+                    prefix="",
+                )
             )
             return
         config = self.config
         assert config is not None
-        self._output("task to start:")
-        self._output(f"  goal: {goal}")
-        self._output("  acceptance: (none provided; the planner derives per-task acceptance commands)")
-        self._output("  target paths: (repository scope from target.include)")
-        self._output("  constraints: (none)")
-        self._output(f"  diff cap: {config.limits.max_diff_lines} lines")
+        self._output(render_metadata("task to start:", mode=self._color_mode))
+        self._output(render_metadata(f"  goal: {goal}", mode=self._color_mode))
+        self._output(
+            render_metadata(
+                "  acceptance: (none provided; the planner derives per-task acceptance commands)",
+                mode=self._color_mode,
+            )
+        )
+        self._output(render_metadata("  target paths: (repository scope from target.include)", mode=self._color_mode))
+        self._output(render_metadata("  constraints: (none)", mode=self._color_mode))
+        self._output(render_metadata(f"  diff cap: {config.limits.max_diff_lines} lines", mode=self._color_mode))
         if config.interactive.confirm_task_start:
             answer = self._read_answer("Start this coding run? [y/N]: ")
             if answer is None:
                 await self._switch_lane("ask")
-                self._output("no confirmation was read; the run was not started and the ask lane is unchanged")
+                self._output(
+                    render_warning(
+                        "no confirmation was read; the run was not started and the ask lane is unchanged",
+                        mode=self._color_mode,
+                        prefix="",
+                    )
+                )
                 return
             if answer.strip().lower() not in _YES:
                 await self._switch_lane("ask")
-                self._output("run not started; staying in the ask lane")
+                self._output(
+                    render_warning("run not started; staying in the ask lane", mode=self._color_mode, prefix="")
+                )
                 return
         else:
-            self._output("confirmation disabled by configuration; starting the run")
+            self._output(
+                render_metadata("confirmation disabled by configuration; starting the run", mode=self._color_mode)
+            )
         await self._start_run(goal)
 
     async def _start_run(self, goal: str) -> None:
         assert self._facade is not None
         await self._switch_lane("task")
         await self._update_session(current_run_id=None)
-        self._output("starting the coding run; the ask lane is paused until it completes or pauses")
         self._output(
-            "type feedback while the run is active to steer the current task; if the run pauses, "
-            "reject it with feedback from /approvals"
+            render_metadata(
+                "starting the coding run; the ask lane is paused until it completes or pauses",
+                mode=self._color_mode,
+            )
+        )
+        self._output(
+            render_metadata(
+                "type feedback while the run is active to steer the current task; if the run pauses, "
+                "reject it with feedback from /approvals",
+                mode=self._color_mode,
+            )
         )
         self._running = True
         spec = CodingTaskSpec(goal=goal)
@@ -620,7 +709,7 @@ class CodingRepl:
         except Exception as exc:  # noqa: BLE001 - a start failure returns to the ask lane
             self._running = False
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"run failed ({code}): {exc}")
+            self._output(render_warning(f"run failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             await self._switch_lane("ask")
             return
         self._task_run_id = run_id
@@ -648,12 +737,16 @@ class CodingRepl:
                 self._active_run_id = resuming_run_id
                 await self._switch_lane("task")
                 self._output(
-                    f"resume failed ({code}): {exc}; run {resuming_run_id} remains paused; nothing was discarded"
+                    render_error(
+                        f"resume failed ({code})",
+                        f"{exc}; run {resuming_run_id} remains paused; nothing was discarded",
+                        mode=self._color_mode,
+                    )
                 )
-                self._output("use /approvals when you are ready to try again")
+                self._output(render_metadata("use /approvals when you are ready to try again", mode=self._color_mode))
                 return
             self._active_run_id = None
-            self._output(f"run failed ({code}): {exc}")
+            self._output(render_warning(f"run failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             await self._switch_lane("ask")
             return
         await self._apply_run_result(result)
@@ -661,7 +754,12 @@ class CodingRepl:
             await self._handle_pending(result.run_id)
         else:
             await self._switch_lane("ask")
-            self._output("back in the ask lane; /status and /diff keep the last run available")
+            self._output(
+                render_metadata(
+                    "back in the ask lane; /status and /diff keep the last run available",
+                    mode=self._color_mode,
+                )
+            )
 
     async def _apply_run_result(self, result: CodingRunResult, *, lane: str | None = None) -> None:
         self._current_run_id = result.run_id
@@ -679,34 +777,41 @@ class CodingRepl:
             return
         self._active_run_id = None
         await self._switch_lane("ask")
-        self._output(f"run {result.run_id} is {result.status}; the task lane is free")
+        self._output(
+            render_metadata(f"run {result.run_id} is {result.status}; the task lane is free", mode=self._color_mode)
+        )
 
     def _print_result(self, result: CodingRunResult) -> None:
-        lines = [f"run {result.run_id}: {result.status}"]
+        lines = [render_status(result.status, mode=self._color_mode, prefix=f"run {result.run_id}")]
         if result.branch:
-            lines.append(f"  branch: {result.branch}")
+            lines.append(render_metadata(f"  branch: {result.branch}", mode=self._color_mode))
         if result.head_sha:
-            lines.append(f"  head: {result.head_sha}")
+            lines.append(render_metadata(f"  head: {result.head_sha}", mode=self._color_mode))
         if result.diff_stat:
-            lines.append(f"  diff: {result.diff_stat}")
+            lines.append(render_metadata(f"  diff: {result.diff_stat}", mode=self._color_mode))
         if result.detail:
-            lines.append(f"  detail: {result.detail}")
+            lines.append(render_metadata(f"  detail: {result.detail}", mode=self._color_mode))
         if result.approval_id:
-            lines.append(f"  approval: {result.approval_id}")
+            lines.append(render_metadata(f"  approval: {result.approval_id}", mode=self._color_mode))
         self._output("\n".join(lines))
 
     async def _cmd_status(self) -> None:
-        self._output(f"lane: {self._lane}")
-        self._output(f"repository: {self.repository}")
-        self._output(f"session: {self._session.id if self._session is not None else '(none)'}")
-        self._output(f"current run: {self._current_run_id or '(none)'}")
+        self._output(render_metadata(f"lane: {self._lane}", mode=self._color_mode))
+        self._output(render_metadata(f"repository: {self.repository}", mode=self._color_mode))
+        self._output(
+            render_metadata(
+                f"session: {self._session.id if self._session is not None else '(none)'}",
+                mode=self._color_mode,
+            )
+        )
+        self._output(render_metadata(f"current run: {self._current_run_id or '(none)'}", mode=self._color_mode))
         if self._current_run_id is None or self._facade is None:
             return
         try:
             result = await self._facade.status(self._current_run_id)
         except Exception as exc:  # noqa: BLE001 - /status is a read
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"status failed ({code}): {exc}")
+            self._output(render_warning(f"status failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             return
         self._print_result(result)
         if result.status in {"running", "paused"} and self._facade is not None:
@@ -715,63 +820,97 @@ class CodingRepl:
             except Exception:  # noqa: BLE001 - status stays readable if the approval read fails
                 pending = None
             if pending is not None:
-                self._output(f"pending approval: {pending.kind} — {pending.summary} (task {pending.task_id})")
+                self._output(
+                    render_warning(
+                        f"pending approval: {pending.kind} — {pending.summary} (task {pending.task_id})",
+                        mode=self._color_mode,
+                        prefix="",
+                    )
+                )
         await self._release_terminal_active(result)
         if result.status == "paused":
-            self._output("the run is paused; /approvals renders the pending decision")
+            self._output(
+                render_warning(
+                    "the run is paused; /approvals renders the pending decision",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
 
     async def _cmd_diff(self) -> None:
         if self._current_run_id is None:
-            self._output("no current run; start one with /task <goal>")
+            self._output(
+                render_warning("no current run; start one with /task <goal>", mode=self._color_mode, prefix="")
+            )
             return
         if self._facade is None:
-            self._output("no coding facade is open, so no diff can be read")
+            self._output(
+                render_warning(
+                    "no coding facade is open, so no diff can be read",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         try:
             result = await self._facade.status(self._current_run_id)
         except Exception as exc:  # noqa: BLE001 - /diff is a read
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"diff failed ({code}): {exc}")
+            self._output(render_warning(f"diff failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             return
-        self._output(result.diff.rstrip() if result.diff.strip() else "(no diff)")
+        if result.diff.strip():
+            self._output(render_diff(result.diff.rstrip(), mode=self._color_mode))
+        else:
+            self._output(render_metadata("(no diff)", mode=self._color_mode))
         await self._release_terminal_active(result)
 
     async def _cmd_approvals(self) -> None:
         if self._current_run_id is None:
-            self._output("no current run; start one with /task <goal>")
+            self._output(
+                render_warning("no current run; start one with /task <goal>", mode=self._color_mode, prefix="")
+            )
             return
         if self._facade is None:
-            self._output("no coding facade is open, so there is no approval to render")
+            self._output(
+                render_warning(
+                    "no coding facade is open, so there is no approval to render",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         await self._handle_pending(self._current_run_id)
 
     def _cmd_quota(self) -> None:
         config = self.config
         if config is None:
-            self._output("quota: (no configuration loaded)")
+            self._output(render_metadata("quota: (no configuration loaded)", mode=self._color_mode))
             return
         windows = ", ".join(config.quota.windows)
-        self._output(f"quota windows: {windows}")
+        self._output(render_metadata(f"quota windows: {windows}", mode=self._color_mode))
         if not config.quota.models:
-            self._output("quota models: (none; usage is not capped)")
+            self._output(render_metadata("quota models: (none; usage is not capped)", mode=self._color_mode))
             return
         for model, entry in sorted(config.quota.models.items()):
             limits = ", ".join(f"{window}={limit}" for window, limit in sorted(entry.limits.items()))
-            self._output(f"  {model}: role={entry.role} {limits}")
-        self._output(f"on exhausted: {config.quota.on_exhausted}")
+            self._output(render_metadata(f"  {model}: role={entry.role} {limits}", mode=self._color_mode))
+        self._output(render_metadata(f"on exhausted: {config.quota.on_exhausted}", mode=self._color_mode))
 
     def _cmd_workspace(self) -> None:
         config = self.config
-        self._output(f"launch directory: {self.workspace}")
-        self._output(f"repository: {self.repository}")
+        self._output(render_metadata(f"launch directory: {self.workspace}", mode=self._color_mode))
+        self._output(render_metadata(f"repository: {self.repository}", mode=self._color_mode))
         self._output(
-            f"config: {self.loaded.source_path if self.loaded and self.loaded.source_path else '(built-in defaults)'}"
+            render_metadata(
+                f"config: {self.loaded.source_path if self.loaded and self.loaded.source_path else '(built-in defaults)'}",
+                mode=self._color_mode,
+            )
         )
-        self._output(f"store: {self._store_path()}")
+        self._output(render_metadata(f"store: {self._store_path()}", mode=self._color_mode))
         if config is not None:
-            self._output(f"worktree root: {config.workspace.worktree_root}")
-            self._output(f"base ref: {config.workspace.base_ref}")
-        self._output(f"current run: {self._current_run_id or '(none)'}")
+            self._output(render_metadata(f"worktree root: {config.workspace.worktree_root}", mode=self._color_mode))
+            self._output(render_metadata(f"base ref: {config.workspace.base_ref}", mode=self._color_mode))
+        self._output(render_metadata(f"current run: {self._current_run_id or '(none)'}", mode=self._color_mode))
 
     def _cmd_model(self) -> None:
         roles = getattr(self._facade, "roles", None)
@@ -779,31 +918,64 @@ class CodingRepl:
             for role in ("planner", "implementer", "verifier"):
                 resolved = roles.get(role)
                 fallback = f" fallback={resolved.fallback_model}" if resolved.fallback_model else ""
-                self._output(f"{role}: {resolved.agent} model={resolved.model}{fallback}")
+                self._output(
+                    render_metadata(
+                        f"{role}: {resolved.agent} model={resolved.model}{fallback}",
+                        mode=self._color_mode,
+                    )
+                )
             return
         config = self.config
         if config is None or config.roles is None:
-            self._output("model: (no roles configured; the ask lane is deterministic and model-free)")
+            self._output(
+                render_metadata(
+                    "model: (no roles configured; the ask lane is deterministic and model-free)",
+                    mode=self._color_mode,
+                )
+            )
             return
         for role in ("planner", "implementer", "verifier"):
-            self._output(f"{role}: agent={getattr(config.roles, role).agent} model=(resolved when the facade opens)")
+            self._output(
+                render_metadata(
+                    f"{role}: agent={getattr(config.roles, role).agent} model=(resolved when the facade opens)",
+                    mode=self._color_mode,
+                )
+            )
 
     async def _cmd_resume(self, run_id: str) -> None:
         target = run_id or self._current_run_id
         if not target:
-            self._output("usage: /resume <run-id> (or /resume after a run has been started)")
+            self._output(
+                render_warning(
+                    "usage: /resume <run-id> (or /resume after a run has been started)",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         if self._facade is None:
-            self._output("the task lane is unavailable: no coding facade is open")
+            self._output(
+                render_warning(
+                    "the task lane is unavailable: no coding facade is open",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         if self._active_run_id is not None and self._active_run_id != target:
-            self._output(f"run {self._active_run_id} is still active; finish or reject it first")
+            self._output(
+                render_warning(
+                    f"run {self._active_run_id} is still active; finish or reject it first",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         try:
             pending = await self._facade.pending_approval(target)
         except Exception as exc:  # noqa: BLE001 - a read failure must not change the session
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"resume failed ({code}): {exc}")
+            self._output(render_warning(f"resume failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             return
         result = None
         if pending is None:
@@ -811,12 +983,17 @@ class CodingRepl:
                 result = await self._facade.status(target)
             except Exception as exc:  # noqa: BLE001 - a read failure must not change the session
                 code = getattr(exc, "code", None) or "internal_error"
-                self._output(f"resume failed ({code}): {exc}")
+                self._output(render_warning(f"resume failed ({code}): {exc}", mode=self._color_mode, prefix=""))
                 return
             terminal = {"completed", "partial", "failed", "aborted", "cancelled"}
             if result.status in terminal:
                 await self._release_terminal_active(result)
-                self._output(f"run {target} is {result.status}; there is nothing to resume")
+                self._output(
+                    render_metadata(
+                        f"run {target} is {result.status}; there is nothing to resume",
+                        mode=self._color_mode,
+                    )
+                )
                 return
         self._current_run_id = target
         self._active_run_id = target
@@ -828,22 +1005,45 @@ class CodingRepl:
         assert result is not None
         self._print_result(result)
         if result.status == "paused":
-            self._output("the run is paused but no pending approval was found; use /status")
+            self._output(
+                render_warning(
+                    "the run is paused but no pending approval was found; use /status",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
-        self._output(f"run {target} is {result.status}; type feedback or use /approvals.")
+        self._output(
+            render_metadata(
+                f"run {target} is {result.status}; type feedback or use /approvals.",
+                mode=self._color_mode,
+            )
+        )
 
     async def _handle_pending(self, run_id: str) -> None:
         if self._facade is None:
-            self._output("no coding facade is open, so there is no pending approval")
+            self._output(
+                render_warning(
+                    "no coding facade is open, so there is no pending approval",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         try:
             request = await self._facade.pending_approval(run_id)
         except Exception as exc:  # noqa: BLE001 - a read failure must not decide anything
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"approval read failed ({code}): {exc}")
+            self._output(render_warning(f"approval read failed ({code}): {exc}", mode=self._color_mode, prefix=""))
             return
         if request is None:
-            self._output("no pending approval was found for the run; use /status")
+            self._output(
+                render_warning(
+                    "no pending approval was found for the run; use /status",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         approvals = self._approvals_or_default()
         workspace_path = await self._workspace_for_run(run_id)
@@ -856,16 +1056,34 @@ class CodingRepl:
             )
         except Exception as exc:  # noqa: BLE001 - an approval failure must leave the run resumable
             code = getattr(exc, "code", None) or "internal_error"
-            self._output(f"approval handling failed ({code}): {exc}; run {run_id} remains paused")
+            self._output(
+                render_warning(
+                    f"approval handling failed ({code}): {exc}; run {run_id} remains paused",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         if result is _RESUME_STARTED:
             return
         if result is None:
-            self._output(f"run {run_id} remains paused; nothing was discarded")
+            self._output(
+                render_warning(
+                    f"run {run_id} remains paused; nothing was discarded",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
             return
         await self._apply_run_result(result)
         if result.status == "paused":
-            self._output("the run paused again; use /approvals for the next decision")
+            self._output(
+                render_warning(
+                    "the run paused again; use /approvals for the next decision",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
 
     async def _start_resume_task(self, run_id: str, decision: Any) -> Any:
         assert self._facade is not None
@@ -882,7 +1100,7 @@ class CodingRepl:
         self._resuming_run_id = run_id
         self._current_run_id = run_id
         self._active_run_id = run_id
-        self._output(f"resuming run {run_id}; type feedback while it is active")
+        self._output(render_metadata(f"resuming run {run_id}; type feedback while it is active", mode=self._color_mode))
         return _RESUME_STARTED
 
     def _approvals_or_default(self) -> InlineApprovals:
@@ -900,6 +1118,7 @@ class CodingRepl:
             output=self._output,
             prompt=self._input,
             clock=self._clock,
+            color_mode=self._color_mode,
         )
         return self._approvals
 
@@ -924,23 +1143,40 @@ class CodingRepl:
         while True:
             answer = self._read_answer("Keep this coding session? [k]eep / [d]iscard: ")
             if answer is None:
-                self._output("no keep/discard answer was read; the session was left open and was not discarded")
+                self._output(
+                    render_warning(
+                        "no keep/discard answer was read; the session was left open and was not discarded",
+                        mode=self._color_mode,
+                        prefix="",
+                    )
+                )
                 return
             choice = answer.strip().lower()
             if choice in _KEEP:
                 session = self._session.id if self._session is not None else "(none)"
-                self._output(f"session {session} kept")
+                self._output(render_success(f"session {session} kept", mode=self._color_mode))
                 return
             if choice in _DISCARD:
                 session = self._session.id if self._session is not None else "(none)"
                 await self._update_session(lane="discarded", current_run_id=None)
-                self._output(f"session {session} discarded; runs and branches are kept")
+                self._output(
+                    render_metadata(
+                        f"session {session} discarded; runs and branches are kept",
+                        mode=self._color_mode,
+                    )
+                )
                 return
-            self._output("choose keep or discard explicitly; nothing was assumed")
+            self._output(
+                render_warning(
+                    "choose keep or discard explicitly; nothing was assumed",
+                    mode=self._color_mode,
+                    prefix="",
+                )
+            )
 
     def _read_answer(self, prompt: str) -> str | None:
         try:
-            return self._input(prompt)
+            return self._input(self._prompt_text(prompt))
         except (EOFError, KeyboardInterrupt):
             return None
 

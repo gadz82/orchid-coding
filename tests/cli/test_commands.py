@@ -616,6 +616,59 @@ def test_host_tools_list_plain_and_json(runner: CliRunner, cli_app: Any, fake_su
     assert payload[0]["ready"] is True
 
 
+def test_human_output_uses_semantic_status_and_accepts_color_controls(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    plain = runner.invoke(cli_app, ["status", "run-1"])
+    assert plain.exit_code == 0
+    assert "status: completed ✓" in plain.output
+    assert "\x1b[" not in plain.output
+
+    colored = runner.invoke(cli_app, ["status", "run-1", "--color", "always"], color=True)
+    assert colored.exit_code == 0
+    assert "\x1b[" in colored.output
+    assert "status: completed" in colored.output
+
+    never = runner.invoke(cli_app, ["status", "run-1", "--color", "never"], color=True)
+    assert never.exit_code == 0
+    assert "\x1b[" not in never.output
+
+
+def test_color_validation_error_is_stable_and_has_no_traceback(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    result = runner.invoke(cli_app, ["status", "run-1", "--color", "rainbow"])
+
+    assert result.exit_code == 2
+    assert "config_invalid" in result.output
+    assert "--color" in result.output
+    assert "Traceback" not in result.output
+    assert fake_facade.calls == []
+
+
+def test_memory_and_host_tools_accept_group_or_subcommand_color_options(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    fake_facade.memory_items = [
+        {
+            "id": "mem-1",
+            "scope": "tenant",
+            "status": "proposed",
+            "statement": "Remember this.",
+            "tenant_key": "tenant-a",
+        }
+    ]
+    for args in (
+        ["memory", "list", "run-1", "--config", "agents.yaml", "--color", "never"],
+        ["memory", "--color", "never", "list", "run-1", "--config", "agents.yaml"],
+        ["host-tools", "list", "--color", "never"],
+        ["host-tools", "--color", "never", "list"],
+    ):
+        result = runner.invoke(cli_app, args)
+        assert result.exit_code == 0, (args, result.output)
+        assert "\x1b[" not in result.output
+
+
 # ── CLI: packaging and boundaries ─────────────────────────────
 
 
