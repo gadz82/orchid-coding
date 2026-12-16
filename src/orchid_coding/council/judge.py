@@ -113,6 +113,13 @@ def _usage(value: Any, *, provider: str) -> dict[str, int]:
             provider=provider,
             retryable=False,
         )
+    if any(not isinstance(key, str) for key in value):
+        raise OrchidDecisionError(
+            "council judge usage keys must be strings",
+            code="invalid_response",
+            provider=provider,
+            retryable=False,
+        )
     result: dict[str, int] = {}
     for key in sorted(value)[:16]:
         item = value[key]
@@ -125,6 +132,25 @@ def _usage(value: Any, *, provider: str) -> dict[str, int]:
             )
         result[_bounded_text(key, 48)] = min(item, 1_000_000_000_000)
     return result
+
+
+def _latency(value: Any, *, provider: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OrchidDecisionError(
+            "council judge latency_ms must be a number",
+            code="invalid_response",
+            provider=provider,
+            retryable=False,
+        )
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise OrchidDecisionError(
+            "council judge latency_ms must be finite and non-negative",
+            code="invalid_response",
+            provider=provider,
+            retryable=False,
+        )
+    return number
 
 
 def _probabilities(value: Any, labels: tuple[str, ...], *, provider: str) -> dict[str, float]:
@@ -288,6 +314,19 @@ class JudgeDecisionModel(OrchidDecisionModel):
                 provider=self._provider,
                 retryable=False,
             ) from exc
+        return self._normalize_model_result(
+            result,
+            labels=labels,
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+        )
+
+    def _normalize_model_result(
+        self,
+        result: Any,
+        *,
+        labels: tuple[str, ...],
+        elapsed_ms: float,
+    ) -> OrchidDecisionResult:
         if not isinstance(result, OrchidDecisionResult):
             raise OrchidDecisionError(
                 "council judge returned an invalid result",
@@ -295,58 +334,49 @@ class JudgeDecisionModel(OrchidDecisionModel):
                 provider=self._provider,
                 retryable=False,
             )
-        answer = result.answers.get(question.name)
+        provider = result.provider if isinstance(result.provider, str) and result.provider else self._provider
+        model = result.model if isinstance(result.model, str) and result.model else self._model
+        usage = _usage(result.usage, provider=provider)
+        latency = _latency(result.latency_ms, provider=provider)
+        if latency <= 0:
+            latency = elapsed_ms
+        answer = result.answers.get("decision")
+        if answer is None and len(result.answers) == 1:
+            answer = next(iter(result.answers.values()))
         if answer is None:
             raise OrchidDecisionError(
                 "council judge returned no decision answer",
                 code="invalid_response",
-                provider=result.provider or self._provider,
+                provider=provider,
                 retryable=False,
             )
         if answer.kind != "choice":
             raise OrchidDecisionError(
                 "council judge answer must be a choice",
                 code="invalid_response",
-                provider=result.provider or self._provider,
+                provider=provider,
                 retryable=False,
             )
         if answer.refusal is not None:
-            return OrchidDecisionResult(
-                answers={
-                    "decision": OrchidDecisionAnswer(
-                        name="decision",
-                        kind="choice",
-                        value=None,
-                        confidence=answer.confidence,
-                        refusal=answer.refusal,
-                    )
-                },
-                provider=result.provider,
-                model=result.model,
-                latency_ms=result.latency_ms or (time.perf_counter() - started) * 1000.0,
-                usage=dict(result.usage),
+            probabilities = _probabilities(answer.probabilities, labels, provider=provider)
+            return self._refusal_result(
+                answer.refusal,
+                _confidence(answer.confidence, provider=provider),
+                provider=provider,
+                model=model,
+                latency_ms=latency,
+                usage=usage,
+                probabilities=probabilities,
             )
-        if not isinstance(answer.value, str) or answer.value not in labels:
-            raise OrchidDecisionError(
-                "council judge chose an undeclared label",
-                code="invalid_response",
-                provider=result.provider or self._provider,
-                retryable=False,
-            )
-        return OrchidDecisionResult(
-            answers={
-                "decision": OrchidDecisionAnswer(
-                    name="decision",
-                    kind="choice",
-                    value=answer.value,
-                    confidence=answer.confidence,
-                    probabilities=dict(answer.probabilities),
-                )
-            },
-            provider=result.provider,
-            model=result.model,
-            latency_ms=result.latency_ms or (time.perf_counter() - started) * 1000.0,
-            usage=dict(result.usage),
+        return self._choice_result(
+            answer.value,
+            _confidence(answer.confidence, provider=provider),
+            labels=labels,
+            provider=provider,
+            model=model,
+            latency_ms=latency,
+            usage=usage,
+            probabilities=_probabilities(answer.probabilities, labels, provider=provider),
         )
 
     async def _decide_with_callable(
@@ -383,7 +413,9 @@ class JudgeDecisionModel(OrchidDecisionModel):
             provider = verdict.provider or self._provider
             model = verdict.model or self._model
             usage = _usage(verdict.usage, provider=provider)
-            latency = verdict.latency_ms if verdict.latency_ms > 0 else elapsed
+            latency = _latency(verdict.latency_ms, provider=provider)
+            if latency <= 0:
+                latency = elapsed
             probabilities = _probabilities(verdict.probabilities, labels, provider=provider)
             if verdict.refusal is not None:
                 return self._refusal_result(
@@ -393,6 +425,7 @@ class JudgeDecisionModel(OrchidDecisionModel):
                     model=model,
                     latency_ms=latency,
                     usage=usage,
+                    probabilities=probabilities,
                 )
             confidence = _confidence(verdict.confidence, provider=provider)
             return self._choice_result(
@@ -415,15 +448,9 @@ class JudgeDecisionModel(OrchidDecisionModel):
                 verdict.get("model") if isinstance(verdict.get("model"), str) and verdict.get("model") else self._model
             )
             usage = _usage(verdict.get("usage"), provider=provider)
-            raw_latency = verdict.get("latency_ms", 0.0)
-            if isinstance(raw_latency, bool) or not isinstance(raw_latency, (int, float)) or raw_latency < 0:
-                raise OrchidDecisionError(
-                    "council judge latency_ms must be non-negative",
-                    code="invalid_response",
-                    provider=provider,
-                    retryable=False,
-                )
-            latency = float(raw_latency) if raw_latency > 0 else elapsed
+            latency = _latency(verdict.get("latency_ms", 0.0), provider=provider)
+            if latency <= 0:
+                latency = elapsed
             confidence = _confidence(verdict.get("confidence", 0.0), provider=provider)
             probabilities = _probabilities(verdict.get("probabilities"), labels, provider=provider)
             if verdict.get("refusal") is not None:
@@ -434,6 +461,7 @@ class JudgeDecisionModel(OrchidDecisionModel):
                     model=model,
                     latency_ms=latency,
                     usage=usage,
+                    probabilities=probabilities,
                 )
             return self._choice_result(
                 verdict.get("label"),
@@ -456,6 +484,8 @@ class JudgeDecisionModel(OrchidDecisionModel):
                 usage={},
                 probabilities={},
             )
+        if isinstance(verdict, OrchidDecisionResult):
+            return self._normalize_model_result(verdict, labels=labels, elapsed_ms=elapsed)
         raise OrchidDecisionError(
             "council judge returned an unsupported result",
             code="invalid_response",
@@ -506,12 +536,14 @@ class JudgeDecisionModel(OrchidDecisionModel):
         model: str,
         latency_ms: float,
         usage: Mapping[str, int],
+        probabilities: Mapping[str, float] | None = None,
     ) -> OrchidDecisionResult:
         answer = OrchidDecisionAnswer(
             name="decision",
             kind="choice",
             value=None,
             confidence=confidence,
+            probabilities=dict(probabilities or {}),
             refusal=_bounded_text(refusal, 300) or "refused",
         )
         return OrchidDecisionResult(

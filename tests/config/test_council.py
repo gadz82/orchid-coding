@@ -244,6 +244,62 @@ def test_loader_accepts_council_agent_model_from_env_fallback(tmp_path: Path) ->
     assert loaded.merged_document["agents"]["council_a"]["llm"]["model"] == "env-council-model"
 
 
+def test_loader_council_model_resolution_honours_defaults_and_explicit_agent(tmp_path: Path) -> None:
+    doc = document()
+    doc["defaults"] = {"llm": {"model": "default-model"}}
+    doc["agents"]["council_a"].pop("llm")  # type: ignore[index]
+    loaded = load_coding_config(write_doc(tmp_path, doc), validate_targets=False)
+    assert loaded.merged_document["agents"]["council_a"]["llm"]["model"] == "default-model"
+    assert loaded.merged_document["agents"]["council_b"]["llm"]["model"] == "model-b"
+
+    doc2 = document()
+    doc2["defaults"] = {"llm": {"model": "default-model"}}
+    loaded2 = load_coding_config(write_doc(tmp_path, doc2), validate_targets=False)
+    assert loaded2.merged_document["agents"]["council_a"]["llm"]["model"] == "model-a"
+
+
+def test_loader_council_model_resolution_prefers_repo_layer_over_user(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    (home / ".orchid" / "coding").mkdir(parents=True)
+    base = document()
+    user_doc = copy.deepcopy(base)
+    user_doc["agents"]["council_a"]["llm"]["model"] = "user-a"  # type: ignore[index]
+    (home / ".orchid" / "coding" / "agents.yaml").write_text(yaml.safe_dump(user_doc), encoding="utf-8")
+    repo_doc = {"agents": {"council_a": {"llm": {"model": "repo-a"}}}}
+    (repo / ".orchid-coding.yaml").write_text(yaml.safe_dump(repo_doc), encoding="utf-8")
+    loaded = load_coding_config(repository=repo, home=home, validate_targets=False)
+    assert loaded.merged_document["agents"]["council_a"]["llm"]["model"] == "repo-a"
+
+
+def test_loader_rejects_non_mapping_decision_models_with_council(tmp_path: Path) -> None:
+    doc = document()
+    doc["decision_models"] = ["not", "a", "mapping"]
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(write_doc(tmp_path, doc), validate_targets=False)
+    assert caught.value.code == "config_invalid"
+    assert "decision_models must be a mapping" in str(caught.value)
+
+
+def test_loader_blank_explicit_council_model_maps_to_config_invalid(tmp_path: Path) -> None:
+    doc = document()
+    doc["agents"]["council_a"]["llm"]["model"] = "   "  # type: ignore[index]
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(write_doc(tmp_path, doc), validate_targets=False)
+    assert caught.value.code == "config_invalid"
+    assert "council_a" in str(caught.value)
+
+
+def test_loader_null_council_agent_reports_mapping_error(tmp_path: Path) -> None:
+    doc = document()
+    doc["agents"]["council_a"] = None  # type: ignore[index]
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(write_doc(tmp_path, doc), validate_targets=False)
+    assert caught.value.code == "config_invalid"
+    assert "must be a mapping" in str(caught.value)
+
+
 def test_loader_missing_council_model_fails_closed_with_typed_code(tmp_path: Path) -> None:
     doc = document()
     doc["agents"]["council_a"].pop("llm")  # type: ignore[index]

@@ -316,6 +316,42 @@ def test_compile_council_pipeline_rejects_contract_violations(doc: dict[str, Any
     assert expected in str(caught.value)
 
 
+def test_compile_council_pipeline_rejects_wrong_job_kinds() -> None:
+    jobs = pipeline_jobs()
+    jobs["propose"] = {"kind": "deterministic", "uses": COUNCIL_PROPOSE_STEP}
+    with pytest.raises(CouncilPipelineError, match="map job 'propose'"):
+        compile_council_pipeline(document(jobs=jobs), council(), ROLES, resolve_import=fake_resolve)
+    jobs2 = pipeline_jobs()
+    jobs2["propose_one"] = {
+        "kind": "decision",
+        "decision_model": "council_judge",
+        "question": "not a deterministic step",
+        "labels": ["proposal_0", "proposal_1", "no_valid"],
+        "fallback": "no_valid",
+    }
+    with pytest.raises(CouncilPipelineError, match="deterministic template job"):
+        compile_council_pipeline(document(jobs=jobs2), council(), ROLES, resolve_import=fake_resolve)
+    jobs3 = pipeline_jobs()
+    jobs3["judge"] = {
+        "kind": "deterministic",
+        "uses": COUNCIL_PROPOSE_STEP,
+        "depends_on": ["propose"],
+    }
+    with pytest.raises(CouncilPipelineError, match="decision job 'judge'"):
+        compile_council_pipeline(document(jobs=jobs3), council(), ROLES, resolve_import=fake_resolve)
+
+
+def test_compile_council_pipeline_rejects_judge_branches() -> None:
+    jobs = pipeline_jobs(selected={"kind": "deterministic", "uses": COUNCIL_PROPOSE_STEP})
+    jobs["judge"]["branches"] = {
+        "proposal_0": "selected",
+        "proposal_1": "selected",
+        "no_valid": "selected",
+    }
+    with pytest.raises(CouncilPipelineError, match="branches"):
+        compile_council_pipeline(document(jobs=jobs), council(), ROLES, resolve_import=fake_resolve)
+
+
 def test_compile_council_pipeline_rejects_missing_or_non_mapping_pipelines() -> None:
     with pytest.raises(CouncilPipelineError, match="pipelines"):
         compile_council_pipeline({}, council(), ROLES, resolve_import=fake_resolve)
@@ -615,6 +651,45 @@ async def test_propose_candidate_validates_context_shape_and_runtime_result() ->
 
 
 @pytest.mark.asyncio
+async def test_propose_candidate_rejects_non_finite_latency_mixed_usage_and_bad_index() -> None:
+    base_item = {"agent": "a", "model": "m", "prompt": "p"}
+    invalid_results = [
+        CouncilProposal(proposal="ok", agent="a", model="m", latency_ms=float("nan")),
+        CouncilProposal(proposal="ok", agent="a", model="m", latency_ms=float("inf")),
+        CouncilProposal(proposal="ok", agent="a", model="m", latency_ms="bad"),  # type: ignore[arg-type]
+        {"proposal": "ok", "agent": "a", "model": "m", "usage": {1: 2, "x": 3}},  # type: ignore[dict-item]
+    ]
+    for result in invalid_results:
+        with use_council_runtime(FakeRuntime(result=result)), pytest.raises(CouncilStepError):
+            await propose_candidate(_ctx(item=base_item))
+
+    for bad_index in (None, -1, True, "0", 1.5):
+        bad_job = SimpleNamespace(item=base_item, index=bad_index)
+        ctx = SimpleNamespace(job=bad_job, input=_ctx().input, mapping_context=None)
+        with use_council_runtime(FakeRuntime()), pytest.raises(CouncilStepError, match="job.index"):
+            await propose_candidate(ctx)
+    unbound = SimpleNamespace(
+        job=SimpleNamespace(item=None, index=None),
+        input={"task": {"goal": "g"}, "context": "c", "proposers": [base_item]},
+    )
+    with use_council_runtime(FakeRuntime()), pytest.raises(CouncilStepError, match="job.index"):
+        await propose_candidate(unbound)
+
+
+@pytest.mark.asyncio
+async def test_propose_candidate_clips_agent_and_model_identifiers() -> None:
+    runtime = FakeRuntime()
+    item = {"agent": "a" * 900, "model": "m" * 900, "prompt": "p"}
+    with use_council_runtime(runtime):
+        outcome = await propose_candidate(_ctx(item=item))
+    request = runtime.requests[0]
+    assert len(request.agent) <= 500
+    assert len(request.model) <= 500
+    assert len(outcome["agent"]) <= 500
+    assert len(outcome["model"]) <= 500
+
+
+@pytest.mark.asyncio
 async def test_propose_candidate_requires_runtime_and_handles_missing_job() -> None:
     with pytest.raises(CouncilRuntimeError):
         await propose_candidate(_ctx(item={"agent": "a", "model": "m", "prompt": "p"}))
@@ -886,6 +961,150 @@ async def test_judge_injected_model_validates_answer_and_passes_timeout() -> Non
         _judge_state(), [_judge_question(("proposal_0", "no_valid"))]
     )
     assert refused.answers["decision"].refusal == "nope"
+
+
+@pytest.mark.asyncio
+async def test_judge_callable_can_return_an_orchid_decision_result() -> None:
+    result = OrchidDecisionResult(
+        answers={
+            "decision": OrchidDecisionAnswer(
+                name="decision",
+                kind="choice",
+                value="proposal_1",
+                confidence=0.85,
+                probabilities={"proposal_1": 0.85},
+            )
+        },
+        provider="callable-provider",
+        model="callable-model",
+        latency_ms=6.0,
+        usage={"llm_calls": 1},
+    )
+    model = JudgeDecisionModel(
+        lambda request: result,
+        labels=("proposal_0", "proposal_1", "no_valid"),
+    )
+    normalized = await model.decide(_judge_state(), [_judge_question()])
+    assert normalized.answers["decision"].value == "proposal_1"
+    assert normalized.answers["decision"].confidence == pytest.approx(0.85)
+    assert normalized.provider == "callable-provider"
+    assert normalized.model == "callable-model"
+    assert normalized.latency_ms == 6.0
+    assert normalized.usage == {"llm_calls": 1}
+    invalid_result = OrchidDecisionResult(
+        answers={
+            "decision": OrchidDecisionAnswer(
+                name="decision",
+                kind="choice",
+                value="proposal_9",
+                confidence=0.85,
+            )
+        },
+        provider="p",
+        model="m",
+    )
+    with pytest.raises(OrchidDecisionError) as caught:
+        await JudgeDecisionModel(
+            lambda request: invalid_result,
+            labels=("proposal_0", "proposal_1", "no_valid"),
+        ).decide(_judge_state(), [_judge_question()])
+    assert caught.value.code == "invalid_response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verdict",
+    [
+        JudgeVerdict(label="proposal_0", confidence=0.9, latency_ms="bad"),  # type: ignore[arg-type]
+        JudgeVerdict(label="proposal_0", confidence=0.9, latency_ms=-5.0),
+        JudgeVerdict(label="proposal_0", confidence=0.9, latency_ms=float("inf")),
+        {"label": "proposal_0", "confidence": 0.9, "latency_ms": float("inf")},
+        {"label": "proposal_0", "confidence": 0.9, "latency_ms": "bad"},
+        {"label": "proposal_0", "confidence": 0.9, "usage": {1: 2, "x": 3}},
+        {"label": "proposal_0", "confidence": 0.9, "probabilities": {"proposal_0": float("nan")}},
+    ],
+)
+async def test_judge_callable_malformed_latency_and_usage_are_typed_errors(verdict: Any) -> None:
+    model = JudgeDecisionModel(
+        lambda request: verdict,
+        labels=("proposal_0", "proposal_1", "no_valid"),
+    )
+    with pytest.raises(OrchidDecisionError) as caught:
+        await model.decide(_judge_state(), [_judge_question()])
+    assert caught.value.code == "invalid_response"
+
+
+class RawModelResult(OrchidDecisionModel):
+    def __init__(self, result: OrchidDecisionResult) -> None:
+        self.result = result
+
+    async def decide(self, state: Any, questions: Any, *, timeout: float | None = None) -> OrchidDecisionResult:
+        del state, questions, timeout
+        return self.result
+
+
+@pytest.mark.asyncio
+async def test_judge_injected_model_result_bounds_usage_probabilities_refusal_and_latency() -> None:
+    huge_usage = OrchidDecisionResult(
+        answers={
+            "decision": OrchidDecisionAnswer(
+                name="decision",
+                kind="choice",
+                value="proposal_0",
+                confidence=0.9,
+                probabilities={"proposal_0": 0.9},
+            )
+        },
+        provider="raw",
+        model="raw-model",
+        latency_ms=1.0,
+        usage={"x": 10**30, "y": 5},
+    )
+    normalized = await JudgeDecisionModel(
+        RawModelResult(huge_usage),
+        labels=("proposal_0", "proposal_1", "no_valid"),
+    ).decide(_judge_state(), [_judge_question()])
+    assert normalized.usage == {"x": 1_000_000_000_000, "y": 5}
+
+    bad_probs = OrchidDecisionResult(
+        answers={
+            "decision": OrchidDecisionAnswer(
+                name="decision",
+                kind="choice",
+                value="proposal_0",
+                confidence=0.9,
+                probabilities={"proposal_0": 0.9, "bogus": 0.1},
+            )
+        },
+        provider="raw",
+        model="raw-model",
+    )
+    with pytest.raises(OrchidDecisionError) as caught:
+        await JudgeDecisionModel(
+            RawModelResult(bad_probs),
+            labels=("proposal_0", "proposal_1", "no_valid"),
+        ).decide(_judge_state(), [_judge_question()])
+    assert caught.value.code == "invalid_response"
+
+    long_refusal = OrchidDecisionResult(
+        answers={
+            "decision": OrchidDecisionAnswer(
+                name="decision",
+                kind="choice",
+                value=None,
+                confidence=0.0,
+                refusal="r" * 500,
+            )
+        },
+        provider="raw",
+        model="raw-model",
+    )
+    refused = await JudgeDecisionModel(
+        RawModelResult(long_refusal),
+        labels=("proposal_0", "proposal_1", "no_valid"),
+    ).decide(_judge_state(), [_judge_question()])
+    assert refused.answers["decision"].refusal is not None
+    assert len(refused.answers["decision"].refusal) == 300
 
 
 # ── Imports / boundaries ──────────────────────────────────────────────

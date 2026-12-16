@@ -8,6 +8,7 @@ judge/proposer model collisions, before any worktree or model call.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -148,6 +149,12 @@ def _resolve_role(
             f"coding.council agent {agent_name!r} has no explicit model; "
             f"set agents.{agent_name}.llm.model or ORCHID_CODING_MODEL"
         )
+    model_fields_set = getattr(llm, "model_fields_set", None)
+    if isinstance(model_fields_set, (set, frozenset)) and "model" not in model_fields_set:
+        raise CouncilModelError(
+            f"coding.council agent {agent_name!r} has no explicit model; "
+            f"set agents.{agent_name}.llm.model or ORCHID_CODING_MODEL"
+        )
     model = getattr(llm, "model", "")
     if not isinstance(model, str) or not model.strip():
         raise CouncilModelError(
@@ -156,13 +163,23 @@ def _resolve_role(
     fallback = getattr(llm, "fallback_model", None)
     if fallback is not None and (not isinstance(fallback, str) or not fallback.strip()):
         raise CouncilConfigError(f"coding.council agent {agent_name!r} has a blank fallback_model")
+    raw_temperature = getattr(llm, "temperature", 0.2)
+    if (
+        isinstance(raw_temperature, bool)
+        or not isinstance(raw_temperature, (int, float))
+        or not math.isfinite(float(raw_temperature))
+    ):
+        raise CouncilConfigError(f"coding.council agent {agent_name!r} has an invalid temperature")
+    raw_retries = getattr(llm, "retry_attempts", 0)
+    if isinstance(raw_retries, bool) or not isinstance(raw_retries, int) or raw_retries < 0:
+        raise CouncilConfigError(f"coding.council agent {agent_name!r} has invalid retry_attempts")
     return CouncilRole(
         name=name,
         agent=agent_name,
         model=model.strip(),
         fallback_model=fallback.strip() if isinstance(fallback, str) and fallback.strip() else None,
-        temperature=float(getattr(llm, "temperature", 0.2)),
-        retry_attempts=int(getattr(llm, "retry_attempts", 0)),
+        temperature=float(raw_temperature),
+        retry_attempts=raw_retries,
         prompt=prompt,
     )
 

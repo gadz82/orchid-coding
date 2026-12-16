@@ -135,7 +135,7 @@ def test_resolve_council_roles_rejects_duplicate_proposer_primary_models_and_ali
 def test_resolve_council_roles_rejects_judge_proposer_model_collisions(judge: object, expected_model: str) -> None:
     with pytest.raises(CouncilConfigError, match="must differ") as caught:
         resolve_council_roles(_council(), _agents(council_judge=judge))
-    assert expected_model in str(caught.value) or "fallback" in str(caught.value)
+    assert expected_model in str(caught.value)
 
 
 def test_resolve_council_roles_rejects_judge_fallback_equal_to_judge_primary() -> None:
@@ -143,6 +143,49 @@ def test_resolve_council_roles_rejects_judge_fallback_equal_to_judge_primary() -
         resolve_council_roles(
             _council(),
             _agents(council_judge=_agent("model-judge", fallback="openai/model-judge")),
+        )
+
+
+def test_resolve_council_roles_rejects_framework_default_model_without_explicit_model() -> None:
+    from orchid_ai.config import OrchidAgentsConfig
+
+    agents_config = OrchidAgentsConfig.model_validate(
+        {
+            "agents": {
+                "council_a": {
+                    "description": "a",
+                    "prompt": "propose a",
+                    "llm": {"temperature": 0.1},
+                },
+                "council_b": {"description": "b", "prompt": "propose b", "llm": {"model": "model-b"}},
+                "council_judge": {"description": "j", "prompt": "judge", "llm": {"model": "model-judge"}},
+            }
+        }
+    )
+    with pytest.raises(CouncilModelError) as caught:
+        resolve_council_roles(_council(), agents_config.agents)
+    assert caught.value.code == "model_not_configured"
+    assert "council_a" in str(caught.value)
+
+
+def test_resolve_council_roles_rejects_invalid_temperature_and_retry_on_fakes() -> None:
+    with pytest.raises(CouncilConfigError, match="temperature"):
+        resolve_council_roles(
+            _council(),
+            _agents(
+                council_a=SimpleNamespace(
+                    prompt="p", llm=SimpleNamespace(model="m", temperature=None, retry_attempts=0)
+                )
+            ),
+        )
+    with pytest.raises(CouncilConfigError, match="retry_attempts"):
+        resolve_council_roles(
+            _council(),
+            _agents(
+                council_a=SimpleNamespace(
+                    prompt="p", llm=SimpleNamespace(model="m", temperature=0.1, retry_attempts=True)
+                )
+            ),
         )
 
 

@@ -322,12 +322,12 @@ def _validate_enabled_council(
     resolved_models: dict[str, str] = {}
     defaults = merged_document.get("defaults")
     for agent_name in names:
-        entry = agents_section.get(agent_name)
-        if entry is None:
+        if agent_name not in agents_section:
             raise CodingConfigError(
                 f"coding.council references unknown agent {agent_name!r} in agents:",
                 code="config_invalid",
             )
+        entry = agents_section.get(agent_name)
         if not isinstance(entry, Mapping):
             raise CodingConfigError(
                 f"agents.{agent_name} must be a mapping of agent configuration keys",

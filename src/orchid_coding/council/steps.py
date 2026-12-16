@@ -10,6 +10,7 @@ imports or unbounded payloads happen here.
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -154,7 +155,9 @@ def _bounded_task(task: Any) -> dict[str, Any]:
 def _select_item(ctx: Any) -> tuple[dict[str, Any], int]:
     job = getattr(ctx, "job", None)
     index_raw = getattr(job, "index", None) if job is not None else None
-    index = index_raw if isinstance(index_raw, int) and not isinstance(index_raw, bool) and index_raw >= 0 else 0
+    if isinstance(index_raw, bool) or not isinstance(index_raw, int) or index_raw < 0:
+        raise CouncilStepError("council step requires a non-negative integer job.index")
+    index = index_raw
     item = getattr(job, "item", None) if job is not None else None
     if item is None:
         mapping_context = getattr(ctx, "mapping_context", None)
@@ -181,7 +184,11 @@ def _select_item(ctx: Any) -> tuple[dict[str, Any], int]:
         raise CouncilStepError("council proposer item needs a non-empty 'model'")
     if not isinstance(prompt, str):
         raise CouncilStepError("council proposer item 'prompt' must be a string")
-    return {"agent": agent.strip(), "model": model.strip(), "prompt": _clip(prompt, _MAX_PROMPT_CHARS)}, index
+    return {
+        "agent": _clip(agent.strip(), _MAX_ITEM_CHARS),
+        "model": _clip(model.strip(), _MAX_ITEM_CHARS),
+        "prompt": _clip(prompt, _MAX_PROMPT_CHARS),
+    }, index
 
 
 def _coerce_usage(value: Any) -> dict[str, int]:
@@ -189,6 +196,8 @@ def _coerce_usage(value: Any) -> dict[str, int]:
         return {}
     if not isinstance(value, Mapping):
         raise CouncilStepError("council proposal usage must be a mapping")
+    if any(not isinstance(key, str) for key in value):
+        raise CouncilStepError("council proposal usage keys must be strings")
     usage: dict[str, int] = {}
     for key in sorted(value)[:_MAX_USAGE_KEYS]:
         item = value[key]
@@ -220,8 +229,8 @@ def _coerce_proposal(result: Any, *, request: ProposalRequest) -> CouncilProposa
     model = proposal.model if isinstance(proposal.model, str) and proposal.model.strip() else request.model
     summary = proposal.summary if isinstance(proposal.summary, str) else ""
     latency = proposal.latency_ms
-    if isinstance(latency, bool) or not isinstance(latency, (int, float)) or latency < 0:
-        raise CouncilStepError("council proposal latency_ms must be a non-negative number")
+    if isinstance(latency, bool) or not isinstance(latency, (int, float)) or not math.isfinite(latency) or latency < 0:
+        raise CouncilStepError("council proposal latency_ms must be a finite non-negative number")
     return CouncilProposal(
         proposal=text[:COUNCIL_MAX_PROPOSAL_CHARS],
         agent=_clip(agent, _MAX_ITEM_CHARS),

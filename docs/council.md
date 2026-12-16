@@ -32,6 +32,8 @@ agents:
     llm: {model: google/gemini-2.5-pro}
 
 pipelines:
+  limits:
+    max_context_chars: 64000
   definitions:
     council:
       jobs:
@@ -131,6 +133,15 @@ at least two are required, budgets must be positive, `timeout_seconds` finite an
   original error) on invalid labels/answers, timeouts and failures. The pipeline decision step
   applies `on_low_confidence`/`fallback: no_valid`, so an unusable judge never selects a proposal
   silently.
+
+### Judge context size
+
+The locked contract feeds `jobs.propose.output` (both proposal texts plus summaries/usage) into
+the decision job, which is bounded by the effective pipeline `max_context_chars` (default 8000).
+For large proposals, raise `pipelines.limits.max_context_chars` as in the example (definition
+limits may only tighten the global value); otherwise the judge step fails with a pipeline limit
+error and `on_failure` applies. `propose_candidate` clips each proposal to 20000 chars and each
+summary to 500 chars.
 
 ## Stub testing
 
