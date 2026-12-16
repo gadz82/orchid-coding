@@ -17,8 +17,9 @@ Every human-output command accepts `--color auto|always|never`:
 
 `run`, `status`, `show`, `report`, `approve`, `reject`, `abort`, `feedback`, `map`, `quota`,
 `memory` (`list`/`approve`/`reject`), `host-tools list`, and `interactive` (including the
-no-subcommand form `orchid coding`). `--color` may be placed after the command (or before a
-`memory`/`host-tools` subcommand).
+no-subcommand form `orchid coding`). `--color` may be placed after the command, at the root before
+a subcommand (`orchid coding --color always status RUN_ID`) or before a `memory`/`host-tools`
+subcommand; the most specific option wins.
 
 | Setting | Result |
 |---|---|

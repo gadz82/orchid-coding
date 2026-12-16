@@ -50,8 +50,9 @@ from .theme import resolve_color_mode
 
 __all__ = ["app", "build_app"]
 
-COLOR_HELP = "Colour output: auto, always or never. --json output is always plain."
+COLOR_HELP = "Colour output: auto (default), always or never. --json output is always plain."
 ColorOption = Annotated[str, typer.Option("--color", help=COLOR_HELP)]
+OptionalColorOption = Annotated[str | None, typer.Option("--color", help=COLOR_HELP)]
 FacadeFactory = Callable[[str | None, Path | None], Any]
 ReplFactory = Callable[..., Any]
 
@@ -167,8 +168,8 @@ def _source_value(source: Any) -> Any:
     return source() if callable(source) else source
 
 
-def _resolve_cli_color(color: str, surfaces: CliSurfaces, *, json_output: bool = False) -> ColorMode:
-    choice = (color or "auto").strip().lower()
+def _resolve_cli_color(color: str | None, surfaces: CliSurfaces, *, json_output: bool = False) -> ColorMode:
+    choice = (color if color is not None else "auto").strip().lower()
     if choice not in {"auto", "always", "never"}:
         _fail("config_invalid", "--color must be 'auto', 'always' or 'never'", json_output=json_output)
     mode = resolve_color_mode(choice, stream=_source_value(surfaces.stream), env=_source_value(surfaces.env))
@@ -259,11 +260,14 @@ def build_app(
     ) -> None:
         """Start the interactive session when no subcommand is given."""
 
+        _resolve_cli_color(color, read_only)
+        ctx.obj = {"color": color}
         if ctx.invoked_subcommand is None:
             launch_repl(workspace, config, color)
 
     @app.command("interactive")
     def interactive_command(
+        ctx: typer.Context,
         workspace: Annotated[
             Path | None, typer.Option("--workspace", "-w", help="Start the session on this directory.")
         ] = None,
@@ -271,14 +275,15 @@ def build_app(
             str | None,
             typer.Option("--config", help="Path to the coding/agents YAML; omit to resolve layers."),
         ] = None,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Start the interactive session explicitly."""
 
-        launch_repl(workspace, config, color)
+        launch_repl(workspace, config, _effective_color(color, ctx))
 
     @app.command("run")
     def run_command(
+        ctx: typer.Context,
         config: Annotated[
             str | None,
             typer.Option(
@@ -298,11 +303,11 @@ def build_app(
         ] = None,
         async_submit: Annotated[bool, typer.Option("--async", help="Commit a signal and return the run id.")] = False,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Start a coding run, or submit it asynchronously."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         effective_goal = _goal_from_options(goal, task_file, json_output=json_output, color_mode=color_mode)
         spec = _spec_from_options(
             effective_goal,
@@ -332,13 +337,14 @@ def build_app(
     @app.command("status")
     def status_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Print the durable run status."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             result = await coder.status(run_id)
@@ -349,14 +355,15 @@ def build_app(
     @app.command("show")
     def show_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        ctx: typer.Context,
         diff: Annotated[bool, typer.Option("--diff", help="Print the accumulated diff.")] = False,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Show a run, optionally with its diff."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             result = await coder.status(run_id)
@@ -372,16 +379,17 @@ def build_app(
     @app.command("approve")
     def approve_command(
         run_id: Annotated[str, typer.Argument(help="The paused coding run id.")],
+        ctx: typer.Context,
         decision: Annotated[str, typer.Option("--decision", help="approve or edit.")] = "approve",
         edits: Annotated[Path | None, typer.Option("--edits", help="JSON file with pre-formed SymbolEdits.")] = None,
         remember: Annotated[bool, typer.Option("--remember", help="Suppress later requests of the same kind.")] = False,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Approve a pending request, or apply corrected edits."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         chosen = decision.strip().lower()
         if chosen not in {"approve", "edit"}:
             _fail(
@@ -423,13 +431,14 @@ def build_app(
     def reject_command(
         run_id: Annotated[str, typer.Argument(help="The paused coding run id.")],
         feedback: Annotated[str, typer.Option("--feedback", help="What the next attempt must change.")],
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Reject a pending request with feedback for the next attempt."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         approval = CodingApprovalDecision(decision="reject", feedback=feedback)
 
         async def action(coder: Any) -> None:
@@ -444,13 +453,14 @@ def build_app(
     @app.command("abort")
     def abort_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Cancel a run; the branch and its commits are kept."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             await coder.abort(run_id)
@@ -465,17 +475,18 @@ def build_app(
     def feedback_command(
         run_id: Annotated[str, typer.Argument(help="The active coding run id.")],
         message: Annotated[str, typer.Argument(help="Typed steering for the active task.")],
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         idempotency_key: Annotated[
             str | None,
             typer.Option("--idempotency-key", help="Repeating the same key delivers the feedback once."),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Send typed feedback to the active task without starting a new run."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             if idempotency_key is None:
@@ -492,13 +503,14 @@ def build_app(
     @app.command("report")
     def report_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
+        ctx: typer.Context,
         output: Annotated[str, typer.Option("--output", help="md or json.")] = "md",
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Render the run report for review."""
 
-        color_mode = _resolve_cli_color(color, read_only)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only)
         chosen = output.strip().lower()
         if chosen not in {"md", "json"}:
             _fail("config_invalid", "--output must be 'md' or 'json'", json_output=False, color_mode=color_mode)
@@ -516,13 +528,14 @@ def build_app(
 
     @app.command("map")
     def map_command(
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         budget: Annotated[int | None, typer.Option("--budget", help="Token budget for the rendered map.")] = None,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Print the repository map (signatures only)."""
 
-        color_mode = _resolve_cli_color(color, read_only)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only)
         loaded = _surface(lambda: read_only.load_config(config, None), color_mode=color_mode)
         if budget is not None and budget <= 0:
             _fail("config_invalid", "--budget must be positive", json_output=False, color_mode=color_mode)
@@ -531,14 +544,15 @@ def build_app(
 
     @app.command("quota")
     def quota_command(
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         window: Annotated[str, typer.Option("--window", help="5h, week or month.")] = "5h",
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: ColorOption = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
         """Print token utilisation for one window."""
 
-        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         chosen = window.strip().lower()
         if chosen not in {"5h", "week", "month"}:
             _fail(
@@ -575,9 +589,12 @@ def build_app(
     @memory_app.callback()
     def memory_group(
         ctx: typer.Context,
-        color: Annotated[str, typer.Option("--color", help=COLOR_HELP)] = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
-        ctx.obj = {"color": color}
+        parent = ctx.obj if isinstance(ctx.obj, Mapping) else {}
+        chosen = color if color is not None else str(parent.get("color", "auto"))
+        _resolve_cli_color(chosen, read_only)
+        ctx.obj = {**parent, "color": chosen}
 
     @memory_app.command("list")
     def memory_list_command(
@@ -585,7 +602,7 @@ def build_app(
         ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
+        color: OptionalColorOption = None,
     ) -> None:
         """List memory rows visible to the run tenant."""
 
@@ -619,7 +636,7 @@ def build_app(
         feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
+        color: OptionalColorOption = None,
     ) -> None:
         """Approve one proposed or conflicted memory row."""
 
@@ -639,7 +656,7 @@ def build_app(
         feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
+        color: OptionalColorOption = None,
     ) -> None:
         """Reject one proposed or conflicted memory row."""
 
@@ -654,16 +671,19 @@ def build_app(
     @host_tools_app.callback()
     def host_tools_group(
         ctx: typer.Context,
-        color: Annotated[str, typer.Option("--color", help=COLOR_HELP)] = "auto",
+        color: OptionalColorOption = None,
     ) -> None:
-        ctx.obj = {"color": color}
+        parent = ctx.obj if isinstance(ctx.obj, Mapping) else {}
+        chosen = color if color is not None else str(parent.get("color", "auto"))
+        _resolve_cli_color(chosen, read_only)
+        ctx.obj = {**parent, "color": chosen}
 
     @host_tools_app.command("list")
     def host_tools_list_command(
         ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
-        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
+        color: OptionalColorOption = None,
     ) -> None:
         """List the declared host tools and their hash status."""
 

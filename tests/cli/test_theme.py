@@ -236,6 +236,23 @@ def test_diff_and_markdown_rendering_preserves_exact_lines_and_semantic_tokens()
     assert lines[2].startswith("\x1b[31m-value = 1")
     assert lines[1].startswith("\x1b[36m@@")  # context token
 
+    edge = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- decrement\n"
+        "+++ increment\n"
+        " context"
+    )
+    assert render_diff(edge, mode="plain") == edge
+    edge_lines = render_diff(edge, mode="color").splitlines()
+    assert edge_lines[1].startswith("\x1b[36m--- a/src/app.py")
+    assert edge_lines[2].startswith("\x1b[36m+++ b/src/app.py")
+    assert edge_lines[4].startswith("\x1b[31m--- decrement")
+    assert edge_lines[5].startswith("\x1b[32m+++ increment")
+    assert strip_ansi("\n".join(edge_lines)) == edge
+
     markdown = make_report().markdown
     assert render_markdown(markdown, mode="plain") == markdown
     colored_markdown = render_markdown(markdown, mode="color")
@@ -289,6 +306,14 @@ def test_cli_honours_color_auto_always_never_no_color_and_non_tty(
         color=True,
     )
     assert "\x1b[" in always.output
+
+    root_before = RUNNER.invoke(
+        non_tty_app,
+        ["--color", "always", "status", "run-1"],
+        color=True,
+    )
+    assert root_before.exit_code == 0
+    assert "\x1b[" in root_before.output
 
 
 def test_cli_plain_snapshots_for_status_show_report_and_run_error(
@@ -372,7 +397,9 @@ def test_cli_color_option_is_accepted_by_every_human_command(tmp_path: Path, fak
         ["memory", "approve", "run-1", "mem-1", "--config", "agents.yaml"],
         ["memory", "reject", "run-1", "mem-1", "--config", "agents.yaml"],
         ["memory", "--color", "always", "list", "run-1", "--config", "agents.yaml"],
+        ["--color", "always", "memory", "list", "run-1", "--config", "agents.yaml"],
         ["host-tools", "list"],
+        ["--color", "always", "host-tools", "list"],
         ["host-tools", "--color", "always", "list"],
     ]
     for command in commands:
@@ -452,12 +479,19 @@ def test_invalid_color_value_is_a_validation_error(
     tmp_path: Path, fake_facade: FakeFacade, fake_surfaces: FakeSurfaces
 ) -> None:
     app = _app(fake_facade, _surfaces(fake_surfaces))
-    result = RUNNER.invoke(app, ["status", "run-1", "--color", "sometimes"], color=True)
+    for args in (
+        ["status", "run-1", "--color", "sometimes"],
+        ["--color", "rainbow", "status", "run-1"],
+        ["status", "run-1", "--color", ""],
+        ["--color", "", "status", "run-1"],
+    ):
+        result = RUNNER.invoke(app, args, color=True)
 
-    assert result.exit_code == 2
-    assert "config_invalid" in result.output
-    assert "--color" in result.output
-    assert "\x1b[" not in result.output
+        assert result.exit_code == 2, args
+        assert "config_invalid" in result.output
+        assert "--color" in result.output
+        assert "\x1b[" not in result.output
+        assert fake_facade.calls == []
 
 
 def test_interactive_forwards_resolved_color_mode_to_repl(tmp_path: Path) -> None:
@@ -483,9 +517,12 @@ def test_interactive_forwards_resolved_color_mode_to_repl(tmp_path: Path) -> Non
     assert auto.exit_code == 0
     no_command = RUNNER.invoke(app, ["--workspace", str(tmp_path), "--color", "always"], color=True)
     assert no_command.exit_code == 0
+    root_before = RUNNER.invoke(app, ["--color", "always", "interactive", "--workspace", str(tmp_path)], color=True)
+    assert root_before.exit_code == 0
     assert seen == [
         (tmp_path, None, "color"),
         (tmp_path, None, "plain"),
+        (tmp_path, None, "color"),
         (tmp_path, None, "color"),
     ]
 

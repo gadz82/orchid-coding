@@ -114,14 +114,22 @@ def render_risk(risk: str, *, mode: ColorMode = "plain", prefix: str = "risk") -
     return _paint(text, token_name, mode)
 
 
-def _diff_token(line: str) -> str:
-    if line.startswith(("diff --git", "index ", "--- ", "+++ ")):
-        return "metadata"
+def _diff_token(line: str, in_hunk: bool) -> tuple[str, bool]:
+    """Classify one diff line; file headers only count before a hunk starts."""
+
+    if line.startswith("diff --git "):
+        return "metadata", False
+    if line.startswith("index "):
+        return "metadata", in_hunk
+    if not in_hunk and line.startswith(("--- ", "+++ ")):
+        return "metadata", False
+    if line.startswith("@@"):
+        return "diff_context", True
     if line.startswith("+"):
-        return "diff_add"
+        return "diff_add", in_hunk
     if line.startswith("-"):
-        return "diff_remove"
-    return "diff_context"
+        return "diff_remove", in_hunk
+    return "diff_context", in_hunk
 
 
 def render_diff(diff: str, *, mode: ColorMode = "plain") -> str:
@@ -129,7 +137,15 @@ def render_diff(diff: str, *, mode: ColorMode = "plain") -> str:
 
     if mode == "plain":
         return diff
-    return "\n".join(paint(line, _diff_token(line), mode=mode) if line else "" for line in diff.split("\n"))
+    lines: list[str] = []
+    in_hunk = False
+    for line in diff.split("\n"):
+        if not line:
+            lines.append("")
+            continue
+        token, in_hunk = _diff_token(line, in_hunk)
+        lines.append(paint(line, token, mode=mode))
+    return "\n".join(lines)
 
 
 def render_metadata(text: str, *, mode: ColorMode = "plain") -> str:
@@ -169,19 +185,26 @@ def render_markdown(markdown: str, *, mode: ColorMode = "plain") -> str:
         return markdown
     lines: list[str] = []
     in_diff = False
+    diff_in_hunk = False
     for line in markdown.split("\n"):
         if line.strip().startswith("```"):
             if line.strip().lower().startswith("```diff"):
                 in_diff = True
+                diff_in_hunk = False
                 lines.append(paint(line, "metadata", mode=mode))
             elif in_diff:
                 in_diff = False
+                diff_in_hunk = False
                 lines.append(paint(line, "metadata", mode=mode))
             else:
                 lines.append(line)
             continue
         if in_diff:
-            lines.append(paint(line, _diff_token(line), mode=mode) if line else "")
+            if not line:
+                lines.append("")
+                continue
+            token, diff_in_hunk = _diff_token(line, diff_in_hunk)
+            lines.append(paint(line, token, mode=mode))
         elif line.startswith("#"):
             lines.append(paint(line, "heading", mode=mode))
         else:
