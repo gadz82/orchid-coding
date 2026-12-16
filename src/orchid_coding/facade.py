@@ -1116,10 +1116,14 @@ class OrchidCodingAgent:
         try:
             run = await self._store.get_run(run_id)
             events = await self._store.list_run_events(run_id, after_seq=after, limit=limit)
+            if run is None and not events:
+                existing = await self._store.list_run_events(run_id, after_seq=0, limit=1)
+                if not existing:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+        except CodingFacadeError:
+            raise
         except Exception as exc:
             raise _facade_error(exc) from exc
-        if run is None and not events:
-            raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
         return [_event_envelope(event) for event in events]
 
     # ORCHID-MEM: 01a27fe1-d731-74a4-b861-434ae9adb79f — Facade run-event read/watch API: cursor replay, pre-v2 fallback, terminal stop and injectable polling seam.
@@ -1154,6 +1158,7 @@ class OrchidCodingAgent:
             if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
                 raise CodingFacadeError("config_invalid", "heartbeat_seconds must be a positive finite number")
         sleep_fn = sleep or asyncio.sleep
+        effective_poll = poll_interval if heartbeat_seconds is None else min(poll_interval, heartbeat_seconds)
         cursor = after
         try:
             run = await self._store.get_run(run_id)
@@ -1203,7 +1208,7 @@ class OrchidCodingAgent:
                         return
             elif current is not None and getattr(current, "status", None) in _TERMINAL_RUN_STATUSES and not batch:
                 return
-            result = sleep_fn(poll_interval)
+            result = sleep_fn(effective_poll)
             if inspect.isawaitable(result):
                 await result
 

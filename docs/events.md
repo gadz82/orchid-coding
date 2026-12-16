@@ -118,6 +118,8 @@ sleep=None, event_source=None)` is an async iterator over the same envelopes. It
 cursor, yields missed/new events once and stops after a terminal lifecycle event; pre-v2 runs yield
 nothing and unknown runs raise `run_not_found`. `sleep` and `event_source` are optional injection
 seams for deterministic tests; unknown runs and polling failures surface typed facade errors.
+`heartbeat_seconds`, when supplied, caps the poll interval (keepalive comments themselves are an
+SSE transport feature; `watch_events` yields event envelopes only).
 
 ## SSE endpoint
 
@@ -161,10 +163,11 @@ GET /coding/runs/{run_id}/events
   `run.cancelled` close the stream after the terminal frame is flushed. If the run is already
   terminal and the cursor covers all retained events, the stream closes cleanly with no duplicate
   frames. Paused runs remain open/reattachable until a later terminal event.
-- **Disconnect and backpressure:** disconnecting cancels the stream generator and polling task.
-  History is bounded per run by `coding.events.retention_events`; the route reads bounded pages
-  from the store event source without unbounded buffering, and the event payload is already
-  redacted/bounded by the recorder/store boundary.
+- **Disconnect and backpressure:** disconnecting cancels the stream generator. History is bounded
+  per run by `coding.events.retention_events`; the route reads bounded pages (up to 200 events per
+  fetch) from the event source and advances the cursor across pages, so initial replay and polling
+  do not load unbounded history at once. Event payloads are already redacted/bounded by the
+  recorder/store boundary.
 
 ## Configuration
 

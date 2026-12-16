@@ -781,6 +781,7 @@ def test_closed_facade_returns_503_on_all_coding_endpoints() -> None:
 
     assert client.get("/coding/runs/run-1").status_code == 503
     assert client.get("/coding/runs/run-1/diff").status_code == 503
+    assert client.get("/coding/runs/run-1/events").status_code == 503
     assert client.post("/coding/runs/run-1/approve", json={"decision": "approve"}).status_code == 503
     assert client.post("/coding/runs/run-1/abort").status_code == 503
 

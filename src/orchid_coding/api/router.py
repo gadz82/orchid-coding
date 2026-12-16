@@ -41,7 +41,8 @@ __all__ = [
 _DEFAULT_DIFF_CAP = 200_000
 _DEFAULT_EVENT_POLL = 0.25
 _DEFAULT_EVENT_HEARTBEAT = 15.0
-_CURSOR_DIGITS = re.compile(r"^[0-9]+$")
+_EVENT_PAGE_SIZE = 200
+_CURSOR_DIGITS = re.compile(r"[0-9]+")
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
 logger = logging.getLogger(__name__)
 
@@ -52,9 +53,12 @@ def parse_event_cursor(value: str | None) -> int | None:
 
     if value is None:
         return None
-    if not isinstance(value, str) or not _CURSOR_DIGITS.match(value):
+    if not isinstance(value, str) or _CURSOR_DIGITS.fullmatch(value) is None:
         raise HTTPException(status_code=422, detail="cursor must be a non-negative integer")
-    return int(value)
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="cursor must be a non-negative integer") from exc
 
 
 def format_sse_event(envelope: Mapping[str, Any]) -> str:
@@ -250,6 +254,11 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             raise HTTPException(status_code=404, detail="coding run not found")
         return run
 
+    def nested_value(container: Any, name: str) -> Any:
+        if isinstance(container, Mapping):
+            return container.get(name)
+        return getattr(container, name, None)
+
     def config_value(*names: str) -> Any:
         for name in names:
             if isinstance(config, Mapping):
@@ -261,7 +270,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                     return value
         return None
 
-    def assert_facade_open() -> None:
+    async def assert_facade_open(run_id: str) -> None:
         try:
             closed = getattr(facade, "_closed", False)
         except HTTPException:
@@ -270,19 +279,32 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             raise HTTPException(status_code=503, detail=f"coding facade is not available: {exc}") from exc
         if closed:
             raise HTTPException(status_code=503, detail="the coding facade is closed")
+        status = getattr(facade, "status", None)
+        if callable(status):
+            try:
+                result = status(run_id)
+                if inspect.isawaitable(result):
+                    await result
+            except HTTPException:
+                raise
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except Exception:  # noqa: BLE001, S110 - run_not_found from a queued/missing run is handled later
+                pass
 
     raw_heartbeat = config_value("heartbeat_seconds", "events_heartbeat_seconds", "sse_heartbeat_seconds")
     if raw_heartbeat is None:
         events_config = config_value("events")
         if events_config is not None:
-            raw_heartbeat = getattr(events_config, "heartbeat_seconds", None)
+            raw_heartbeat = nested_value(events_config, "heartbeat_seconds")
     if raw_heartbeat is None:
         try:
             facade_config = getattr(facade, "config", None)
         except Exception:  # noqa: BLE001 - lazy facade configuration is optional for heartbeat defaults
             facade_config = None
-        events_config = getattr(facade_config, "events", None) if facade_config is not None else None
-        raw_heartbeat = getattr(events_config, "heartbeat_seconds", None)
+        events_config = nested_value(facade_config, "events") if facade_config is not None else None
+        raw_heartbeat = nested_value(events_config, "heartbeat_seconds") if events_config is not None else None
     try:
         heartbeat_seconds = float(raw_heartbeat) if raw_heartbeat is not None else _DEFAULT_EVENT_HEARTBEAT
     except (TypeError, ValueError):
@@ -331,38 +353,57 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
 
     async def fetch_events(run_id: str, after_seq: int, limit: int | None) -> list[dict[str, Any]]:
         if configured_source is not None:
-            if hasattr(configured_source, "list_run_events"):
-                result = configured_source.list_run_events(run_id, after_seq=after_seq, limit=limit)
-            elif hasattr(configured_source, "run_events"):
-                result = configured_source.run_events(run_id, after=after_seq, limit=limit)
-            elif callable(configured_source):
-                result = await _call_source(configured_source, run_id, after_seq, limit)
-            else:
-                result = ()
-            if inspect.isawaitable(result):
-                result = await result
-            return [_event_envelope(item) for item in (result or [])]
+            try:
+                if hasattr(configured_source, "list_run_events"):
+                    result = configured_source.list_run_events(run_id, after_seq=after_seq, limit=limit)
+                elif hasattr(configured_source, "run_events"):
+                    result = configured_source.run_events(run_id, after=after_seq, limit=limit)
+                elif callable(configured_source):
+                    result = await _call_source(configured_source, run_id, after_seq, limit)
+                else:
+                    result = ()
+                if inspect.isawaitable(result):
+                    result = await result
+                return [_event_envelope(item) for item in (result or [])]
+            except HTTPException:
+                raise
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.warning("coding event source failed: %s", redact_value(f"{type(exc).__name__}: {exc}"))
+                raise HTTPException(status_code=503, detail="coding event source unavailable") from exc
         facade_events = getattr(facade, "run_events", None)
         if callable(facade_events):
             try:
                 result = facade_events(run_id, after=after_seq, limit=limit)
                 if inspect.isawaitable(result):
                     result = await result
+                return [_event_envelope(item) for item in (result or [])]
+            except HTTPException:
+                raise
             except CodingFacadeError as exc:
                 if exc.code == "facade_closed":
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
-                raise
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail="coding event facade unavailable") from exc
+        try:
+            store = await open_store()
+            if store is None:
+                return []
+            lister = getattr(store, "list_run_events", None)
+            if not callable(lister):
+                return []
+            result = lister(run_id, after_seq=after_seq, limit=limit)
+            if inspect.isawaitable(result):
+                result = await result
             return [_event_envelope(item) for item in (result or [])]
-        store = await open_store()
-        if store is None:
-            return []
-        lister = getattr(store, "list_run_events", None)
-        if not callable(lister):
-            return []
-        result = lister(run_id, after_seq=after_seq, limit=limit)
-        if inspect.isawaitable(result):
-            result = await result
-        return [_event_envelope(item) for item in (result or [])]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="coding event store unavailable") from exc
 
     async def fetch_bounds(run_id: str) -> tuple[int, int, int] | None:
         for candidate in (configured_source, facade):
@@ -432,14 +473,14 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         after: str | None = Query(default=None),
         auth: Any = Depends(auth_dependency),  # noqa: B008
     ) -> StreamingResponse:
+        tenant_of(auth)
+        await assert_facade_open(run_id)
         header_cursor = request.headers.get("Last-Event-ID")
         if header_cursor is not None:
             cursor = parse_event_cursor(header_cursor)
         else:
             parsed_query = parse_event_cursor(after)
             cursor = parsed_query if parsed_query is not None else 0
-        tenant_of(auth)
-        assert_facade_open()
         try:
             ensured = await ensure_run(run_id, auth)
         except HTTPException:
@@ -477,7 +518,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                     },
                 )
         try:
-            initial_events = await fetch_events(run_id, cursor, None)
+            initial_events = await fetch_events(run_id, cursor, _EVENT_PAGE_SIZE)
         except HTTPException:
             raise
         except CodingFacadeError as exc:
@@ -509,7 +550,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             while True:
                 if not first_loop:
                     try:
-                        events = await fetch_events(run_id, current_cursor, None)
+                        events = await fetch_events(run_id, current_cursor, _EVENT_PAGE_SIZE)
                     except HTTPException:
                         return
                     except CodingFacadeError as exc:
@@ -542,6 +583,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                         break
                 if terminal_seen:
                     return
+                if len(events) >= _EVENT_PAGE_SIZE and new_event_seen:
+                    continue
                 run_state = await current_run(run_id)
                 if run_state is not None:
                     status = getattr(run_state, "status", None)

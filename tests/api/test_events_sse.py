@@ -200,6 +200,7 @@ async def test_events_route_requires_auth_and_hides_foreign_or_unknown_runs(stor
     transport = httpx.ASGITransport(app=missing_tenant)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/coding/runs/run-1/events")).status_code == 401
+        assert (await client.get("/coding/runs/run-1/events?after=bogus")).status_code == 401
     transport = httpx.ASGITransport(app=foreign)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/coding/runs/run-1/events")).status_code == 404
@@ -220,8 +221,10 @@ async def test_events_route_returns_503_after_facade_close(store: OrchidSQLiteCo
 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/coding/runs/run-1/events")
+        malformed_cursor = await client.get("/coding/runs/run-1/events?after=bogus")
 
     assert response.status_code == 503
+    assert malformed_cursor.status_code == 503
     assert "closed" in response.text.lower()
 
 
@@ -321,10 +324,10 @@ async def test_malformed_cursor_is_422_and_negative_invalid(store: OrchidSQLiteC
     )
     app = _app(store)
     transport = httpx.ASGITransport(app=app)
-    bad_values = ["abc", "-1", "1.5", "+1", "", "1e2"]
+    bad_values = ["abc", "-1", "1.5", "+1", "", "1e2", "1\n", "9" * 4500]
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         for value in bad_values:
-            response = await client.get(f"/coding/runs/run-1/events?after={value}")
+            response = await client.get("/coding/runs/run-1/events", params={"after": value})
             assert response.status_code == 422, value
         bad_header = await client.get(
             "/coding/runs/run-1/events?after=0",
@@ -389,17 +392,26 @@ async def test_queued_stream_returns_queued_event_then_durable_terminal_events(
 
 @pytest.mark.asyncio
 async def test_queued_events_are_tenant_filtered_404_for_foreign_tenant(store: OrchidSQLiteCodingStore) -> None:
-    owner_app = _app(store, auth=_auth("t1"))
-    foreign_app = _app(store, auth=_auth("t2"))
-    owner_transport = httpx.ASGITransport(app=owner_app)
-    async with httpx.AsyncClient(transport=owner_transport, base_url="http://test") as client:
+    tenant = {"name": "t1"}
+    app = _app(store, auth=lambda: TTYAuth(tenant["name"]))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         accepted = await client.post("/coding/runs", json={"goal": "Fix", "acceptance": []})
         assert accepted.status_code == 202
         run_id = accepted.json()["run_id"]
-    foreign_transport = httpx.ASGITransport(app=foreign_app)
-    async with httpx.AsyncClient(transport=foreign_transport, base_url="http://test") as client:
-        response = await client.get(f"/coding/runs/{run_id}/events")
-    assert response.status_code == 404
+        tenant["name"] = "t2"
+        foreign = await asyncio.wait_for(client.get(f"/coding/runs/{run_id}/events"), timeout=1.0)
+        tenant["name"] = "t1"
+        await store.create_run(_run_row(run_id, tenant="t1", status="completed"))
+        await store.append_run_event(run_id, RUN_QUEUED, {"status": "queued"}, at=NOW, retention_limit=10)
+        await store.append_run_event(run_id, RUN_STARTED, {"status": "running"}, at=NOW, retention_limit=10)
+        await store.append_run_event(run_id, RUN_COMPLETED, {"status": "completed"}, at=NOW, retention_limit=10)
+        own = await asyncio.wait_for(client.get(f"/coding/runs/{run_id}/events"), timeout=1.0)
+
+    assert foreign.status_code == 404
+    assert own.status_code == 200
+    frames, _ = _parse_sse(own.text)
+    assert [frame["event"] for frame in frames] == [RUN_QUEUED, RUN_STARTED, RUN_COMPLETED]
 
 
 @pytest.mark.asyncio
@@ -576,6 +588,124 @@ async def test_router_accepts_injected_event_source_and_sleep(store: OrchidSQLit
     assert state["sleeps"] == 1
 
 
+@pytest.mark.asyncio
+async def test_sse_replays_history_in_bounded_pages_without_duplicates(store: OrchidSQLiteCodingStore) -> None:
+    await store.create_run(_run_row("run-1", status="completed"))
+    for index in range(1, 205):
+        await store.append_run_event("run-1", "task.started", {"index": index}, at=NOW, retention_limit=1000)
+    await store.append_run_event("run-1", RUN_COMPLETED, {"status": "completed"}, at=NOW, retention_limit=1000)
+    app = _app(store)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/coding/runs/run-1/events")
+
+    assert response.status_code == 200
+    frames, _ = _parse_sse(response.text)
+    assert len(frames) == 205
+    assert [int(frame["id"]) for frame in frames] == list(range(1, 206))
+    assert frames[-1]["event"] == RUN_COMPLETED
+    assert len({frame["id"] for frame in frames}) == 205
+
+
+@pytest.mark.asyncio
+async def test_injected_event_source_errors_map_cleanly_before_and_during_stream(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    await store.create_run(_run_row("run-1", status="running"))
+    for error in (RuntimeError("source exploded"), CodingFacadeError("facade_closed", "closed")):
+
+        def make_broken(exc: BaseException) -> Any:
+            async def broken_source(run_id: str, after: int) -> list[dict[str, Any]]:
+                del run_id, after
+                raise exc
+
+            return broken_source
+
+        app = _app(store, event_source=make_broken(error))
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            failed = await client.get("/coding/runs/run-1/events")
+        assert failed.status_code == 503, error
+
+    for error in (RuntimeError("source exploded"), CodingFacadeError("facade_closed", "closed")):
+        calls = {"count": 0}
+        sleeps = {"count": 0}
+
+        def make_flaky(exc: BaseException, counter: dict[str, int]) -> Any:
+            async def flaky_source(run_id: str, after: int) -> list[dict[str, Any]]:
+                del run_id, after
+                counter["count"] += 1
+                if counter["count"] == 1:
+                    return [
+                        {
+                            "run_id": "run-1",
+                            "seq": 1,
+                            "type": RUN_STARTED,
+                            "timestamp": NOW,
+                            "payload": {"status": "running"},
+                        }
+                    ]
+                raise exc
+
+            return flaky_source
+
+        def make_sleep(counter: dict[str, int]) -> Any:
+            async def fake_sleep(delay: float) -> None:
+                del delay
+                counter["count"] += 1
+
+            return fake_sleep
+
+        app = _app(
+            store,
+            event_source=make_flaky(error, calls),
+            poll_interval=0.001,
+            sleep=make_sleep(sleeps),
+        )
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/coding/runs/run-1/events")
+        assert response.status_code == 200, error
+        frames, _ = _parse_sse(response.text)
+        assert [frame["event"] for frame in frames] == [RUN_STARTED], error
+        assert sleeps["count"] == 1
+        assert calls["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_mapping_config_events_heartbeat_controls_keepalive(store: OrchidSQLiteCodingStore) -> None:
+    await _seed(store, "run-1", [(RUN_STARTED, {"status": "running"})], status="running")
+    clock = FloatClock()
+    state = {"sleeps": 0}
+
+    async def fake_sleep(delay: float) -> None:
+        del delay
+        state["sleeps"] += 1
+        if state["sleeps"] == 1:
+            clock.advance(0.02)
+        elif state["sleeps"] == 2:
+            await store.append_run_event("run-1", RUN_COMPLETED, {"status": "completed"}, at=NOW, retention_limit=10)
+
+    config = {
+        "facade": RouterFacade(store),
+        "run_tenants": {},
+        "events": {"heartbeat_seconds": 0.01},
+        "poll_interval": 0.001,
+        "clock": clock,
+        "sleep": fake_sleep,
+    }
+    app = FastAPI()
+    app.include_router(build_router(config, _auth()))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/coding/runs/run-1/events")
+
+    assert response.status_code == 200
+    _, comments = _parse_sse(response.text)
+    assert comments and comments[0] == ": keepalive"
+
+
 # ── Facade read/watch API ────────────────────────────────────
 
 
@@ -618,6 +748,7 @@ async def test_facade_run_events_returns_envelopes_and_handles_pre_v2_unknown_an
         limited = await agent.run_events("run-1", limit=1)
         legacy = await agent.run_events("legacy-run")
         queued = await agent.run_events("queued-only")
+        queued_after = await agent.run_events("queued-only", after=1)
         with pytest.raises(CodingFacadeError) as missing:
             await agent.run_events("missing")
         with pytest.raises(CodingFacadeError) as bad_after:
@@ -639,6 +770,7 @@ async def test_facade_run_events_returns_envelopes_and_handles_pre_v2_unknown_an
     assert [item["seq"] for item in limited] == [1]
     assert legacy == []
     assert [item["type"] for item in queued] == [RUN_QUEUED]
+    assert queued_after == []
     assert missing.value.code == "run_not_found"
     assert bad_after.value.code == "config_invalid"
     assert bad_limit.value.code == "config_invalid"
@@ -724,8 +856,10 @@ async def test_facade_watch_events_accepts_injected_event_source_and_sleep(tmp_p
             return batches[0]
         return batches[1]
 
+    delays: list[float] = []
+
     async def fake_sleep(delay: float) -> None:
-        del delay
+        delays.append(delay)
         state["sleeps"] += 1
 
     try:
@@ -736,6 +870,7 @@ async def test_facade_watch_events_accepts_injected_event_source_and_sleep(tmp_p
                 "run-1",
                 after=0,
                 poll_interval=0.01,
+                heartbeat_seconds=0.005,
                 sleep=fake_sleep,
                 event_source=event_source,
             )
@@ -746,3 +881,4 @@ async def test_facade_watch_events_accepts_injected_event_source_and_sleep(tmp_p
     assert [item["seq"] for item in collected] == [1, 2]
     assert [item["type"] for item in collected] == [RUN_STARTED, RUN_COMPLETED]
     assert state["sleeps"] == 1
+    assert delays == [0.005]
