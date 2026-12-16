@@ -56,6 +56,39 @@ The Markdown summary publishes the measured overall, per-profile and per-backend
 rates, escaped edits, model identity, gate profile/verdict and task results. The JSON report keeps
 the v0 fields and adds `profiles`, `backends`, per-task `resolved_by` and per-task `escaped_edits`.
 
+### Measured live model run (2026-12-16)
+
+A real local model run was recorded with
+`ORCHID_BENCHMARK_MODEL=ollama_chat/qwen2.5-coder:7b` through local Ollama 0.34.4 (`temperature=0`,
+up to three attempts, 191.9 s total). The raw JSON and published Markdown summary are checked in at
+[`tests/benchmark/evidence/2026-12-16-qwen2.5-coder-7b.json`](../tests/benchmark/evidence/2026-12-16-qwen2.5-coder-7b.json)
+and
+[`tests/benchmark/evidence/2026-12-16-qwen2.5-coder-7b.md`](../tests/benchmark/evidence/2026-12-16-qwen2.5-coder-7b.md)
+and validated by `tests/benchmark/test_evidence.py`.
+
+| Metric | Measured result |
+|---|---:|
+| Tasks | 20 |
+| First attempt | 15 (75%) |
+| Within three attempts | 15 (75%) |
+| Escaped edits | 0 |
+| Python framework | 6/8 (75%) |
+| TypeScript application | 5/6 (83%) |
+| Polyglot Go + shell | 4/6 (67%) |
+
+Backend breakdown: python 6/7, text 4/4, `tree_sitter:typescript` 4/4, `tree_sitter:go` 1/2,
+unresolved 3. Gate verdicts: `release` **FAIL** (within-three 75% < 98%), `target` **FAIL**
+(first attempt 75% < 85% and within-three 75% < 98%; `release` first-attempt floor is met but its
+within-three floor is not). Five tasks failed all three attempts: three returned malformed JSON
+edit output (`task_011`, `task_016`, `task_019`), one applied a logically wrong Python edit
+(`task_007` check assertion), and one produced invalid Go syntax (`task_017` parse guard).
+
+This is a small-sample, single-local-model measurement and an evidence record, not a new release
+gate or universal SLO. The deterministic recorded baseline remains the release regression gate;
+the model prompt and thresholds were not tuned post-hoc to improve this result. Model-mode
+failures indicate the v2 opportunity for stricter structured output/JSON repair and prompt
+hardening.
+
 ## Gate profiles
 
 Two named profiles are calibrated in the benchmark module:
@@ -70,8 +103,9 @@ backward-compatible. `target` is the published calibration target; a report at 8
 success passes `release` and fails `target`. Both profiles hard-fail on any escaped edit. The CLI
 selects a profile with `--gate release|target`; the exit code follows the selected profile.
 
-Promotion rubric weights and confidence thresholds are not changed by the benchmark. Tuning them
-needs an observed false-positive dataset from live model runs, which is a v2 calibration item.
+Promotion rubric weights and confidence thresholds are not changed by the benchmark. The
+separate promotion calibration evidence and retained defaults are documented in
+[`memory-promotion.md`](memory-promotion.md).
 
 ## CI and verification
 

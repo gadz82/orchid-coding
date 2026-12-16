@@ -134,7 +134,9 @@ Optional v1 blocks are documented in [`docs/configuration.md`](docs/configuratio
 `coding_llm_usage` rows are written and the report's usage section is empty. The example above
 enables the cost audit for the two models the roles resolve.
 
-The full key reference is in [`docs/configuration.md`](docs/configuration.md).
+The full key reference is in [`docs/configuration.md`](docs/configuration.md). Promotion rubric
+calibration evidence and the measured decision to retain the defaults are in
+[`docs/memory-promotion.md`](docs/memory-promotion.md).
 
 ### 2. Run one goal
 
