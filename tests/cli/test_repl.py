@@ -9,9 +9,11 @@ inject a fake facade result.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -218,6 +220,95 @@ class FeedbackFacade(FakeFacade):
     async def send_feedback(self, run_id: str, text: str) -> None:
         self.calls.append("send_feedback")
         self.feedbacks.append((run_id, text))
+
+
+class LiveProgressFacade(FeedbackFacade):
+    """Active-run facade with a deterministic watch/event seam."""
+
+    def __init__(self, *, paused: bool = False) -> None:
+        super().__init__()
+        self.paused = paused
+        self.watch_afters: list[int] = []
+        self.phase = 0
+        self.first_result = make_result(status="paused", approval_id="approval-1") if paused else make_result()
+        self.resume_result = make_result(status="completed")
+        self.status_result = self.first_result
+        self._release = asyncio.Event()
+        self.first_events = [
+            {"run_id": "run-1", "seq": 1, "type": "run.started", "timestamp": _now(), "payload": {"status": "running"}},
+            {
+                "run_id": "run-1",
+                "seq": 2,
+                "type": "run.paused" if paused else "task.started",
+                "timestamp": _now(),
+                "payload": (
+                    {"status": "paused", "approval_id": "approval-1"}
+                    if paused
+                    else {"task_id": "task-1", "sequence": 1, "attempt": 1}
+                ),
+            },
+        ]
+        if not paused:
+            self.first_events.append(
+                {
+                    "run_id": "run-1",
+                    "seq": 3,
+                    "type": "run.completed",
+                    "timestamp": _now(),
+                    "payload": {"status": "completed"},
+                }
+            )
+        self.resume_events = [
+            {"run_id": "run-1", "seq": 3, "type": "run.resumed", "timestamp": _now(), "payload": {"status": "running"}},
+            {
+                "run_id": "run-1",
+                "seq": 4,
+                "type": "run.completed",
+                "timestamp": _now(),
+                "payload": {"status": "completed"},
+            },
+        ]
+
+    def _phase_events(self) -> list[dict[str, Any]]:
+        if self.paused:
+            return self.first_events if self.phase == 0 else self.resume_events
+        return self.first_events
+
+    def start_run_task(self, spec: CodingTaskSpec) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            if self.paused:
+                return self.first_result
+            await asyncio.wait_for(self._release.wait(), timeout=1.0)
+            return self.first_result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def send_feedback(self, run_id: str, text: str) -> None:
+        await super().send_feedback(run_id, text)
+        self._release.set()
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        self.watch_afters.append(after)
+        for item in self._phase_events():
+            if item["seq"] > after:
+                yield item
+
+    async def run_events(self, run_id: str, *, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+        del limit
+        return [item for item in self._phase_events() if item["seq"] > after]
+
+    async def resume(self, run_id: str, decision: CodingApprovalDecision) -> CodingRunResult:
+        self.calls.append("resume")
+        self.run_ids.append(run_id)
+        self.decisions.append(decision)
+        self.phase = 1
+        await asyncio.sleep(0)
+        self.status_result = self.resume_result
+        return self.resume_result
 
 
 class FakeApplier:
@@ -1124,3 +1215,180 @@ def test_resume_a_completed_run_releases_the_active_state(tmp_path: Path) -> Non
     assert harness.run() == 0
     assert "task lane is free" in harness.io.text
     assert [spec.goal for spec in facade.specs] == ["Second"]
+
+
+def test_task_lane_streams_progress_while_feedback_is_delivered(tmp_path: Path) -> None:
+    facade = LiveProgressFacade()
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "use the existing helper", "/quit", "k"],
+        facade=facade,
+    )
+    assert harness.run() == 0
+    assert facade.calls.count("start_run_task") == 1
+    assert facade.feedbacks == [("run-1", "use the existing helper")]
+    text = harness.io.text
+    assert "task.started" in text
+    assert "run.started" in text
+    assert "run run-1: completed" in text
+    assert "\x1b[" not in text
+
+
+def test_task_lane_resume_restarts_progress_from_last_seen_cursor(tmp_path: Path) -> None:
+    facade = LiveProgressFacade(paused=True)
+    facade.pending = CodingApprovalRequest(
+        run_id="run-1",
+        task_id="task-1",
+        kind="command",
+        summary="the acceptance command needs approval",
+        risk="high",
+    )
+    harness = _harness(tmp_path, ["/task Fix", "y", "a", "/quit", "k"], facade=facade)
+    assert harness.run() == 0
+    assert 2 in facade.watch_afters
+    text = harness.io.text
+    assert "run.paused" in text
+    assert "run.resumed" in text
+    assert "run run-1: completed" in text
+
+
+class DelayedLiveProgressFacade(LiveProgressFacade):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ready = asyncio.Event()
+        self.attempted = asyncio.Event()
+        self.observed = asyncio.Event()
+        self.watch_attempts = 0
+
+    def start_run_task(self, spec: CodingTaskSpec) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            await asyncio.wait_for(self.attempted.wait(), timeout=2.0)
+            self.ready.set()
+            await asyncio.wait_for(self.observed.wait(), timeout=2.0)
+            await asyncio.wait_for(self._release.wait(), timeout=2.0)
+            return self.first_result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        self.watch_afters.append(after)
+        self.watch_attempts += 1
+        if not self.ready.is_set():
+            self.attempted.set()
+            raise CodingFacadeError("run_not_found", "run row is not created yet")
+        for item in self._phase_events():
+            if item["seq"] > after:
+                yield item
+                if item["seq"] == 1:
+                    self.observed.set()
+
+
+class BrokenDrainLiveProgressFacade(LiveProgressFacade):
+    async def run_events(self, run_id: str, *, after: int = 0, limit: int | None = None) -> Any:
+        del after, limit
+
+        async def stream() -> Any:
+            raise RuntimeError("drain exploded")
+            yield {}
+
+        return stream()
+
+
+def test_task_lane_progress_tolerates_row_readiness_and_never_warns(tmp_path: Path) -> None:
+    facade = DelayedLiveProgressFacade()
+
+    async def fast_sleep(delay: float) -> None:
+        del delay
+        await asyncio.sleep(0)
+
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "use the existing helper", "/quit", "k"],
+        facade=facade,
+        progress_poll_interval=0.001,
+        progress_sleep=fast_sleep,
+    )
+    assert harness.run() == 0
+    assert facade.watch_attempts > 1
+    assert facade.feedbacks == [("run-1", "use the existing helper")]
+    text = harness.io.text
+    assert "progress unavailable" not in text
+    assert "task.started" in text
+    assert "run run-1: completed" in text
+    assert text.index("task.started") < text.index("run run-1: completed")
+
+
+def test_task_lane_broken_async_drain_does_not_change_session_outcome(tmp_path: Path) -> None:
+    facade = BrokenDrainLiveProgressFacade()
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "use the existing helper", "/quit", "k"],
+        facade=facade,
+    )
+    assert harness.run() == 0
+    assert "run run-1: completed" in harness.io.text
+
+
+class SlowPromptScripted(Scripted):
+    def __init__(self, inputs: list[str], delays: dict[int, float]) -> None:
+        super().__init__(inputs)
+        self.delays = delays
+        self.call_index = 0
+
+    def input(self, prompt: str) -> str:
+        index = self.call_index
+        self.call_index += 1
+        delay = self.delays.get(index)
+        if delay:
+            time.sleep(delay)
+        return super().input(prompt)
+
+
+class SlowPromptLiveFacade(LiveProgressFacade):
+    def start_run_task(self, spec: CodingTaskSpec) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            await asyncio.sleep(0.01)
+            return self.first_result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        await asyncio.sleep(0.002)
+        self.watch_afters.append(after)
+        for item in self._phase_events():
+            if item["seq"] > after:
+                yield item
+
+
+def test_task_lane_flushes_buffered_progress_when_task_finishes_before_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    io = SlowPromptScripted(["/task Fix", "y", "/quit", "k"], {2: 0.08})
+    store = FakeStore()
+    facade = SlowPromptLiveFacade()
+    repl = CodingRepl(
+        repo,
+        home=home,
+        repository_resolver=lambda _path: repo,
+        store=store,
+        facade=facade,
+        ask_responder=FakeAsk(),
+        input_func=io.input,
+        output=io.output,
+    )
+    assert repl.run() == 0
+    text = io.text
+    assert "run.started" in text
+    assert "task.started" in text
+    assert "run.completed" in text
+    assert "run run-1: completed" in text
+    assert text.index("run.started") < text.index("run run-1: completed")

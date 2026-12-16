@@ -15,8 +15,8 @@ and approval answers (`a`/`r`/`e`/`q`) are unchanged.
 
 Every human-output command accepts `--color auto|always|never`:
 
-`run`, `status`, `show`, `report`, `approve`, `reject`, `abort`, `feedback`, `map`, `quota`,
-`memory` (`list`/`approve`/`reject`), `host-tools list`, and `interactive` (including the
+`run`, `watch`, `status`, `show`, `report`, `approve`, `reject`, `abort`, `feedback`, `map`,
+`quota`, `memory` (`list`/`approve`/`reject`), `host-tools list`, and `interactive` (including the
 no-subcommand form `orchid coding`). `--color` may be placed after the command, at the root before
 a subcommand (`orchid coding --color always status RUN_ID`) or before a `memory`/`host-tools`
 subcommand; the most specific option wins.
@@ -119,6 +119,66 @@ standard input appears to be a TTY:
 - the previous readline completer and delimiter settings are restored when the session ends;
 - no `prompt_toolkit`, Rich, host `orchid-cli` change or new runtime dependency is added.
 
+## Live progress and `watch`
+
+Human `orchid coding run` streams concise run events (lifecycle, task, edit, verification, review,
+approval and result/error phases) while the run executes when the facade exposes the live
+`start_run_task` task seam plus durable events. A facade without those seams keeps the prior
+final-summary-only behavior. `run --json` is unchanged: it prints only the existing final JSON
+record, with no progress lines or ANSI.
+
+Interactive task-lane runs also print progress updates while active between prompts/feedback
+inputs. Paused runs stop the reader; `/resume` or approving restarts it from the last seen event
+sequence, and fake/older facades without event methods degrade cleanly.
+
+`orchid coding watch RUN_ID` attaches to an existing, active or terminal run without mutating,
+aborting or re-running it:
+
+```bash
+orchid coding watch RUN_ID
+orchid coding watch RUN_ID --after 4 --json
+orchid coding watch RUN_ID --config agents.yaml --color never
+```
+
+| Option | Meaning |
+|---|---|
+| `RUN_ID` | Durable run id to follow. |
+| `--after INT` | Initial cursor (non-negative integer, default `0`); events with `seq <= after` are skipped. |
+| `--json` | Emit canonical ANSI-free JSON-lines instead of human lines. |
+| `--config`, `-c PATH` | Optional coding/agents YAML; omitted resolves layers as other commands. |
+| `--color auto\|always\|never` | Human-output colour mode; `--json` is always plain. |
+
+Human mode renders bounded event lines `timestamp [#seq] type field=value ...` using semantic
+theme tokens (and non-colour labels in plain/non-TTY mode), then a final `status: ...` line and
+`report_path: ...` when available. Paused runs show `status: paused`, the `approval_id` when
+available and a resume/approve hint; they exit `0` and remain attachable. The event payload fields
+are whitelisted per type and clipped (160 characters per field), and `output_excerpt`/raw bodies
+are never printed.
+
+`watch --json` emits one canonical JSON object per line with keys `{run_id, seq, type, timestamp,
+payload}` (sorted keys, compact separators, no ANSI, no Rich markup) for every event envelope and
+no extra final-status line. For a pre-v2 run or any run with no recorded events, human mode prints
+`no events recorded for run <id>` plus the current status/report path (and approval id/hint when
+paused); JSON mode prints exactly one fallback line:
+
+```json
+{"payload":{"events":[],"report_path":"...","status":"completed"},"run_id":"run-1","seq":0,"timestamp":"...","type":"run.status"}
+```
+
+The fallback never fabricates event history and is only used when the run has no recorded events.
+If `--after` is past the latest recorded event, human mode prints final status/report/approval
+lines (with a cursor-past-latest note) instead of `no events recorded`, and JSON mode emits no
+event lines. Reconnect resumes from the last seen `seq` after
+transient read failures with bounded exponential backoff (base `poll_interval`, capped at 2s,
+bounded retry count), deduplicates by sequence and stops on terminal/paused events, disconnect,
+Ctrl-C or EOF without aborting the run. Paused runs stop at `run.paused`.
+
+`watch` exit codes: terminal status follows the run mapping (`completed` 0, `paused` 0,
+`failed`/`partial` 3, `deadline`/`timeout` aborted 4); unknown run (`run_not_found`) 5;
+invalid options/config 2 (for example negative `--after` -> `config_invalid`); internal failure 1.
+Ctrl-C/EOF exits cleanly with 0. No model call, run ordering, quota or cancellation semantics are
+changed by progress rendering.
+
 ## Plain, non-TTY and JSON guarantees
 
 - On a non-TTY stream (`--color auto`) or with `NO_COLOR` set non-empty, output contains no ANSI
@@ -131,8 +191,9 @@ standard input appears to be a TTY:
 ## Human-output migration notes
 
 v2 human output is more consistent and may include semantic symbols or colour (for example
-`status: completed ✓` and `risk: high !!!`) and headings/diff lines styled in colour mode. This
-is a human-presentation change only:
+`status: completed ✓` and `risk: high !!!`) and headings/diff lines styled in colour mode. Human
+`run` output also gains live progress event lines in v2; `run --json` keeps its existing final
+JSON shape. This is a human-presentation change only:
 
 - scripts that parse machine data should use `--json` or `report --output json`, whose keys and
   exit codes are frozen;

@@ -187,7 +187,20 @@ orchid coding reject RUN_ID --feedback "use the existing helper"
 orchid coding approve RUN_ID --decision edit --edits corrected-edits.json
 orchid coding abort RUN_ID
 orchid coding feedback RUN_ID "use the existing helper" --idempotency-key retry-1
+orchid coding watch RUN_ID                    # attach/reconnect to live progress
+orchid coding watch RUN_ID --after 4 --json   # cursor + JSON-lines for scripts
 ```
+
+Human `run` prints concise live progress while the run executes; `run --json` remains the stable
+final JSON record. `watch` renders bounded human progress lines plus final status/report path, or
+canonical ANSI-free JSON-lines `{run_id, seq, type, timestamp, payload}` with `--json`. For a
+pre-v2 run with no recorded events it prints `no events recorded` plus current status/report path
+(human) or one `run.status` fallback line with `payload: {status, report_path, events: []}`
+(JSON), without fabricating history. `--after` resumes from a cursor; transient read errors
+reconnect from the last seen sequence with bounded backoff and no duplicates. `watch` is
+read-only (never aborts the run); exit codes follow the run result (completed 0, paused 0,
+failed/partial 3, deadline/timeout 4), unknown run 5, validation/config 2, internal 1. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the exact contract.
 
 The full report is written to `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path)
 and its path is returned on the run result. `orchid coding report` renders the same Markdown; the
@@ -206,8 +219,9 @@ blank feedback is `feedback_invalid` (exit 2).
 
 Human CLI/REPL output uses a semantic theme with non-colour cues (status/risk labels and symbols,
 diff prefixes, explicit approval kind/summary/edits/diff) and no new runtime dependency. Every
-human-output command (`run`, `status`, `show`, `report`, `approve`, `reject`, `abort`, `feedback`,
-`map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color auto|always|never`:
+human-output command (`run`, `watch`, `status`, `show`, `report`, `approve`, `reject`, `abort`,
+`feedback`, `map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color
+auto|always|never`:
 
 ```bash
 orchid coding status RUN_ID --color always   # force semantic colour

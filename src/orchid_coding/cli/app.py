@@ -15,6 +15,7 @@ markup; ``--json`` is plain JSON.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -36,6 +37,13 @@ from ..run.session import CodingRunResult
 from ..run.task import CodingTaskSpec
 from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.repo_map import RepoMapBuilder
+from .progress import (
+    DEFAULT_POLL_INTERVAL,
+    iter_live_run_events,
+    render_progress_event,
+    watch_exit_code,
+    watch_run,
+)
 from .render import (
     ColorMode,
     render_diff,
@@ -162,6 +170,8 @@ class CliSurfaces:
     host_tools: Callable[[LoadedCodingConfig], list[dict[str, Any]]] = _host_tool_rows
     stream: Callable[[], Any] = _default_stream
     env: Callable[[], Mapping[str, str]] = _default_env
+    progress_poll_interval: float = DEFAULT_POLL_INTERVAL
+    progress_sleep: Callable[[float], Any] | None = None
 
 
 def _source_value(source: Any) -> Any:
@@ -347,13 +357,73 @@ def build_app(
                 else:
                     typer.echo(render_success(run_id, mode=color_mode))
                 return
-            result = await coder.run(spec)
+            if not json_output and callable(getattr(coder, "start_run_task", None)) and _has_event_stream(coder):
+                result = await _run_sync_with_progress(
+                    coder,
+                    spec,
+                    color_mode=color_mode,
+                    poll_interval=read_only.progress_poll_interval,
+                    sleep=read_only.progress_sleep,
+                )
+            else:
+                result = await coder.run(spec)
             _print_result(result, json_output=json_output, color_mode=color_mode)
             code = _result_exit_code(result)
             if code:
                 raise typer.Exit(code=code)
 
         _execute(factory, config, repository, action, json_output=json_output, color_mode=color_mode)
+
+    @app.command("watch")
+    def watch_command(
+        run_id: Annotated[str, typer.Argument(help="The coding run id to follow.")],
+        ctx: typer.Context,
+        after: Annotated[int, typer.Option("--after", help="Initial event cursor (non-negative integer).")] = 0,
+        config: Annotated[
+            str | None,
+            typer.Option("--config", "-c", help="Path to the coding/agents YAML; omit to resolve layers."),
+        ] = None,
+        json_output: Annotated[bool, typer.Option("--json", help="Emit canonical JSON-lines.")] = False,
+        color: OptionalColorOption = None,
+    ) -> None:
+        """Attach to a run's event stream and print progress until it ends.
+
+        Examples:
+          orchid coding watch RUN_ID
+          orchid coding watch RUN_ID --after 4 --json
+          orchid coding watch RUN_ID --color never
+        """
+
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
+        if after < 0:
+            _fail(
+                "config_invalid",
+                "--after must be a non-negative integer",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+
+        async def action(coder: Any) -> None:
+            code = await watch_run(
+                coder,
+                run_id,
+                after=after,
+                json_output=json_output,
+                color_mode=color_mode,
+                emit=typer.echo,
+            )
+            if code:
+                raise typer.Exit(code=code)
+
+        _execute(
+            factory,
+            config,
+            None,
+            action,
+            json_output=json_output,
+            color_mode=color_mode,
+            interrupt_exit=0,
+        )
 
     @app.command("status")
     def status_command(
@@ -883,11 +953,20 @@ def _execute(
     *,
     json_output: bool,
     color_mode: ColorMode = "plain",
+    interrupt_exit: int | None = None,
 ) -> Any:
     try:
         facade = factory(config, repository)
         return asyncio.run(_with_facade(facade, action))
     except typer.Exit:
+        raise
+    except KeyboardInterrupt:
+        if interrupt_exit is not None:
+            raise typer.Exit(code=interrupt_exit) from None
+        raise
+    except asyncio.CancelledError:
+        if interrupt_exit is not None:
+            raise typer.Exit(code=interrupt_exit) from None
         raise
     except Exception as exc:  # noqa: BLE001 - the CLI boundary maps every error to an exit code
         code = getattr(exc, "code", None)
@@ -924,12 +1003,89 @@ def _fail(code: str, message: str, *, json_output: bool, color_mode: ColorMode =
 def _result_exit_code(result: CodingRunResult) -> int:
     # A deadline is reported as an aborted run by the session. A paused run can
     # mention a path containing "deadline"; it is resumable and exits 0.
-    detail = (result.detail or "").lower()
-    if result.status == "aborted" and "deadline" in detail:
-        return 4
-    if result.status in {"failed", "partial"}:
-        return 3
-    return 0
+    return watch_exit_code(result.status, result.detail)
+
+
+def _has_event_stream(coder: Any) -> bool:
+    return callable(getattr(coder, "watch_events", None)) or callable(getattr(coder, "run_events", None))
+
+
+def _event_seq(envelope: Any) -> int | None:
+    raw = envelope.get("seq") if isinstance(envelope, Mapping) else getattr(envelope, "seq", None)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
+async def _run_sync_with_progress(
+    coder: Any,
+    spec: CodingTaskSpec,
+    *,
+    color_mode: ColorMode,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    sleep: Callable[[float], Any] | None = None,
+) -> CodingRunResult:
+    """Start the live run task and stream bounded progress lines while it runs."""
+
+    run_id, task = coder.start_run_task(spec)
+    state = {"cursor": 0}
+
+    def emit(envelope: Any) -> None:
+        try:
+            seq = _event_seq(envelope)
+            if seq is None or seq <= state["cursor"]:
+                return
+            state["cursor"] = seq
+            typer.echo(render_progress_event(envelope, mode=color_mode))
+        except Exception:  # noqa: BLE001 - rendering must never change the run outcome
+            return
+
+    async def consume() -> None:
+        try:
+            async for envelope in iter_live_run_events(
+                coder,
+                run_id,
+                poll_interval=poll_interval,
+                sleep=sleep,
+                keep_going=lambda: not task.done(),
+            ):
+                emit(envelope)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - progress is best effort and never changes the run
+            return
+
+    reader = asyncio.create_task(consume())
+    await asyncio.sleep(0)
+    try:
+        result = await task
+    finally:
+        if not reader.done():
+            reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await reader
+        await _drain_sync_progress(coder, run_id, state, emit)
+    return result
+
+
+async def _drain_sync_progress(coder: Any, run_id: str, state: dict[str, int], emit: Callable[[Any], None]) -> None:
+    drain = getattr(coder, "run_events", None)
+    if not callable(drain):
+        return
+    try:
+        events = drain(run_id, after=state["cursor"])
+        if inspect.isawaitable(events):
+            events = await events
+        if hasattr(events, "__aiter__"):
+            async for envelope in events:
+                emit(envelope)
+        elif events is not None:
+            for envelope in events:
+                emit(envelope)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - final drain is best effort
+        return
 
 
 def _result_payload(result: CodingRunResult, *, include_diff: bool = False) -> dict[str, Any]:
