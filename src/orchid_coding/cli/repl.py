@@ -234,8 +234,6 @@ def _invalid_argument_text(name: str, argument: str) -> str | None:
     if argument:
         entry = SLASH_HELP.get(name)
         usage = entry.usage if entry is not None else name
-        if name == "/help":
-            return "/help accepts at most one command; usage: /help [command]"
         return f"{name} takes no arguments; usage: {usage}"
     return None
 
@@ -337,11 +335,11 @@ def complete_line(
     if name == "/help":
         if " " in argument.strip():
             return []
-        fragment = argument.strip()
+        fragment = argument.strip().lower()
         matches = []
         for candidate in known_commands:
             bare = candidate.lstrip("/")
-            if candidate.startswith(fragment) or (fragment and bare.startswith(fragment.lower())):
+            if candidate.lower().startswith(fragment) or (fragment and bare.lower().startswith(fragment)):
                 matches.append(f"{command} {candidate}")
         return matches
     if name == "/model":
@@ -367,15 +365,21 @@ def make_readline_completer(
 ) -> Callable[[str, int], str | None]:
     """Build a readline ``(text, state)`` completer over :func:`complete_line`."""
 
+    cached_text: str | None = None
+    cached_matches: list[str] = []
+
     def completer(text: str, state: int) -> str | None:
-        matches = complete_line(
-            text,
-            workspace=workspace,
-            known_commands=known_commands,
-            run_ids=run_ids,
-        )
-        if 0 <= state < len(matches):
-            return matches[state]
+        nonlocal cached_text, cached_matches
+        if text != cached_text:
+            cached_text = text
+            cached_matches = complete_line(
+                text,
+                workspace=workspace,
+                known_commands=known_commands,
+                run_ids=run_ids,
+            )
+        if 0 <= state < len(cached_matches):
+            return cached_matches[state]
         return None
 
     return completer
@@ -455,18 +459,24 @@ def configure_readline_completion(
         known_commands=known_commands,
         run_ids=run_ids,
     )
+    delims_setter = getattr(readline_module, "set_completer_delims", None)
     try:
         setter(completer)
-        delims_setter = getattr(readline_module, "set_completer_delims", None)
+        # Keep spaces inside the completion word so Python's readline passes the
+        # whole line to complete_line instead of only the last word.
         if callable(delims_setter):
-            delims_setter(" \t\n")
+            delims_setter("\t\n")
         binder = getattr(readline_module, "parse_and_bind", None)
         if callable(binder):
             binder("tab: complete")
     except Exception:  # noqa: BLE001 - completion is best effort and must never break input
         try:
-            if previous_completer is not None:
-                setter(previous_completer)
+            setter(previous_completer)
+        except Exception:  # noqa: BLE001, S110 - ignore failed rollback
+            pass
+        try:
+            if callable(delims_setter) and previous_delims is not None:
+                delims_setter(previous_delims)
         except Exception:  # noqa: BLE001, S110 - ignore failed rollback
             pass
         return None

@@ -54,14 +54,14 @@ class FakeReadline:
         self.completer = previous_completer
         self.delims = previous_delims
         self.calls: list[tuple[str, Any]] = []
-        self.fail_on_set = False
+        self.fail_on: str | None = None
 
     def get_completer(self) -> Any:
         return self.completer
 
     def set_completer(self, completer: Any) -> None:
         self.calls.append(("set_completer", completer))
-        if self.fail_on_set:
+        if self.fail_on == "set_completer":
             raise RuntimeError("cannot set completer")
         self.completer = completer
 
@@ -70,10 +70,29 @@ class FakeReadline:
 
     def set_completer_delims(self, delims: str) -> None:
         self.calls.append(("set_completer_delims", delims))
+        if self.fail_on == "set_completer_delims":
+            raise RuntimeError("cannot set delims")
         self.delims = delims
 
     def parse_and_bind(self, binding: str) -> None:
         self.calls.append(("parse_and_bind", binding))
+        if self.fail_on == "parse_and_bind":
+            raise RuntimeError("cannot bind")
+
+    def complete_from_line(self, line: str) -> list[str]:
+        """Simulate Python readline: pass only the word after the last delimiter."""
+
+        index = max((line.rfind(delim) for delim in self.delims), default=-1) + 1
+        word = line[index:]
+        matches: list[str] = []
+        state = 0
+        while True:
+            item = self.completer(word, state)
+            if item is None:
+                break
+            matches.append(line[:index] + item)
+            state += 1
+        return matches
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -292,8 +311,16 @@ def test_readline_completion_configures_only_for_available_tty_and_restores(tmp_
     assert handle.active is True
     assert callable(fake.completer)
     assert ("set_completer", "old") in fake.calls or fake.completer != "old"
-    assert fake.delims == " \t\n"
+    assert fake.delims == "\t\n"
     assert ("parse_and_bind", "tab: complete") in fake.calls
+    assert fake.complete_from_line("/model im") == ["/model implementer"]
+    assert fake.complete_from_line("/model ") == [
+        "/model planner",
+        "/model implementer",
+        "/model verifier",
+    ]
+    assert fake.complete_from_line("/help ta") == ["/help /task"]
+    assert fake.complete_from_line("/task Fix src/app") == ["/task Fix src/app.py"]
 
     calls_before = len(fake.calls)
     handle.restore()
@@ -306,10 +333,21 @@ def test_readline_completion_configures_only_for_available_tty_and_restores(tmp_
 
 def test_readline_completion_failure_rolls_back_and_skips(tmp_path: Path) -> None:
     repository = _repo(tmp_path)
-    fake = FakeReadline(previous_completer="old")
-    fake.fail_on_set = True
-    assert configure_readline_completion(fake, stdin=TTYStream(True), workspace=repository) is None
-    assert fake.completer == "old"
+    for failing_stage, previous_completer in (
+        ("set_completer", "old"),
+        ("set_completer_delims", "old"),
+        ("parse_and_bind", "old"),
+        ("set_completer_delims", None),
+        ("parse_and_bind", None),
+    ):
+        fake = FakeReadline(
+            previous_completer=previous_completer,
+            previous_delims="old-delims",
+        )
+        fake.fail_on = failing_stage
+        assert configure_readline_completion(fake, stdin=TTYStream(True), workspace=repository) is None
+        assert fake.completer == previous_completer
+        assert fake.delims == "old-delims"
 
     class MissingCompleter:
         def get_completer(self) -> Any:
@@ -324,6 +362,7 @@ def test_complete_line_covers_slash_commands_arguments_and_files(tmp_path: Path)
     assert complete_line("/ta", workspace=repository) == ["/task"]
     assert complete_line("/help /st", workspace=repository) == ["/help /status"]
     assert complete_line("/help ta", workspace=repository) == ["/help /task"]
+    assert complete_line("/help /T", workspace=repository) == ["/help /task"]
     assert complete_line("/model im", workspace=repository) == ["/model implementer"]
     assert complete_line("/model ", workspace=repository) == [
         "/model planner",
