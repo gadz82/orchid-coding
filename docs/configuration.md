@@ -100,6 +100,7 @@ in `docs/decisions.md`.
 | `target` | object | — | The edit scope. |
 | `roles` | object | optional with preset | Planner, implementer and verifier agent bindings default from preset `v2`; explicit/partial bindings override per role; reviewer is optional. |
 | `review` | object | — | Independent reviewer cost policy (`mode`). |
+| `council` | object | absent (disabled) | Opt-in council topology: named pipeline, proposer/judge agents, invocation/fallback policy and budgets; see `docs/council.md`. |
 | `limits` | object | — | Per-run and per-task ceilings. |
 | `sandbox` | object | — | Docker policy. |
 | `quota` | object | — | Window limits and the downgrade/stop policy. |
@@ -152,6 +153,30 @@ creation/model calls. The quota matrix must contain every resolved primary and f
 quota validation runs against preset-resolved agents too. Binding a reviewer to the implementer's
 model fails at load with `reviewer_not_independent` (exit 2). The deterministic ask lane remains
 usable without a model selection.
+
+## `council`
+
+Council is optional and disabled unless a `coding.council` block with `enabled: true` is present.
+It binds a named top-level `pipelines.definitions` entry (map `propose` + deterministic
+`propose_one` + decision `judge`) to at least two unique proposer agents and one judge agent;
+models must be explicit, independent and present in `coding.quota.models` when configured. Budgets
+fit `coding.limits` and effective pipeline limits. The loader validates the contract, resolves
+roles and synthesizes `decision_models.council_judge` when omitted for framework validation only;
+runtime always injects the coding judge adapter. See `docs/council.md` for the full example, table
+of rules and adapters.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `enabled` | bool | `false` | Off unless the block opts in; disabled configs skip council validation. |
+| `pipeline` | string | required | Name under `pipelines.definitions` matching the locked contract. |
+| `proposers` | list[string] | required (>=2) | Unique agent names in top-level `agents:`; distinct normalized primary models. |
+| `judge` | string | required | Agent name distinct from every proposer; primary/fallback differ from all proposer models. |
+| `invocation` | `"decision"`, `"always"`, `"risky"` | `"decision"` | Used by the `council_invocation` decision point at task time. |
+| `on_failure` | `"single_implementer"`, `"pause"` | `"single_implementer"` | Safe fallback when council fails/no_valid. |
+| `max_concurrency` | int >=1 | `2` | Validated against effective pipeline `max_parallel` and map concurrency. |
+| `timeout_seconds` | float >0 finite | `180` | Validated against effective pipeline timeout when set. |
+| `max_calls` | int >=1 | `6` | Fits `coding.limits.max_llm_calls_per_task` and pipeline `max_llm_calls`. |
+| `max_tokens_per_task` | int >=1 | `80000` | Fits `coding.limits.max_tokens_per_task`. |
 
 ## `review`
 

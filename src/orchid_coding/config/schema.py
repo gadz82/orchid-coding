@@ -27,6 +27,7 @@ __all__ = [
     "CompatConfig",
     "ContextConfig",
     "ContextSharesConfig",
+    "CouncilConfig",
     "EventsConfig",
     "HostToolConfig",
     "InteractiveConfig",
@@ -226,6 +227,44 @@ class RagConfig(StrictModel):
         stripped = value.strip()
         if not stripped:
             raise ValueError("coding.rag.namespace must not be blank")
+        return stripped
+
+
+class CouncilConfig(StrictModel):
+    """Opt-in council deliberation over the framework pipeline runtime.
+
+    The block is disabled by default; when declared it must name a pipeline,
+    at least two unique proposer agents and one judge agent. Budgets and
+    concurrency are validated against ``coding.limits`` and the pipeline limits.
+    """
+
+    enabled: bool = False
+    pipeline: str = Field(min_length=1)
+    proposers: list[str] = Field(min_length=2)
+    judge: str = Field(min_length=1)
+    invocation: Literal["decision", "always", "risky"] = "decision"
+    on_failure: Literal["single_implementer", "pause"] = "single_implementer"
+    max_concurrency: int = Field(default=2, ge=1)
+    timeout_seconds: float = Field(default=180.0, gt=0.0, allow_inf_nan=False)
+    max_calls: int = Field(default=6, ge=1)
+    max_tokens_per_task: int = Field(default=80_000, ge=1)
+
+    @field_validator("pipeline", "judge")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("council pipeline/judge names must not be blank")
+        return value.strip()
+
+    @field_validator("proposers")
+    @classmethod
+    def _proposers_are_unique_non_blank(cls, value: list[str]) -> list[str]:
+        stripped = [item.strip() for item in value]
+        if any(not item for item in stripped):
+            raise ValueError("council.proposers entries must not be blank")
+        duplicates = sorted({name for name in stripped if stripped.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"council.proposers must be unique; repeated: {', '.join(duplicates)}")
         return stripped
 
 
@@ -520,6 +559,7 @@ class CodingConfig(StrictModel):
     target: TargetConfig = Field(default_factory=TargetConfig)
     roles: RolesConfig | None = None
     review: ReviewConfig = Field(default_factory=ReviewConfig)
+    council: CouncilConfig | None = None
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
@@ -540,6 +580,21 @@ class CodingConfig(StrictModel):
             raise ValueError(
                 "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _enabled_council_budgets_fit_limits(self) -> CodingConfig:
+        if self.council is not None and self.council.enabled:
+            if self.council.max_calls > self.limits.max_llm_calls_per_task:
+                raise ValueError(
+                    f"coding.council.max_calls={self.council.max_calls} exceeds "
+                    f"coding.limits.max_llm_calls_per_task={self.limits.max_llm_calls_per_task}"
+                )
+            if self.council.max_tokens_per_task > self.limits.max_tokens_per_task:
+                raise ValueError(
+                    f"coding.council.max_tokens_per_task={self.council.max_tokens_per_task} exceeds "
+                    f"coding.limits.max_tokens_per_task={self.limits.max_tokens_per_task}"
+                )
         return self
 
     @field_validator("mcp_servers")
