@@ -143,6 +143,175 @@ RECORDED_EDITS: dict[str, RecordedEdit] = {
         new_text=('OUT="${OUT:-./benchmark-app}"\nGO111MODULE=off go build -trimpath -o "$OUT" ./go/main.go\n'),
         rationale="Honour OUT and record a trimpath build.",
     ),
+    "task_006": RecordedEdit(
+        file="app.py",
+        symbol="format_total",
+        kind="function",
+        op="replace",
+        new_text=(
+            "def format_total(items: list[LineItem]) -> str:\n"
+            "    cents = total(items)\n"
+            '    return f"${cents // 100}.{cents % 100:02d}"\n'
+        ),
+        rationale="Render the total as dollars and cents.",
+    ),
+    "task_007": RecordedEdit(
+        file="inventory.py",
+        symbol="StockLedger.reserve",
+        kind="method",
+        op="replace",
+        new_text=(
+            "    def reserve(self, quantity: int) -> int:\n"
+            "        self.reserved = min(self.on_hand, self.reserved + quantity)\n"
+            "        return self.reserved\n"
+        ),
+        rationale="Cap the reservation at the stock on hand.",
+    ),
+    "task_008": RecordedEdit(
+        file="inventory.py",
+        symbol="StockLedger.release",
+        kind="method",
+        op="insert_before",
+        new_text=(
+            "    def commit(self, quantity: int) -> int:\n"
+            "        shipped = min(quantity, self.reserved)\n"
+            "        self.on_hand -= shipped\n"
+            "        self.reserved -= shipped\n"
+            "        return self.available()\n"
+            "\n"
+        ),
+        rationale="Add the commit operation before release.",
+    ),
+    "task_009": RecordedEdit(
+        file="inventory.py",
+        symbol="StockLedger.available",
+        kind="method",
+        op="insert_after",
+        new_text=("\n    def shortfall(self, target: int) -> int:\n        return max(0, target - self.available())\n"),
+        rationale="Add the shortfall helper after available.",
+    ),
+    "task_010": RecordedEdit(
+        file="inventory.py",
+        symbol="StockLedger",
+        kind="type",
+        op="insert_before",
+        new_text=("@dataclass(frozen=True)\nclass Requisition:\n    sku: str\n    quantity: int\n\n\n"),
+        rationale="Add the frozen requisition value before the ledger.",
+    ),
+    "task_011": RecordedEdit(
+        file="app.py",
+        symbol="",
+        kind="module",
+        op="append_module",
+        new_text=("def loyalty_points(items: list[LineItem]) -> int:\n    return total(items) // 100\n"),
+        rationale="Append the loyalty-points helper.",
+    ),
+    "task_012": RecordedEdit(
+        file="src/catalog.ts",
+        symbol="stockValue",
+        kind="function",
+        op="replace",
+        new_text=(
+            "function stockValue(items: Sku[]): number { "
+            "return Math.floor(items.reduce((sum, item) => sum + item.price * item.quantity, 0) * 1.1); }\n"
+        ),
+        rationale="Apply the service fee and floor the result.",
+    ),
+    "task_013": RecordedEdit(
+        file="src/catalog.ts",
+        symbol="capQuantity",
+        kind="function",
+        op="insert_before",
+        new_text=(
+            "function discountedValue(item: Sku, percent: number): number {\n"
+            "  return Math.floor(item.price * item.quantity * (100 - percent) / 100);\n"
+            "}\n"
+            "\n"
+        ),
+        rationale="Add the discounted-value helper before capQuantity.",
+    ),
+    "task_014": RecordedEdit(
+        file="src/catalog.ts",
+        symbol="Catalog",
+        kind="type",
+        op="insert_before",
+        new_text=(
+            "class InventoryReport {\n"
+            "  total: number;\n"
+            "\n"
+            "  constructor(total: number) {\n"
+            "    this.total = total;\n"
+            "  }\n"
+            "\n"
+            "  describe(): string {\n"
+            "    return `inventory:${this.total}`;\n"
+            "  }\n"
+            "}\n"
+            "\n"
+        ),
+        rationale="Add the inventory report before the catalog.",
+    ),
+    "task_015": RecordedEdit(
+        file="src/catalog.ts",
+        symbol="capQuantity",
+        kind="function",
+        op="replace",
+        new_text=(
+            "function capQuantity(item: Sku, limit: number): Sku { "
+            "const capped = Math.min(item.quantity, limit, 10); "
+            "return { ...item, quantity: capped }; }\n"
+        ),
+        rationale="Enforce both the caller limit and the hard cap.",
+    ),
+    "task_016": RecordedEdit(
+        file="src/format.ts",
+        symbol="",
+        kind="module",
+        op="append_module",
+        new_text=(
+            "\n"
+            "function parseCents(value: string): number {\n"
+            '  const normalized = value.replace("$", "");\n'
+            '  const [whole, fraction = "0"] = normalized.split(".");\n'
+            '  return Number(whole) * 100 + Number(fraction.padEnd(2, "0"));\n'
+            "}\n"
+        ),
+        rationale="Append the formatted-cents parser.",
+    ),
+    "task_017": RecordedEdit(
+        file="go/shipping.go",
+        symbol="ShippingFee",
+        kind="function",
+        op="replace",
+        new_text="func ShippingFee(units int) int { return min(units, 10) * 5 }\n",
+        rationale="Cap the chargeable units at ten.",
+    ),
+    "task_018": RecordedEdit(
+        file="go/shipping.go",
+        symbol="RateCard",
+        kind="type",
+        op="insert_before",
+        new_text=("type DiscountRule struct {\n\tPercent int\n}\n\n"),
+        rationale="Add the discount rule before the rate card.",
+    ),
+    "task_019": RecordedEdit(
+        file="go/shipping.go",
+        symbol="",
+        kind="module",
+        op="append_module",
+        new_text=("\nfunc TotalWithShipping(items []Item) int {\n\treturn Total(items) + ShippingFee(len(items))\n}\n"),
+        rationale="Append the total-with-shipping helper.",
+    ),
+    "task_020": RecordedEdit(
+        file="scripts/package.sh",
+        symbol="GO111MODULE=off go build -o ./benchmark-package ./go/main.go",
+        kind="function",
+        op="replace",
+        new_text=(
+            'OUT="${OUT:-./benchmark-package}"\nGO111MODULE=off go build -ldflags="-s -w" -o "$OUT" ./go/main.go\n'
+        ),
+        rationale="Honour OUT and strip debug symbols in the package build.",
+    ),
 }
 
 

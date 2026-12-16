@@ -135,6 +135,18 @@ decision id; approving `proposed` or `conflicted` rows supersedes same-scope/ten
 router maps `facade_closed` to 503 on all coding endpoints; concurrent `close()` waits for the
 first. Full suite 1351 passed/1 skipped; Ruff clean (153 files).
 
+## v1 benchmark (P-126)
+
+The fixed suite under `tests/benchmark/` has 20 tasks (8 Python AST, 6 TypeScript tree-sitter/text,
+6 polyglot Go/shell) with a recorded implementer that must pass the real Docker gate 20/20 first
+attempt with 0 escaped edits. Reports add `profiles`/`backends` summaries and per-task
+`resolved_by`/`escaped_edits`; `--gate release|target` selects the calibrated profiles (70/98/0
+default and 85/98/0 target) and `--summary PATH` writes the Markdown publication summary. Model
+mode needs `ORCHID_BENCHMARK_MODEL` and never runs in tests/CI; CI test job installs
+`[dev,docker,treesitter]` and tree-sitter-eligible tasks must also pass through the visible text
+fallback. Docs: `docs/benchmark.md` and `tests/benchmark/README.md`. Evidence at P-126: 1357
+passed/1 skipped, Ruff clean (169 files).
+
 ## Repository flow
 
 Use `feat/<feature>` (or `fix/<feature>`) branches from an up-to-date `main`, one prompt/outcome per
