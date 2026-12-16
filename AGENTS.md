@@ -147,6 +147,18 @@ mode needs `ORCHID_BENCHMARK_MODEL` and never runs in tests/CI; CI test job inst
 fallback. Docs: `docs/benchmark.md` and `tests/benchmark/README.md`. Evidence at P-126: 1357
 passed/1 skipped, Ruff clean (169 files).
 
+## Live benchmark evidence and promotion calibration (P-127)
+
+Real-model benchmark evidence lives under `tests/benchmark/evidence/` and is validated by
+`tests/benchmark/test_evidence.py`; the deterministic recorded 20/20 gate remains the release
+gate. The promotion calibration set/runner lives under `tests/memory/calibration/` with evidence
+in `tests/memory/evidence/` and docs in `docs/memory-promotion.md`; the runner accepts a fake
+decision model in tests and an operator model via `ORCHID_PROMOTION_MODEL` (`python -m
+tests.memory.calibration`). Calibration measured 3/8 scope/disposition matches (0 FP, 3 FN), so
+defaults stay `auto_approve_confidence=0.8` and weights 0.30/0.25/0.20/0.15/0.10; gate mechanics
+unchanged. No provider/live model dependency in package runtime or tests. Full suite at P-127:
+1367 passed/1 skipped, Ruff clean (177 files).
+
 ## Repository flow
 
 Use `feat/<feature>` (or `fix/<feature>`) branches from an up-to-date `main`, one prompt/outcome per

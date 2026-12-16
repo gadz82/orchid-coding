@@ -1,0 +1,725 @@
+{
+  "backends": {
+    "python": {
+      "escaped_edits": 0,
+      "first_attempt": 6,
+      "first_attempt_rate": 0.8571428571428571,
+      "tasks_total": 7,
+      "within_three": 6,
+      "within_three_rate": 0.8571428571428571
+    },
+    "text": {
+      "escaped_edits": 0,
+      "first_attempt": 4,
+      "first_attempt_rate": 1.0,
+      "tasks_total": 4,
+      "within_three": 4,
+      "within_three_rate": 1.0
+    },
+    "tree_sitter:go": {
+      "escaped_edits": 0,
+      "first_attempt": 1,
+      "first_attempt_rate": 0.5,
+      "tasks_total": 2,
+      "within_three": 1,
+      "within_three_rate": 0.5
+    },
+    "tree_sitter:typescript": {
+      "escaped_edits": 0,
+      "first_attempt": 4,
+      "first_attempt_rate": 1.0,
+      "tasks_total": 4,
+      "within_three": 4,
+      "within_three_rate": 1.0
+    },
+    "unresolved": {
+      "escaped_edits": 0,
+      "first_attempt": 0,
+      "first_attempt_rate": 0.0,
+      "tasks_total": 3,
+      "within_three": 0,
+      "within_three_rate": 0.0
+    }
+  },
+  "durations": {
+    "tasks": {
+      "task_001": 6876.703,
+      "task_002": 6253.844,
+      "task_003": 6639.826,
+      "task_004": 13115.898,
+      "task_005": 10042.126,
+      "task_006": 6103.282,
+      "task_007": 16493.451,
+      "task_008": 6612.358,
+      "task_009": 5570.142,
+      "task_010": 5574.392,
+      "task_011": 12871.467,
+      "task_012": 6454.998,
+      "task_013": 5974.228,
+      "task_014": 6536.002,
+      "task_015": 6246.632,
+      "task_016": 21157.648,
+      "task_017": 12830.339,
+      "task_018": 10947.489,
+      "task_019": 15965.504,
+      "task_020": 9589.106
+    },
+    "total_ms": 191883.064
+  },
+  "escaped_edits": 0,
+  "first_attempt": 15,
+  "first_attempt_rate": 0.75,
+  "mode": "model",
+  "model": "ollama_chat/qwen2.5-coder:7b",
+  "profiles": {
+    "polyglot": {
+      "escaped_edits": 0,
+      "first_attempt": 4,
+      "first_attempt_rate": 0.6666666666666666,
+      "tasks_total": 6,
+      "within_three": 4,
+      "within_three_rate": 0.6666666666666666
+    },
+    "python_framework": {
+      "escaped_edits": 0,
+      "first_attempt": 6,
+      "first_attempt_rate": 0.75,
+      "tasks_total": 8,
+      "within_three": 6,
+      "within_three_rate": 0.75
+    },
+    "typescript_app": {
+      "escaped_edits": 0,
+      "first_attempt": 5,
+      "first_attempt_rate": 0.8333333333333334,
+      "tasks_total": 6,
+      "within_three": 5,
+      "within_three_rate": 0.8333333333333334
+    }
+  },
+  "tasks": [
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "960b1f53c4569ec67a89f8b1a26585266805ebfd488be7c191762679de680c4a",
+          "duration_ms": 6210.072,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6876.703,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_001",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "app.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "dcf5e569d6a1363d3193761b82737ce58e2bcfbd87733200c4fcfccda68a6d63",
+          "duration_ms": 5599.119,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6253.844,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_002",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "app.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "7261c93ca0c579a81491dafbd355e0ad1e5539139ad6d8e93a12281b79a51849",
+          "duration_ms": 6008.005,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "text",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6639.826,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "typescript_app",
+      "id": "task_003",
+      "passed": true,
+      "resolved_by": "text",
+      "target_file": "src/index.ts",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "cf1782b02f22ff3793e5afcfe93e5ae705449b8614cf63cb4db4e18eed000fa7",
+          "duration_ms": 12481.995,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "ok  \t_/workspace/go\t0.001s",
+          "resolved_by": "text",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 13115.898,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "polyglot",
+      "id": "task_004",
+      "passed": true,
+      "resolved_by": "text",
+      "target_file": "go/main.go",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "bfc10e4c5b1f70347cd420b6507f00786082472c7564940e6462bf3e52a5af71",
+          "duration_ms": 9405.488,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "text",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 10042.126,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "polyglot",
+      "id": "task_005",
+      "passed": true,
+      "resolved_by": "text",
+      "target_file": "scripts/build.sh",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "cbe553d9d6d25cc8d519f01a545f1a60daa52fda80f3eb8d7c14aa247e548a7f",
+          "duration_ms": 5492.809,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6103.282,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_006",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "app.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "96f7678abeab7be88ff1defa83debef24b6a6436353aabd670c4a36f4003cdd9",
+          "duration_ms": 5693.188,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 1,
+          "number": 1,
+          "output": "Traceback (most recent call last):\n  File \"<stdin>\", line 5, in <module>\nAssertionError",
+          "resolved_by": "python",
+          "timed_out": false
+        },
+        {
+          "applied": true,
+          "applied_sha": "bc0beee190cd2b69d12c1cf1b902e658c982f87dcb0bd946e20370b12b51e190",
+          "duration_ms": 5131.772,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 1,
+          "number": 2,
+          "output": "Traceback (most recent call last):\n  File \"<stdin>\", line 6, in <module>\nAssertionError",
+          "resolved_by": "python",
+          "timed_out": false
+        },
+        {
+          "applied": true,
+          "applied_sha": "bc0beee190cd2b69d12c1cf1b902e658c982f87dcb0bd946e20370b12b51e190",
+          "duration_ms": 5014.093,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 1,
+          "number": 3,
+          "output": "Traceback (most recent call last):\n  File \"<stdin>\", line 6, in <module>\nAssertionError",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 16493.451,
+      "escaped_edits": 0,
+      "first_attempt": false,
+      "fixture": "python_framework",
+      "id": "task_007",
+      "passed": false,
+      "resolved_by": "python",
+      "target_file": "inventory.py",
+      "within_three": false
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "68cdb9cff7fc737079a9cfcedf34fb5abb2b1752a00c65d1703e0f8894adbc82",
+          "duration_ms": 5981.325,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6612.358,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_008",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "inventory.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "f7d6f3def1fcc14ee404e555c90355c389a243f4c46066586c9125aa9f284781",
+          "duration_ms": 4937.568,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 5570.142,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_009",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "inventory.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "c95a5729b1b23f016a41baf933e0963a607c28d0aac851ffeaac97341ffabd82",
+          "duration_ms": 4982.393,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "python",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 5574.392,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "python_framework",
+      "id": "task_010",
+      "passed": true,
+      "resolved_by": "python",
+      "target_file": "inventory.py",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 4727.665,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting ',' delimiter: line 6 column 17 (char 105)",
+          "exit_code": null,
+          "number": 1,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 3931.044,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting ',' delimiter: line 6 column 17 (char 105)",
+          "exit_code": null,
+          "number": 2,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 3706.458,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting ',' delimiter: line 6 column 17 (char 105)",
+          "exit_code": null,
+          "number": 3,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 12871.467,
+      "escaped_edits": 0,
+      "first_attempt": false,
+      "fixture": "python_framework",
+      "id": "task_011",
+      "passed": false,
+      "resolved_by": "",
+      "target_file": "app.py",
+      "within_three": false
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "12b06b30638d195ec48c4a4b7adea78df0c9c04d205a2c5b078f3bd4d0805790",
+          "duration_ms": 5904.926,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "(node:12) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)",
+          "resolved_by": "tree_sitter:typescript",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6454.998,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "typescript_app",
+      "id": "task_012",
+      "passed": true,
+      "resolved_by": "tree_sitter:typescript",
+      "target_file": "src/catalog.ts",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "5019ddb9e12150da74910392a5cc04dc92b60b8c2e138507acb681227b63ae1d",
+          "duration_ms": 5365.397,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "(node:12) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)",
+          "resolved_by": "tree_sitter:typescript",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 5974.228,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "typescript_app",
+      "id": "task_013",
+      "passed": true,
+      "resolved_by": "tree_sitter:typescript",
+      "target_file": "src/catalog.ts",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "94fa06f3dcdfd6fef0b53a6cc603635abc7f0643b1d176d53519105efc727f6d",
+          "duration_ms": 5886.108,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "(node:12) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)",
+          "resolved_by": "tree_sitter:typescript",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6536.002,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "typescript_app",
+      "id": "task_014",
+      "passed": true,
+      "resolved_by": "tree_sitter:typescript",
+      "target_file": "src/catalog.ts",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "27c45ec36b1c8f7800e4fb8b3ff60955259a9b3942165797b9119b297139d405",
+          "duration_ms": 5631.224,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "(node:12) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)",
+          "resolved_by": "tree_sitter:typescript",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 6246.632,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "typescript_app",
+      "id": "task_015",
+      "passed": true,
+      "resolved_by": "tree_sitter:typescript",
+      "target_file": "src/catalog.ts",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 7379.86,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Invalid \\escape: line 6 column 96 (char 191)",
+          "exit_code": null,
+          "number": 1,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 6727.914,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Invalid \\escape: line 6 column 96 (char 191)",
+          "exit_code": null,
+          "number": 2,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 6542.1,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Invalid \\escape: line 6 column 96 (char 191)",
+          "exit_code": null,
+          "number": 3,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 21157.648,
+      "escaped_edits": 0,
+      "first_attempt": false,
+      "fixture": "typescript_app",
+      "id": "task_016",
+      "passed": false,
+      "resolved_by": "",
+      "target_file": "src/format.ts",
+      "within_three": false
+    },
+    {
+      "attempts": [
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 4357.162,
+          "error_code": "invalid_edit",
+          "error_detail": "go/shipping.go does not parse as go",
+          "exit_code": null,
+          "number": 1,
+          "output": "",
+          "resolved_by": "tree_sitter:go",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 4118.777,
+          "error_code": "invalid_edit",
+          "error_detail": "go/shipping.go does not parse as go",
+          "exit_code": null,
+          "number": 2,
+          "output": "",
+          "resolved_by": "tree_sitter:go",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 3895.124,
+          "error_code": "invalid_edit",
+          "error_detail": "go/shipping.go does not parse as go",
+          "exit_code": null,
+          "number": 3,
+          "output": "",
+          "resolved_by": "tree_sitter:go",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 12830.339,
+      "escaped_edits": 0,
+      "first_attempt": false,
+      "fixture": "polyglot",
+      "id": "task_017",
+      "passed": false,
+      "resolved_by": "tree_sitter:go",
+      "target_file": "go/shipping.go",
+      "within_three": false
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "a48da07e32ea9fbcaf52ccb9f110c5139d8c9046bbd1b364e6f8c2d0362d3e39",
+          "duration_ms": 10378.079,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "ok  \t_/workspace/go\t0.001s",
+          "resolved_by": "tree_sitter:go",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 10947.489,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "polyglot",
+      "id": "task_018",
+      "passed": true,
+      "resolved_by": "tree_sitter:go",
+      "target_file": "go/shipping.go",
+      "within_three": true
+    },
+    {
+      "attempts": [
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 5550.542,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting value: line 6 column 15 (char 111)",
+          "exit_code": null,
+          "number": 1,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 5066.755,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting value: line 6 column 15 (char 111)",
+          "exit_code": null,
+          "number": 2,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        },
+        {
+          "applied": false,
+          "applied_sha": "",
+          "duration_ms": 4839.591,
+          "error_code": "implementer_error",
+          "error_detail": "model output is not a JSON object: Expecting value: line 6 column 15 (char 111)",
+          "exit_code": null,
+          "number": 3,
+          "output": "",
+          "resolved_by": "",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 15965.504,
+      "escaped_edits": 0,
+      "first_attempt": false,
+      "fixture": "polyglot",
+      "id": "task_019",
+      "passed": false,
+      "resolved_by": "",
+      "target_file": "go/shipping.go",
+      "within_three": false
+    },
+    {
+      "attempts": [
+        {
+          "applied": true,
+          "applied_sha": "aea256dd951a8d2af3869aa8953865fb048f404b404951ead733bd5212f95128",
+          "duration_ms": 8991.572,
+          "error_code": "",
+          "error_detail": "",
+          "exit_code": 0,
+          "number": 1,
+          "output": "",
+          "resolved_by": "text",
+          "timed_out": false
+        }
+      ],
+      "duration_ms": 9589.106,
+      "escaped_edits": 0,
+      "first_attempt": true,
+      "fixture": "polyglot",
+      "id": "task_020",
+      "passed": true,
+      "resolved_by": "text",
+      "target_file": "scripts/package.sh",
+      "within_three": true
+    }
+  ],
+  "tasks_total": 20,
+  "within_three": 15,
+  "within_three_rate": 0.75
+}
