@@ -36,6 +36,21 @@ from typing import Any, ClassVar, Literal, Protocol
 
 from ..store.base import CodingDecision, CodingHeartbeat, CodingRun, CodingTask, OrchidCodingStore
 from ..workspace.workspace import OrchidWorkspace
+from .events import (
+    DEFAULT_EVENT_RETENTION,
+    RUN_ABORTED,
+    RUN_CANCELLED,
+    RUN_COMPLETED,
+    RUN_DEADLINE,
+    RUN_ERROR,
+    RUN_FAILED,
+    RUN_PARTIAL,
+    RUN_PAUSED,
+    RUN_RESUMED,
+    RUN_STARTED,
+    RunEventRecorder,
+    run_event_payload,
+)
 from .scheduler import Scheduler, SchedulerError
 from .task import CodingTaskSpec, RunTask, TaskOutcome, TaskStateError
 
@@ -79,6 +94,13 @@ _RUN_OUTCOME_POINT = "run_outcome"
 _RUN_OUTCOME_PROVIDER = "(session)"
 _MAX_STORED_DIFF_CHARS = 200_000
 _TRUNCATED_DIFF_MARKER = "\n... [diff truncated] ...\n"
+_LIFECYCLE_EVENT_TYPES: dict[str, str] = {
+    "completed": RUN_COMPLETED,
+    "partial": RUN_PARTIAL,
+    "failed": RUN_FAILED,
+    "paused": RUN_PAUSED,
+    "aborted": RUN_ABORTED,
+}
 
 
 class FeedbackNotActiveError(RuntimeError):
@@ -374,6 +396,9 @@ class OrchidCodingRun:
         live_feedback: bool = False,
         feedback_poll_seconds: float = 0.1,
         heartbeat_interval_seconds: float = 10.0,
+        recorder: Any | None = None,
+        event_recorder: Any | None = None,
+        event_retention_limit: int = DEFAULT_EVENT_RETENTION,
     ) -> None:
         if not run_id or not run_id.strip():
             raise RunStateError("run_id must be non-empty")
@@ -398,6 +423,12 @@ class OrchidCodingRun:
         self._live_feedback = live_feedback
         self._feedback_poll_seconds = feedback_poll_seconds
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        chosen_recorder = event_recorder if event_recorder is not None else recorder
+        self._events = (
+            chosen_recorder
+            if chosen_recorder is not None
+            else RunEventRecorder(store, retention_limit=event_retention_limit, clock=self._clock)
+        )
         self._scheduler = Scheduler(max_tasks=max_tasks)
         self._cancellation = CancellationToken()
         self._workspace_handle: OrchidWorkspace | None = None
@@ -420,6 +451,12 @@ class OrchidCodingRun:
     @property
     def cancellation(self) -> CancellationToken:
         return self._cancellation
+
+    async def _emit_event(self, event_type: str, payload: Mapping[str, Any] | None = None) -> None:
+        try:
+            await self._events.emit(self._run_id, event_type, payload)
+        except Exception:  # noqa: BLE001 - observability never changes the run outcome
+            return
 
     async def start(self, *, tasks: Sequence[CodingTaskSpec] | None = None) -> CodingRunResult:
         """Create the workspace, plan, persist every task, then execute.
@@ -452,6 +489,7 @@ class OrchidCodingRun:
                 started_at=_iso(started),
             )
             persisted = await self._store.create_run(run)
+            await self._emit_event(RUN_STARTED, run_event_payload("running"))
             self._active = True
             self._start_live_channel()
             context = self._context(workspace, deadline_at=started + self._deadline)
@@ -477,7 +515,17 @@ class OrchidCodingRun:
                 workspace,
                 approval_id=exc.approval_id,
             )
-        except (RunCancelled, DeadlineExceeded) as exc:
+        except RunCancelled as exc:
+            return await self._planning_outcome(
+                "aborted",
+                str(exc),
+                persisted,
+                workspace,
+                cleanup=True,
+                event_type=RUN_CANCELLED,
+            )
+        except DeadlineExceeded as exc:
+            await self._emit_event(RUN_DEADLINE, run_event_payload("aborted", detail=str(exc)))
             return await self._planning_outcome("aborted", str(exc), persisted, workspace, cleanup=True)
         except Exception as exc:
             await self._abandon_start(persisted, workspace, exc)
@@ -497,6 +545,7 @@ class OrchidCodingRun:
         *,
         approval_id: str | None = None,
         cleanup: bool = False,
+        event_type: str | None = None,
     ) -> CodingRunResult:
         self._active = False
         await self._stop_live_channel()
@@ -522,7 +571,7 @@ class OrchidCodingRun:
             status = "failed"
             detail = _join_detail("planning interrupted; plan incomplete", detail)
         state = _StoredRunState(detail=detail, approval_id=approval_id if status == "paused" else None)
-        state = await self._persist_outcome(status, state, tasks, self._now())
+        state = await self._persist_outcome(status, state, tasks, self._now(), event_type=event_type)
         budget, budget_error = await self._budget_snapshot()
         state = replace(state, detail=_join_detail(state.detail, budget_error))
         return self._result(status, tasks, state, budget, run)
@@ -583,6 +632,7 @@ class OrchidCodingRun:
         tasks = await self._clear_run_state(tasks, stored, at=now)
         await self._prime_feedback_baseline()
         run = await self._store.update_run(self._run_id, at=_iso(now), status="running", finished_at=None)
+        await self._emit_event(RUN_RESUMED, run_event_payload("running"))
         context = self._context(handle, deadline_at=now + self._deadline)
         self._active = True
         self._start_live_channel()
@@ -821,7 +871,7 @@ class OrchidCodingRun:
         snapshot, snapshot_error = await self._snapshot(handle)
         detail = _join_detail(detail, snapshot_error)
         state = self._state_from_snapshot(snapshot, updated, detail=detail)
-        await self._persist_outcome("aborted", state, updated, now)
+        await self._persist_outcome("aborted", state, updated, now, event_type=RUN_CANCELLED)
 
     async def status(self) -> CodingRunResult:
         """Read the durable state without creating a workspace or calling the executor.
@@ -1083,8 +1133,13 @@ class OrchidCodingRun:
             detail = _join_detail(detail, snapshot_error)
             if stop in {"cancelled", "deadline"}:
                 approval_id = None
+            if stop == "deadline":
+                await self._emit_event(RUN_DEADLINE, run_event_payload("aborted", detail=detail))
             stored_state = self._state_from_snapshot(snapshot, final_tasks, detail=detail, approval_id=approval_id)
-            stored_state = await self._persist_outcome(status, stored_state, final_tasks, self._now())
+            event_type = RUN_CANCELLED if stop == "cancelled" else None
+            stored_state = await self._persist_outcome(
+                status, stored_state, final_tasks, self._now(), event_type=event_type
+            )
             budget, budget_error = await self._budget_snapshot()
             if budget_error is not None:
                 stored_state = replace(stored_state, detail=_join_detail(stored_state.detail, budget_error))
@@ -1106,7 +1161,7 @@ class OrchidCodingRun:
         snapshot, snapshot_error = await self._snapshot(self._workspace_handle)
         combined = _join_detail(detail, "run cancelled", snapshot_error)
         stored_state = self._state_from_snapshot(snapshot, final_tasks, detail=combined)
-        await self._persist_outcome("aborted", stored_state, final_tasks, self._now())
+        await self._persist_outcome("aborted", stored_state, final_tasks, self._now(), event_type=RUN_CANCELLED)
 
     async def _record_unexpected_failure(self, error: BaseException) -> None:
         try:
@@ -1172,6 +1227,8 @@ class OrchidCodingRun:
         state: _StoredRunState,
         tasks: Sequence[RunTask],
         at: datetime,
+        *,
+        event_type: str | None = None,
     ) -> _StoredRunState:
         stamp = _iso(at)
         if status in {"aborted", "failed", "partial"}:
@@ -1204,6 +1261,18 @@ class OrchidCodingRun:
         if state.head_sha is not None:
             changes["head_sha"] = state.head_sha
         await self._store.update_run(self._run_id, at=stamp, **changes)
+        if status == "failed":
+            await self._emit_event(RUN_ERROR, run_event_payload("failed", detail=state.detail))
+        chosen_event = event_type or _LIFECYCLE_EVENT_TYPES.get(status)
+        if chosen_event is not None:
+            await self._emit_event(
+                chosen_event,
+                run_event_payload(
+                    status,
+                    detail=state.detail,
+                    approval_id=state.approval_id if status == "paused" else None,
+                ),
+            )
         return state
 
     async def _record_outcome_decision(self, status: RunOutcome, state: _StoredRunState, at: datetime) -> None:

@@ -13,6 +13,7 @@ and fallback model against those keys.
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -26,6 +27,7 @@ __all__ = [
     "CompatConfig",
     "ContextConfig",
     "ContextSharesConfig",
+    "EventsConfig",
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
@@ -391,6 +393,20 @@ class ContextConfig(StrictModel):
     shares: ContextSharesConfig = Field(default_factory=ContextSharesConfig)
 
 
+class EventsConfig(StrictModel):
+    """Bounded durable run-event retention and SSE heartbeat configuration."""
+
+    retention_events: int = Field(default=5000, ge=1, le=100_000)
+    heartbeat_seconds: float = Field(default=15.0, gt=0)
+
+    @field_validator("heartbeat_seconds")
+    @classmethod
+    def _heartbeat_is_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("events.heartbeat_seconds must be a finite positive number")
+        return value
+
+
 class StoreConfig(StrictModel):
     """The coding database is separate from every chat/event database."""
 
@@ -508,6 +524,7 @@ class CodingConfig(StrictModel):
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)

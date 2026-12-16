@@ -76,6 +76,7 @@ repository/user discovery and wins over the environment.
 | `sandbox` | object | — | Docker policy. |
 | `quota` | object | — | Window limits and the downgrade/stop policy. |
 | `context` | object | — | Token budget and segment shares. |
+| `events` | object | — | Durable run-event retention and heartbeat settings. |
 | `store` | object | — | The coding database path. |
 | `runtime` | object | — | Cancellation and heartbeat preferences. |
 | `interactive` | object | — | REPL lane, confirmation and editor. |
@@ -204,6 +205,17 @@ matrix when the cost audit matters.
 
 The shares must sum to `1.0`. A symbol that does not fit is omitted and recorded in the context
 manifest instead of being silently truncated.
+
+## `events`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `retention_events` | int `1..100000` | `5000` | Per-run durable event row cap; appends prune oldest rows beyond the limit atomically. |
+| `heartbeat_seconds` | float `> 0` (finite) | `15.0` | Heartbeat/poll interval for event consumers. |
+
+The additive v005 migration creates `coding_run_events`; see [`docs/events.md`](events.md) for the
+event envelope, types, redaction, retention and cursor contract. Existing configs without the
+block validate unchanged.
 
 ## `store`
 

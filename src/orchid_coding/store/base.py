@@ -26,6 +26,7 @@ __all__ = [
     "CodingJobBinding",
     "CodingMemory",
     "CodingRun",
+    "CodingRunEvent",
     "CodingSession",
     "CodingSkillActivation",
     "CodingSymbolCache",
@@ -49,6 +50,29 @@ class StoreConflictError(RuntimeError):
     """
 
     code = "store_conflict"
+
+
+@dataclass(frozen=True, slots=True)
+class CodingRunEvent:
+    """One durable, ordered, redacted run-progress event."""
+
+    run_id: str
+    seq: int
+    event_type: str
+    payload: Mapping[str, Any]
+    created_at: str
+
+    @property
+    def type(self) -> str:
+        """Alias matching the public event envelope field name."""
+
+        return self.event_type
+
+    @property
+    def timestamp(self) -> str:
+        """Alias matching the public event envelope field name."""
+
+        return self.created_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +346,34 @@ class OrchidCodingStore(ABC):
     @abstractmethod
     async def list_runs(self, *, status: str | None = None, limit: int | None = None) -> list[CodingRun]:
         """List runs newest first, optionally filtered by status."""
+
+    # ── Durable run events ────────────────────────────────────────────────
+
+    @abstractmethod
+    async def append_run_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        at: str,
+        retention_limit: int,
+    ) -> CodingRunEvent:
+        """Append one event with an atomic next sequence id and retention prune."""
+
+    @abstractmethod
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[CodingRunEvent]:
+        """List a run's events after ``after_seq`` in ascending sequence order."""
+
+    @abstractmethod
+    async def run_event_bounds(self, run_id: str) -> tuple[int, int, int]:
+        """Return ``(min_seq, max_seq, count)``; zeros when the run has no events."""
 
     # ── Tasks ─────────────────────────────────────────────────────────────
 

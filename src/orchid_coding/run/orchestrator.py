@@ -79,6 +79,24 @@ from ..memory.gates import MemoryGate
 from ..memory.service import MemoryPromotionService
 from ..quota.counting import CountingChatModel, extract_usage
 from ..quota.ledger import QuotaLedger, TaskCallCounter
+from ..run.events import (
+    DEFAULT_EVENT_RETENTION,
+    EDIT_APPLIED,
+    EDIT_FAILED,
+    EDIT_PROPOSED,
+    MAX_EVENT_STRING,
+    REVIEW_OUTCOME,
+    TASK_FINISHED,
+    TASK_STARTED,
+    VERIFICATION_RESULT,
+    VERIFICATION_STARTED,
+    RunEventRecorder,
+    clip_event_text,
+    edit_event_payload,
+    review_event_payload,
+    task_event_payload,
+    verification_event_payload,
+)
 from ..run.pause import ApprovalKind, CodingApprovalRequest, PauseManager
 from ..run.session import (
     CallCeilingReached,
@@ -228,6 +246,9 @@ class CodingOrchestrator:
         memory_evaluator: MemoryPromotionEvaluator | None = None,
         code_rag: Any | None = None,
         dispose_lock: asyncio.Lock | None = None,
+        recorder: Any | None = None,
+        event_recorder: Any | None = None,
+        event_retention_limit: int = DEFAULT_EVENT_RETENTION,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -238,6 +259,12 @@ class CodingOrchestrator:
         self._ledger = ledger
         self._limits = limits
         self._clock = clock or SystemClock()
+        chosen_recorder = event_recorder if event_recorder is not None else recorder
+        self._events = (
+            chosen_recorder
+            if chosen_recorder is not None
+            else RunEventRecorder(store, retention_limit=event_retention_limit, clock=self._clock)
+        )
         self._context_config = context_config or ContextConfig()
         self._target_config = target_config or TargetConfig()
         self._compat_config = compat_config or CompatConfig()
@@ -266,6 +293,45 @@ class CodingOrchestrator:
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
+
+    # ── Event emission ────────────────────────────────────────────────────
+
+    async def _emit_event(self, run_id: str, event_type: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._events.emit(run_id, event_type, payload)
+        except Exception:  # noqa: BLE001 - observability never changes the task outcome
+            return
+
+    async def _emit_edit_event(
+        self,
+        event_type: str,
+        task: RunTask,
+        edit: SymbolEdit,
+        *,
+        before_hash: str | None = None,
+        after_hash: str | None = None,
+        error_code: str | None = None,
+        error_detail: str | None = None,
+        resolved_by: str | None = None,
+        op: str | None = None,
+    ) -> None:
+        await self._emit_event(
+            task.run_id,
+            event_type,
+            edit_event_payload(
+                task.id,
+                edit.anchor.file,
+                op or edit.op,
+                symbol=edit.anchor.symbol,
+                kind=edit.anchor.kind,
+                rationale=edit.rationale or None,
+                detail=error_detail,
+                before_hash=before_hash,
+                after_hash=after_hash,
+                error_code=error_code,
+                resolved_by=resolved_by,
+            ),
+        )
 
     # ── Planning ──────────────────────────────────────────────────────────
 
@@ -357,6 +423,11 @@ class CodingOrchestrator:
                     attempt=attempt - 1,
                     reviews=reviews,
                 )
+            await self._emit_event(
+                task.run_id,
+                TASK_STARTED,
+                task_event_payload(task.id, task.sequence, attempt, status="started"),
+            )
             last_edits = ()
             assembled = task_context.assembler.assemble(
                 task=task,
@@ -411,6 +482,8 @@ class CodingOrchestrator:
                     failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                 else:
                     last_edits = edits
+                    for proposed_edit in edits:
+                        await self._emit_edit_event(EDIT_PROPOSED, task, proposed_edit)
                     last_memory_proposals = parsed.memory_proposals
                     context_failure: _Failure | None = None
                     try:
@@ -501,6 +574,17 @@ class CodingOrchestrator:
                                 context,
                                 last_memory_proposals,
                                 counter,
+                            )
+                            await self._emit_event(
+                                task.run_id,
+                                TASK_FINISHED,
+                                task_event_payload(
+                                    task.id,
+                                    task.sequence,
+                                    attempt,
+                                    status="committed",
+                                    verdict=verification.verdict,
+                                ),
                             )
                             return TaskOutcome.committed(
                                 verifier_verdict=verification.verdict,
@@ -696,6 +780,20 @@ class CodingOrchestrator:
         )
         if already or not proposal.changed:
             return None
+        await self._emit_event(
+            task.run_id,
+            EDIT_PROPOSED,
+            edit_event_payload(
+                task.id,
+                proposal.path,
+                "context_write",
+                symbol="",
+                kind="module",
+                rationale="approved managed-block context write",
+                before_hash=proposal.before_sha256,
+                after_hash=proposal.after_sha256,
+            ),
+        )
         approvals = await self._store.list_approvals(task.run_id)
         matching = []
         for approval in approvals:
@@ -827,6 +925,15 @@ class CodingOrchestrator:
             op="append_module",
             new_text=proposal.after,
             rationale="approved managed-block context write",
+        )
+        await self._emit_edit_event(
+            EDIT_APPLIED,
+            task,
+            synthetic,
+            before_hash=proposal.before_sha256,
+            after_hash=proposal.after_sha256,
+            resolved_by="context_write",
+            op="context_write",
         )
         return _AppliedEdit(
             edit=synthetic,
@@ -968,12 +1075,27 @@ class CodingOrchestrator:
             result = applier.apply(edit)
             if not result.ok:
                 detail = f"{result.error_code or 'invalid_edit'}: {result.error_detail or 'edit rejected'}"
+                await self._emit_edit_event(
+                    EDIT_FAILED,
+                    task,
+                    edit,
+                    error_code=result.error_code or "invalid_edit",
+                    error_detail=detail,
+                )
                 return _Failure("invalid_edit", detail)
             try:
                 after_text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 after_text = ""
             await self._record_edit(task, edit, result)
+            await self._emit_edit_event(
+                EDIT_APPLIED,
+                task,
+                edit,
+                before_hash=result.before_sha or None,
+                after_hash=result.after_sha or None,
+                resolved_by=result.resolved_by or None,
+            )
             applied.append(
                 _AppliedEdit(
                     edit=edit,
@@ -1017,6 +1139,11 @@ class CodingOrchestrator:
         except (PauseRequested, RunCancelled, DeadlineExceeded):
             raise
         except ReviewParseError as exc:
+            await self._emit_event(
+                task.run_id,
+                REVIEW_OUTCOME,
+                review_event_payload(task.id, attempt, "error", reviewer.model, rationale=str(exc)),
+            )
             reviews.append(
                 {
                     "attempt": attempt,
@@ -1028,6 +1155,17 @@ class CodingOrchestrator:
             )
             return _Failure("review_invalid", f"{exc.code}: {exc}")
         except Exception as exc:  # noqa: BLE001 - a reviewer transport failure is a retryable class
+            await self._emit_event(
+                task.run_id,
+                REVIEW_OUTCOME,
+                review_event_payload(
+                    task.id,
+                    attempt,
+                    "error",
+                    reviewer.model,
+                    rationale=f"{type(exc).__name__}: {exc}",
+                ),
+            )
             reviews.append(
                 {
                     "attempt": attempt,
@@ -1038,6 +1176,17 @@ class CodingOrchestrator:
                 }
             )
             return _Failure("review_error", f"{type(exc).__name__}: {exc}")
+        await self._emit_event(
+            task.run_id,
+            REVIEW_OUTCOME,
+            review_event_payload(
+                task.id,
+                attempt,
+                decision.decision,
+                reviewer.model,
+                rationale=_clip(decision.rationale, _SUMMARY_CHARS),
+            ),
+        )
         await self._record_rule(
             task,
             "review",
@@ -1097,9 +1246,19 @@ class CodingOrchestrator:
                     tool_rounds,
                 )
             tool_rounds += 1
+            await self._emit_event(
+                task.run_id,
+                VERIFICATION_STARTED,
+                verification_event_payload(task.id, command, argv=argv),
+            )
             try:
                 result = await self._sandbox.execute(argv, timeout=self._command_timeout)
             except SandboxCommandNotAllowedError as exc:
+                await self._emit_event(
+                    task.run_id,
+                    VERIFICATION_RESULT,
+                    verification_event_payload(task.id, command, argv=argv, error=str(exc)),
+                )
                 return (
                     _Verification(
                         "fail",
@@ -1109,6 +1268,16 @@ class CodingOrchestrator:
                     tool_rounds,
                 )
             except SandboxError as exc:
+                await self._emit_event(
+                    task.run_id,
+                    VERIFICATION_RESULT,
+                    verification_event_payload(
+                        task.id,
+                        command,
+                        argv=argv,
+                        error=f"{type(exc).__name__}: {exc}",
+                    ),
+                )
                 return (
                     _Verification(
                         "fail",
@@ -1117,6 +1286,19 @@ class CodingOrchestrator:
                     ),
                     tool_rounds,
                 )
+            await self._emit_event(
+                task.run_id,
+                VERIFICATION_RESULT,
+                verification_event_payload(
+                    task.id,
+                    command,
+                    argv=argv,
+                    exit_code=result.exit_code,
+                    duration_ms=result.duration_ms,
+                    timed_out=result.timed_out,
+                    output_excerpt=_event_output_excerpt(result.stdout, result.stderr),
+                ),
+            )
             runs.append(_run_payload(command, argv, result))
             if result.timed_out:
                 return (
@@ -1199,6 +1381,18 @@ class CodingOrchestrator:
                         effective_detail = f"{detail}; a remembered approval covers this class"
                     else:
                         effective_detail = f"{detail}; no approval id was returned"
+        await self._emit_event(
+            task.run_id,
+            TASK_FINISHED,
+            task_event_payload(
+                task.id,
+                task.sequence,
+                attempt,
+                status="paused",
+                verdict=verdict,
+                detail=effective_detail,
+            ),
+        )
         return TaskOutcome.paused(
             approval_id=approval_id,
             detail=effective_detail,
@@ -1614,6 +1808,11 @@ def _pause_point(error: PauseRequested) -> str:
     if error.approval_id is not None:
         return "pause_required"
     return "quota_exhausted"
+
+
+def _event_output_excerpt(stdout: str, stderr: str) -> str:
+    parts = [part for part in (stdout, stderr) if part]
+    return clip_event_text("\n".join(parts), MAX_EVENT_STRING)
 
 
 def _clip(text: str, limit: int) -> str:

@@ -54,6 +54,12 @@ from .quota.ledger import QuotaLedger
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
 from .report import ReportBuilder, RunReport
+from .run.events import (
+    RUN_FAILED,
+    RUN_QUEUED,
+    RunEventRecorder,
+    run_event_payload,
+)
 from .run.orchestrator import CodingOrchestrator
 from .run.pause import (
     CodingApprovalDecision,
@@ -323,6 +329,8 @@ class OrchidCodingAgent:
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
         memory_evaluator: MemoryPromotionEvaluator | None = None,
+        event_notifier: Any | None = None,
+        event_recorder: Any | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -331,6 +339,16 @@ class OrchidCodingAgent:
         self._sandbox = sandbox
         self._signal_emitter = signal_emitter
         self._clock = clock or SystemClock()
+        self._event_recorder = (
+            event_recorder
+            if event_recorder is not None
+            else RunEventRecorder(
+                self._store,
+                retention_limit=config.events.retention_events,
+                notifier=event_notifier,
+                clock=self._clock,
+            )
+        )
         self._quota_policy = quota_policy
         self._ledger: QuotaLedger | None = quota_policy.ledger(self._store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
@@ -355,6 +373,8 @@ class OrchidCodingAgent:
             self._store,
             clock=self._clock,
             resumer_factory=self._resumer_for,
+            recorder=self._event_recorder,
+            event_retention_limit=config.events.retention_events,
         )
 
     # ── Construction ──────────────────────────────────────────────────────
@@ -374,6 +394,8 @@ class OrchidCodingAgent:
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
         memory_evaluator: MemoryPromotionEvaluator | None = None,
+        event_notifier: Any | None = None,
+        event_recorder: Any | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -428,6 +450,8 @@ class OrchidCodingAgent:
             vector_writer=vector_writer,
             code_rag=code_rag,
             memory_evaluator=memory_evaluator,
+            event_notifier=event_notifier,
+            event_recorder=event_recorder,
         )
 
     @property
@@ -548,6 +572,12 @@ class OrchidCodingAgent:
         task.add_done_callback(lambda _task, rid=run_id: self._live_sessions.discard(rid))
         return run_id, task
 
+    async def _emit_run_event(self, run_id: str, event_type: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._event_recorder.emit(run_id, event_type, payload)
+        except Exception:  # noqa: BLE001 - observability never changes the facade operation
+            return
+
     async def record_submission_failure(
         self,
         run_id: str,
@@ -593,6 +623,7 @@ class OrchidCodingAgent:
                 created_at=now,
             )
         )
+        await self._emit_run_event(run_id, RUN_FAILED, run_event_payload("failed", detail=detail))
 
     async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""
@@ -626,6 +657,7 @@ class OrchidCodingAgent:
             await self._signal_emitter.emit(envelope)
         except Exception as exc:
             raise _facade_error(exc) from exc
+        await self._emit_run_event(run_id, RUN_QUEUED, run_event_payload("queued"))
         return run_id
 
     # ── Reads and human decisions ─────────────────────────────────────────
@@ -1247,6 +1279,8 @@ class OrchidCodingAgent:
             config_hash=config_hash,
             tenant_key=tenant_key,
             live_feedback=live_feedback,
+            recorder=self._event_recorder,
+            event_retention_limit=self._config.events.retention_events,
         )
 
     def _build_orchestrator(
@@ -1286,6 +1320,8 @@ class OrchidCodingAgent:
             code_rag=code_rag,
             dispose_lock=dispose_lock,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
+            recorder=self._event_recorder,
+            event_retention_limit=self._config.events.retention_events,
         )
 
     def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:

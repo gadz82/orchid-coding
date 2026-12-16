@@ -24,6 +24,7 @@ from .base import (
     CodingJobBinding,
     CodingMemory,
     CodingRun,
+    CodingRunEvent,
     CodingSession,
     CodingSkillActivation,
     CodingSymbolCache,
@@ -63,6 +64,35 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def list_runs(self, *, status: str | None = None, limit: int | None = None) -> list[CodingRun]:
         return await self._inner.list_runs(status=status, limit=limit)
+
+    async def append_run_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        at: str,
+        retention_limit: int,
+    ) -> CodingRunEvent:
+        return await self._inner.append_run_event(
+            run_id,
+            redact_value(event_type),
+            redact_value(payload),
+            at=at,
+            retention_limit=retention_limit,
+        )
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[CodingRunEvent]:
+        return await self._inner.list_run_events(run_id, after_seq=after_seq, limit=limit)
+
+    async def run_event_bounds(self, run_id: str) -> tuple[int, int, int]:
+        return await self._inner.run_event_bounds(run_id)
 
     async def create_run(self, run: CodingRun) -> CodingRun:
         return await self._inner.create_run(replace(run, goal=redact_value(run.goal)))

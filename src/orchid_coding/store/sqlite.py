@@ -27,6 +27,7 @@ from .base import (
     CodingJobBinding,
     CodingMemory,
     CodingRun,
+    CodingRunEvent,
     CodingSession,
     CodingSkillActivation,
     CodingSymbolCache,
@@ -144,6 +145,19 @@ def _run_from_row(row: Any) -> CodingRun:
         finished_at=row["finished_at"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _run_event_from_row(row: Any) -> CodingRunEvent:
+    payload = _load_json(row["payload"], {})
+    if not isinstance(payload, Mapping):
+        payload = {"value": payload}
+    return CodingRunEvent(
+        run_id=row["run_id"],
+        seq=int(row["seq"]),
+        event_type=row["event_type"],
+        payload=dict(payload),
+        created_at=row["created_at"],
     )
 
 
@@ -341,6 +355,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         self._path = Path(path).expanduser()
         self._connection: aiosqlite.Connection | None = None
         self._open_lock = asyncio.Lock()
+        self._event_lock = asyncio.Lock()
 
     @property
     def path(self) -> Path:
@@ -548,6 +563,110 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             sql += " LIMIT ?"
             parameters.append(limit)
         return [_run_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    # ── Durable run events ────────────────────────────────────────────────
+
+    async def append_run_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        at: str,
+        retention_limit: int,
+    ) -> CodingRunEvent:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be non-empty")
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError("event_type must be non-empty")
+        if not isinstance(payload, Mapping):
+            raise TypeError("event payload must be a mapping")
+        if not isinstance(retention_limit, int) or isinstance(retention_limit, bool) or retention_limit < 1:
+            raise ValueError("retention_limit must be a positive integer")
+        connection = self._conn()
+        payload_text = _dump_json(dict(payload))
+        stored_payload = _load_json(payload_text, {})
+        if not isinstance(stored_payload, Mapping):
+            stored_payload = {"value": stored_payload}
+        async with self._event_lock:
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (
+                    await connection.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM coding_run_events WHERE run_id = ?",
+                        (run_id,),
+                    )
+                ).fetchone()
+                seq = int(row["max_seq"]) + 1
+                await connection.execute(
+                    """
+                    INSERT INTO coding_run_events (run_id, seq, event_type, payload, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (run_id, seq, event_type, payload_text, at),
+                )
+                count_row = await (
+                    await connection.execute(
+                        "SELECT COUNT(*) AS count FROM coding_run_events WHERE run_id = ?",
+                        (run_id,),
+                    )
+                ).fetchone()
+                excess = int(count_row["count"]) - retention_limit
+                if excess > 0:
+                    await connection.execute(
+                        """
+                        DELETE FROM coding_run_events
+                        WHERE run_id = ? AND seq IN (
+                            SELECT seq FROM coding_run_events
+                            WHERE run_id = ?
+                            ORDER BY seq ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (run_id, run_id, excess),
+                    )
+                await connection.commit()
+            except Exception:
+                await connection.rollback()
+                raise
+        return CodingRunEvent(
+            run_id=run_id,
+            seq=seq,
+            event_type=event_type,
+            payload=dict(stored_payload),
+            created_at=at,
+        )
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[CodingRunEvent]:
+        if not isinstance(after_seq, int) or isinstance(after_seq, bool) or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise ValueError("limit must be positive")
+        sql = "SELECT * FROM coding_run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC"
+        parameters: list[Any] = [run_id, after_seq]
+        if limit is not None:
+            sql += " LIMIT ?"
+            parameters.append(limit)
+        return [_run_event_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    async def run_event_bounds(self, run_id: str) -> tuple[int, int, int]:
+        row = await self._fetchone(
+            """
+            SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS count
+            FROM coding_run_events WHERE run_id = ?
+            """,
+            (run_id,),
+        )
+        count = int(row["count"] or 0)
+        if count == 0:
+            return (0, 0, 0)
+        return (int(row["min_seq"]), int(row["max_seq"]), count)
 
     # ── Tasks ─────────────────────────────────────────────────────────────
 

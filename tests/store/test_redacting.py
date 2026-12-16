@@ -157,6 +157,46 @@ def test_wrapping_is_idempotent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_redacting_store_redacts_run_event_type_and_payload_before_persistence(tmp_path: Path) -> None:
+    raw = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await raw.open()
+    store = RedactingCodingStore(raw)
+    try:
+        event = await store.append_run_event(
+            RUN_ID,
+            f"run.error {SECRET}",
+            {
+                "detail": f"token {SECRET}",
+                "nested": {"api_key": SECRET, "other": f"Bearer {SECRET}"},
+            },
+            at=NOW,
+            retention_limit=10,
+        )
+        listed = await store.list_run_events(RUN_ID)
+        bounds = await store.run_event_bounds(RUN_ID)
+    finally:
+        await store.close()
+
+    assert SECRET not in event.event_type
+    assert SECRET not in str(event.payload)
+    assert "[REDACTED:" in event.event_type
+    assert "[REDACTED:" in str(event.payload)
+    assert [item.event_type for item in listed] == [event.event_type]
+    assert bounds == (1, 1, 1)
+    connection = sqlite3.connect(raw.path)
+    try:
+        row = connection.execute(
+            "SELECT event_type, payload FROM coding_run_events WHERE run_id = ?",
+            (RUN_ID,),
+        ).fetchone()
+    finally:
+        connection.close()
+    persisted = " ".join(str(value) for value in row)
+    assert SECRET not in persisted
+    assert "[REDACTED:" in persisted
+
+
+@pytest.mark.asyncio
 async def test_a_redacting_store_forwards_reads_and_the_path(tmp_path: Path) -> None:
     raw = OrchidSQLiteCodingStore(tmp_path / "coding.db")
     wrapped = RedactingCodingStore(raw)
