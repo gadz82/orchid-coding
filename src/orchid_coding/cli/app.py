@@ -15,7 +15,10 @@ markup; ``--json`` is plain JSON.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,9 +36,22 @@ from ..run.session import CodingRunResult
 from ..run.task import CodingTaskSpec
 from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.repo_map import RepoMapBuilder
+from .render import (
+    ColorMode,
+    render_diff,
+    render_error,
+    render_markdown,
+    render_metadata,
+    render_repo_map,
+    render_status,
+    render_success,
+)
+from .theme import resolve_color_mode
 
 __all__ = ["app", "build_app"]
 
+COLOR_HELP = "Colour output: auto, always or never. --json output is always plain."
+ColorOption = Annotated[str, typer.Option("--color", help=COLOR_HELP)]
 FacadeFactory = Callable[[str | None, Path | None], Any]
 ReplFactory = Callable[..., Any]
 
@@ -48,10 +64,18 @@ def _default_facade(config: str | None, repository: Path | None) -> OrchidCoding
     return OrchidCodingAgent.from_config_path(config, repository=repository)
 
 
-def _default_repl(workspace: Path, config_path: str | None = None) -> Any:
+def _default_repl(workspace: Path, config_path: str | None = None, color_mode: ColorMode = "plain") -> Any:
     from .repl import CodingRepl
 
-    return CodingRepl(workspace, config_path=config_path)
+    return CodingRepl(workspace, config_path=config_path, color_mode=color_mode)
+
+
+def _default_stream() -> Any:
+    return sys.stdout
+
+
+def _default_env() -> Mapping[str, str]:
+    return os.environ
 
 
 def _repo_map_text(loaded: LoadedCodingConfig, budget: int | None) -> str:
@@ -135,6 +159,50 @@ class CliSurfaces:
     repo_map: Callable[[LoadedCodingConfig, int | None], str] = _repo_map_text
     quota: Callable[[LoadedCodingConfig, str], list[dict[str, Any]]] = _quota_rows
     host_tools: Callable[[LoadedCodingConfig], list[dict[str, Any]]] = _host_tool_rows
+    stream: Callable[[], Any] = _default_stream
+    env: Callable[[], Mapping[str, str]] = _default_env
+
+
+def _source_value(source: Any) -> Any:
+    return source() if callable(source) else source
+
+
+def _resolve_cli_color(color: str, surfaces: CliSurfaces, *, json_output: bool = False) -> ColorMode:
+    choice = (color or "auto").strip().lower()
+    if choice not in {"auto", "always", "never"}:
+        _fail("config_invalid", "--color must be 'auto', 'always' or 'never'", json_output=json_output)
+    mode = resolve_color_mode(choice, stream=_source_value(surfaces.stream), env=_source_value(surfaces.env))
+    return "plain" if json_output else mode
+
+
+def _effective_color(color: str | None, ctx: typer.Context | None = None) -> str:
+    if color is not None:
+        return color
+    obj = getattr(ctx, "obj", None) if ctx is not None else None
+    if isinstance(obj, Mapping):
+        value = obj.get("color")
+        if isinstance(value, str):
+            return value
+    return "auto"
+
+
+def _accepts_keyword(callable_obj: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+
+
+def _invoke_repl(start_repl: ReplFactory, target: Path, config: str | None, color_mode: ColorMode) -> Any:
+    kwargs: dict[str, Any] = {}
+    if config is not None:
+        kwargs["config_path"] = config
+    if _accepts_keyword(start_repl, "color_mode"):
+        kwargs["color_mode"] = color_mode
+    return start_repl(target, **kwargs)
 
 
 def build_app(
@@ -160,11 +228,12 @@ def build_app(
     memory_app = typer.Typer(name="memory", help="Inspect and decide promoted memory proposals.")
     app.add_typer(memory_app, name="memory")
 
-    def launch_repl(workspace: Path | None, config: str | None = None) -> None:
+    def launch_repl(workspace: Path | None, config: str | None = None, color: str = "auto") -> None:
         target = Path(workspace).expanduser() if workspace is not None else Path.cwd()
         code = 0
+        color_mode = _resolve_cli_color(color, read_only)
         try:
-            repl = start_repl(target) if config is None else start_repl(target, config_path=config)
+            repl = _invoke_repl(start_repl, target, config, color_mode)
             code = repl.run()
         except typer.Exit:
             raise
@@ -172,7 +241,7 @@ def build_app(
             code = getattr(exc, "code", None)
             if not isinstance(code, str) or not code:
                 code = "internal_error"
-            _fail(code, str(exc) or type(exc).__name__, json_output=False)
+            _fail(code, str(exc) or type(exc).__name__, json_output=False, color_mode=color_mode)
         if code:
             raise typer.Exit(code=int(code))
 
@@ -186,11 +255,12 @@ def build_app(
             str | None,
             typer.Option("--config", help="Path to the coding/agents YAML; omit to resolve layers."),
         ] = None,
+        color: ColorOption = "auto",
     ) -> None:
         """Start the interactive session when no subcommand is given."""
 
         if ctx.invoked_subcommand is None:
-            launch_repl(workspace, config)
+            launch_repl(workspace, config, color)
 
     @app.command("interactive")
     def interactive_command(
@@ -201,10 +271,11 @@ def build_app(
             str | None,
             typer.Option("--config", help="Path to the coding/agents YAML; omit to resolve layers."),
         ] = None,
+        color: ColorOption = "auto",
     ) -> None:
         """Start the interactive session explicitly."""
 
-        launch_repl(workspace, config)
+        launch_repl(workspace, config, color)
 
     @app.command("run")
     def run_command(
@@ -227,11 +298,20 @@ def build_app(
         ] = None,
         async_submit: Annotated[bool, typer.Option("--async", help="Commit a signal and return the run id.")] = False,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Start a coding run, or submit it asynchronously."""
 
-        effective_goal = _goal_from_options(goal, task_file, json_output=json_output)
-        spec = _spec_from_options(effective_goal, accept or (), target or (), constraint or (), json_output=json_output)
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+        effective_goal = _goal_from_options(goal, task_file, json_output=json_output, color_mode=color_mode)
+        spec = _spec_from_options(
+            effective_goal,
+            accept or (),
+            target or (),
+            constraint or (),
+            json_output=json_output,
+            color_mode=color_mode,
+        )
 
         async def action(coder: Any) -> None:
             if async_submit:
@@ -239,29 +319,32 @@ def build_app(
                 if json_output:
                     typer.echo(json.dumps({"run_id": run_id, "status": "submitted"}, sort_keys=True))
                 else:
-                    typer.echo(run_id)
+                    typer.echo(render_success(run_id, mode=color_mode))
                 return
             result = await coder.run(spec)
-            _print_result(result, json_output=json_output)
+            _print_result(result, json_output=json_output, color_mode=color_mode)
             code = _result_exit_code(result)
             if code:
                 raise typer.Exit(code=code)
 
-        _execute(factory, config, repository, action, json_output=json_output)
+        _execute(factory, config, repository, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("status")
     def status_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Print the durable run status."""
 
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+
         async def action(coder: Any) -> None:
             result = await coder.status(run_id)
-            _print_result(result, json_output=json_output)
+            _print_result(result, json_output=json_output, color_mode=color_mode)
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("show")
     def show_command(
@@ -269,16 +352,22 @@ def build_app(
         diff: Annotated[bool, typer.Option("--diff", help="Print the accumulated diff.")] = False,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Show a run, optionally with its diff."""
 
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
+
         async def action(coder: Any) -> None:
             result = await coder.status(run_id)
-            _print_result(result, json_output=json_output, include_diff=diff)
+            _print_result(result, json_output=json_output, include_diff=diff, color_mode=color_mode)
             if diff and not json_output:
-                typer.echo(result.diff or "(no diff)")
+                if result.diff:
+                    typer.echo(render_diff(result.diff, mode=color_mode))
+                else:
+                    typer.echo(render_metadata("(no diff)", mode=color_mode))
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("approve")
     def approve_command(
@@ -288,30 +377,47 @@ def build_app(
         remember: Annotated[bool, typer.Option("--remember", help="Suppress later requests of the same kind.")] = False,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Approve a pending request, or apply corrected edits."""
 
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
         chosen = decision.strip().lower()
         if chosen not in {"approve", "edit"}:
-            _fail("config_invalid", "--decision must be 'approve' or 'edit'", json_output=json_output)
+            _fail(
+                "config_invalid",
+                "--decision must be 'approve' or 'edit'",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
         if chosen == "edit":
             if edits is None:
-                _fail("config_invalid", "--decision edit needs --edits FILE", json_output=json_output)
-            corrected = _load_edits(edits, json_output=json_output)
+                _fail(
+                    "config_invalid",
+                    "--decision edit needs --edits FILE",
+                    json_output=json_output,
+                    color_mode=color_mode,
+                )
+            corrected = _load_edits(edits, json_output=json_output, color_mode=color_mode)
         else:
             if edits is not None:
-                _fail("config_invalid", "only --decision edit accepts --edits", json_output=json_output)
+                _fail(
+                    "config_invalid",
+                    "only --decision edit accepts --edits",
+                    json_output=json_output,
+                    color_mode=color_mode,
+                )
             corrected = ()
         approval = CodingApprovalDecision(decision=chosen, edits=corrected, remember=remember)  # type: ignore[arg-type]
 
         async def action(coder: Any) -> None:
             result = await coder.resume(run_id, approval)
-            _print_result(result, json_output=json_output)
+            _print_result(result, json_output=json_output, color_mode=color_mode)
             code = _result_exit_code(result)
             if code:
                 raise typer.Exit(code=code)
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("reject")
     def reject_command(
@@ -319,36 +425,41 @@ def build_app(
         feedback: Annotated[str, typer.Option("--feedback", help="What the next attempt must change.")],
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Reject a pending request with feedback for the next attempt."""
 
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
         approval = CodingApprovalDecision(decision="reject", feedback=feedback)
 
         async def action(coder: Any) -> None:
             result = await coder.resume(run_id, approval)
-            _print_result(result, json_output=json_output)
+            _print_result(result, json_output=json_output, color_mode=color_mode)
             code = _result_exit_code(result)
             if code:
                 raise typer.Exit(code=code)
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("abort")
     def abort_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Cancel a run; the branch and its commits are kept."""
+
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             await coder.abort(run_id)
             if json_output:
                 typer.echo(json.dumps({"run_id": run_id, "status": "aborted"}, sort_keys=True))
             else:
-                typer.echo(f"aborted: {run_id}")
+                typer.echo(render_success(f"aborted: {run_id}", mode=color_mode))
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("feedback")
     def feedback_command(
@@ -360,8 +471,11 @@ def build_app(
             typer.Option("--idempotency-key", help="Repeating the same key delivers the feedback once."),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Send typed feedback to the active task without starting a new run."""
+
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             if idempotency_key is None:
@@ -371,80 +485,111 @@ def build_app(
             if json_output:
                 typer.echo(json.dumps({"run_id": run_id, "status": "feedback_sent"}, sort_keys=True))
             else:
-                typer.echo(f"feedback sent: {run_id}")
+                typer.echo(render_success(f"feedback sent: {run_id}", mode=color_mode))
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @app.command("report")
     def report_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
         output: Annotated[str, typer.Option("--output", help="md or json.")] = "md",
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
+        color: ColorOption = "auto",
     ) -> None:
         """Render the run report for review."""
 
+        color_mode = _resolve_cli_color(color, read_only)
         chosen = output.strip().lower()
         if chosen not in {"md", "json"}:
-            _fail("config_invalid", "--output must be 'md' or 'json'", json_output=False)
+            _fail("config_invalid", "--output must be 'md' or 'json'", json_output=False, color_mode=color_mode)
         json_output = chosen == "json"
+        effective_mode: ColorMode = "plain" if json_output else color_mode
 
         async def action(coder: Any) -> None:
             report = await coder.report(run_id)
             if json_output:
                 typer.echo(report.to_json())
             else:
-                typer.echo(report.markdown)
+                typer.echo(render_markdown(report.markdown, mode=effective_mode))
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=effective_mode)
 
     @app.command("map")
     def map_command(
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         budget: Annotated[int | None, typer.Option("--budget", help="Token budget for the rendered map.")] = None,
+        color: ColorOption = "auto",
     ) -> None:
         """Print the repository map (signatures only)."""
 
-        loaded = _surface(lambda: read_only.load_config(config, None))
+        color_mode = _resolve_cli_color(color, read_only)
+        loaded = _surface(lambda: read_only.load_config(config, None), color_mode=color_mode)
         if budget is not None and budget <= 0:
-            _fail("config_invalid", "--budget must be positive", json_output=False)
-        typer.echo(_surface(lambda: read_only.repo_map(loaded, budget)))
+            _fail("config_invalid", "--budget must be positive", json_output=False, color_mode=color_mode)
+        rendered = _surface(lambda: read_only.repo_map(loaded, budget), color_mode=color_mode)
+        typer.echo(render_repo_map(rendered, mode=color_mode))
 
     @app.command("quota")
     def quota_command(
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         window: Annotated[str, typer.Option("--window", help="5h, week or month.")] = "5h",
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: ColorOption = "auto",
     ) -> None:
         """Print token utilisation for one window."""
 
+        color_mode = _resolve_cli_color(color, read_only, json_output=json_output)
         chosen = window.strip().lower()
         if chosen not in {"5h", "week", "month"}:
-            _fail("config_invalid", "--window must be '5h', 'week' or 'month'", json_output=json_output)
-        loaded = _surface(lambda: read_only.load_config(config, None), json_output=json_output)
-        rows = _surface(lambda: read_only.quota(loaded, chosen), json_output=json_output)
+            _fail(
+                "config_invalid",
+                "--window must be '5h', 'week' or 'month'",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+        loaded = _surface(
+            lambda: read_only.load_config(config, None),
+            json_output=json_output,
+            color_mode=color_mode,
+        )
+        rows = _surface(lambda: read_only.quota(loaded, chosen), json_output=json_output, color_mode=color_mode)
         if json_output:
             typer.echo(json.dumps(rows, sort_keys=True))
             return
         if not rows:
-            typer.echo(f"no quota usage recorded for window {chosen}")
+            typer.echo(render_metadata(f"no quota usage recorded for window {chosen}", mode=color_mode))
             return
         for row in rows:
             limit = row.get("limit")
             remaining = row.get("remaining")
             typer.echo(
-                f"{row.get('model')} {row.get('role')} {row.get('window')} "
-                f"used={row.get('used_tokens')} limit={limit if limit is not None else 'unbounded'} "
-                f"remaining={remaining if remaining is not None else 'unbounded'} "
-                f"calls={row.get('calls')} estimated={row.get('estimated')}"
+                render_metadata(
+                    f"{row.get('model')} {row.get('role')} {row.get('window')} "
+                    f"used={row.get('used_tokens')} limit={limit if limit is not None else 'unbounded'} "
+                    f"remaining={remaining if remaining is not None else 'unbounded'} "
+                    f"calls={row.get('calls')} estimated={row.get('estimated')}",
+                    mode=color_mode,
+                )
             )
+
+    @memory_app.callback()
+    def memory_group(
+        ctx: typer.Context,
+        color: Annotated[str, typer.Option("--color", help=COLOR_HELP)] = "auto",
+    ) -> None:
+        ctx.obj = {"color": color}
 
     @memory_app.command("list")
     def memory_list_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id whose tenant memory is listed.")],
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
     ) -> None:
         """List memory rows visible to the run tenant."""
+
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
         async def action(coder: Any) -> None:
             items = await coder.proposals(run_id)
@@ -453,66 +598,96 @@ def build_app(
                 typer.echo(json.dumps(rows, sort_keys=True))
                 return
             if not rows:
-                typer.echo("no memory rows")
+                typer.echo(render_metadata("no memory rows", mode=color_mode))
                 return
             for row in rows:
                 typer.echo(
-                    f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} "
-                    f"tenant={row.get('tenant_key')} {row.get('statement')}"
+                    render_metadata(
+                        f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} "
+                        f"tenant={row.get('tenant_key')} {row.get('statement')}",
+                        mode=color_mode,
+                    )
                 )
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @memory_app.command("approve")
     def memory_approve_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
         memory_id: Annotated[str, typer.Argument(help="The memory row id.")],
+        ctx: typer.Context,
         feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
     ) -> None:
         """Approve one proposed or conflicted memory row."""
 
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
+
         async def action(coder: Any) -> None:
             item = await coder.decide_memory(run_id, memory_id, approve=True, feedback=feedback)
-            _print_memory(item, json_output=json_output)
+            _print_memory(item, json_output=json_output, color_mode=color_mode)
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
 
     @memory_app.command("reject")
     def memory_reject_command(
         run_id: Annotated[str, typer.Argument(help="The coding run id.")],
         memory_id: Annotated[str, typer.Argument(help="The memory row id.")],
+        ctx: typer.Context,
         feedback: Annotated[str | None, typer.Option("--feedback", help="Optional decision note.")] = None,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
     ) -> None:
         """Reject one proposed or conflicted memory row."""
 
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
+
         async def action(coder: Any) -> None:
             item = await coder.decide_memory(run_id, memory_id, approve=False, feedback=feedback)
-            _print_memory(item, json_output=json_output)
+            _print_memory(item, json_output=json_output, color_mode=color_mode)
 
-        _execute(factory, config, None, action, json_output=json_output)
+        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
+
+    @host_tools_app.callback()
+    def host_tools_group(
+        ctx: typer.Context,
+        color: Annotated[str, typer.Option("--color", help=COLOR_HELP)] = "auto",
+    ) -> None:
+        ctx.obj = {"color": color}
 
     @host_tools_app.command("list")
     def host_tools_list_command(
+        ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        color: Annotated[str | None, typer.Option("--color", help=COLOR_HELP)] = None,
     ) -> None:
         """List the declared host tools and their hash status."""
 
-        loaded = _surface(lambda: read_only.load_config(config, None), json_output=json_output)
-        rows = _surface(lambda: read_only.host_tools(loaded), json_output=json_output)
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
+        loaded = _surface(
+            lambda: read_only.load_config(config, None),
+            json_output=json_output,
+            color_mode=color_mode,
+        )
+        rows = _surface(lambda: read_only.host_tools(loaded), json_output=json_output, color_mode=color_mode)
         if json_output:
             typer.echo(json.dumps(rows, sort_keys=True))
             return
         if not rows:
-            typer.echo("no host tools declared")
+            typer.echo(render_metadata("no host tools declared", mode=color_mode))
             return
         for row in rows:
             state = "ready" if row.get("ready") else f"disabled ({row.get('code')}: {row.get('detail')})"
-            typer.echo(f"{row.get('name')}: {state} sha256={str(row.get('sha256'))[:12]}")
+            typer.echo(
+                render_metadata(
+                    f"{row.get('name')}: {state} sha256={str(row.get('sha256'))[:12]}",
+                    mode=color_mode,
+                )
+            )
 
     return app
 
@@ -538,25 +713,46 @@ def _memory_payload(item: Any) -> dict[str, Any]:
     }
 
 
-def _print_memory(item: Any, *, json_output: bool) -> None:
+def _print_memory(item: Any, *, json_output: bool, color_mode: ColorMode = "plain") -> None:
     row = _memory_payload(item)
     if json_output:
         typer.echo(json.dumps(row, sort_keys=True))
         return
-    typer.echo(f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} {row.get('statement')}")
+    typer.echo(
+        render_metadata(
+            f"{row.get('id')} [{row.get('status')}] scope={row.get('scope')} {row.get('statement')}",
+            mode=color_mode,
+        )
+    )
 
 
-def _goal_from_options(goal: str | None, task_file: Path | None, *, json_output: bool) -> str:
+def _goal_from_options(
+    goal: str | None,
+    task_file: Path | None,
+    *,
+    json_output: bool,
+    color_mode: ColorMode = "plain",
+) -> str:
     text = goal
     if task_file is not None:
         try:
             file_text = task_file.read_text(encoding="utf-8")
         except OSError as exc:
-            _fail("config_invalid", f"cannot read --task-file {task_file}: {exc}", json_output=json_output)
+            _fail(
+                "config_invalid",
+                f"cannot read --task-file {task_file}: {exc}",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
         if not text or not text.strip():
             text = file_text
     if not text or not text.strip():
-        _fail("config_invalid", "run needs --goal or a non-empty --task-file", json_output=json_output)
+        _fail(
+            "config_invalid",
+            "run needs --goal or a non-empty --task-file",
+            json_output=json_output,
+            color_mode=color_mode,
+        )
     return text
 
 
@@ -567,6 +763,7 @@ def _spec_from_options(
     constraint: Sequence[str],
     *,
     json_output: bool,
+    color_mode: ColorMode = "plain",
 ) -> CodingTaskSpec:
     try:
         return CodingTaskSpec(
@@ -576,7 +773,7 @@ def _spec_from_options(
             constraints=tuple(constraint),
         )
     except ValueError as exc:
-        _fail("config_invalid", str(exc), json_output=json_output)
+        _fail("config_invalid", str(exc), json_output=json_output, color_mode=color_mode)
         raise AssertionError("unreachable") from exc
 
 
@@ -587,6 +784,7 @@ def _execute(
     action: Callable[[Any], Any],
     *,
     json_output: bool,
+    color_mode: ColorMode = "plain",
 ) -> Any:
     try:
         facade = factory(config, repository)
@@ -597,7 +795,7 @@ def _execute(
         code = getattr(exc, "code", None)
         if not isinstance(code, str) or not code:
             code = "internal_error"
-        _fail(code, str(exc) or type(exc).__name__, json_output=json_output)
+        _fail(code, str(exc) or type(exc).__name__, json_output=json_output, color_mode=color_mode)
 
 
 async def _with_facade(facade: Any, action: Callable[[Any], Any]) -> Any:
@@ -605,7 +803,7 @@ async def _with_facade(facade: Any, action: Callable[[Any], Any]) -> Any:
         return await action(coder)
 
 
-def _surface(action: Callable[[], Any], *, json_output: bool = False) -> Any:
+def _surface(action: Callable[[], Any], *, json_output: bool = False, color_mode: ColorMode = "plain") -> Any:
     try:
         return action()
     except typer.Exit:
@@ -614,14 +812,14 @@ def _surface(action: Callable[[], Any], *, json_output: bool = False) -> Any:
         code = getattr(exc, "code", None)
         if not isinstance(code, str) or not code:
             code = "internal_error"
-        _fail(code, str(exc) or type(exc).__name__, json_output=json_output)
+        _fail(code, str(exc) or type(exc).__name__, json_output=json_output, color_mode=color_mode)
 
 
-def _fail(code: str, message: str, *, json_output: bool) -> None:
+def _fail(code: str, message: str, *, json_output: bool, color_mode: ColorMode = "plain") -> None:
     if json_output:
         typer.echo(json.dumps({"error": code, "message": message}, sort_keys=True), err=True)
     else:
-        typer.echo(f"{code}: {message}", err=True)
+        typer.echo(render_error(code, message, mode=color_mode), err=True)
     raise typer.Exit(code=exit_code_for(code))
 
 
@@ -669,47 +867,76 @@ def _print_result(
     *,
     json_output: bool,
     include_diff: bool = False,
+    color_mode: ColorMode = "plain",
 ) -> None:
     if json_output:
         typer.echo(json.dumps(_result_payload(result, include_diff=include_diff), sort_keys=True))
         return
-    lines = [f"run_id: {result.run_id}", f"status: {result.status}"]
+    lines = [
+        render_metadata(f"run_id: {result.run_id}", mode=color_mode),
+        render_status(result.status, mode=color_mode, prefix="status"),
+    ]
     if result.branch:
-        lines.append(f"branch: {result.branch}")
+        lines.append(render_metadata(f"branch: {result.branch}", mode=color_mode))
     if result.base_sha:
-        lines.append(f"base_sha: {result.base_sha}")
+        lines.append(render_metadata(f"base_sha: {result.base_sha}", mode=color_mode))
     if result.head_sha:
-        lines.append(f"head_sha: {result.head_sha}")
+        lines.append(render_metadata(f"head_sha: {result.head_sha}", mode=color_mode))
     if result.diff_stat:
-        lines.append(f"diff_stat: {result.diff_stat}")
+        lines.append(render_metadata(f"diff_stat: {result.diff_stat}", mode=color_mode))
     if result.approval_id:
-        lines.append(f"approval_id: {result.approval_id}")
+        lines.append(render_metadata(f"approval_id: {result.approval_id}", mode=color_mode))
     if result.detail:
-        lines.append(f"detail: {result.detail}")
+        lines.append(render_metadata(f"detail: {result.detail}", mode=color_mode))
     typer.echo("\n".join(lines))
 
 
-def _load_edits(path: Path, *, json_output: bool) -> tuple[SymbolEdit, ...]:
+def _load_edits(path: Path, *, json_output: bool, color_mode: ColorMode = "plain") -> tuple[SymbolEdit, ...]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        _fail("config_invalid", f"cannot read --edits {path}: {exc}", json_output=json_output)
+        _fail(
+            "config_invalid",
+            f"cannot read --edits {path}: {exc}",
+            json_output=json_output,
+            color_mode=color_mode,
+        )
         raise AssertionError("unreachable") from exc
     if isinstance(raw, Mapping) and "edits" in raw:
         raw = raw["edits"]
     if not isinstance(raw, list) or not raw:
-        _fail("config_invalid", "--edits must be a non-empty JSON list", json_output=json_output)
+        _fail(
+            "config_invalid",
+            "--edits must be a non-empty JSON list",
+            json_output=json_output,
+            color_mode=color_mode,
+        )
     edits: list[SymbolEdit] = []
     for index, item in enumerate(raw):
         if not isinstance(item, Mapping):
-            _fail("config_invalid", f"--edits[{index}] must be an object", json_output=json_output)
+            _fail(
+                "config_invalid",
+                f"--edits[{index}] must be an object",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
         anchor = item.get("anchor")
         if not isinstance(anchor, Mapping):
-            _fail("config_invalid", f"--edits[{index}] needs an anchor object", json_output=json_output)
+            _fail(
+                "config_invalid",
+                f"--edits[{index}] needs an anchor object",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
         try:
             parsed_anchor = SymbolAnchor(**dict(anchor))
         except TypeError as exc:
-            _fail("config_invalid", f"--edits[{index}] anchor is malformed: {exc}", json_output=json_output)
+            _fail(
+                "config_invalid",
+                f"--edits[{index}] anchor is malformed: {exc}",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
         op = item.get("op")
         new_text = item.get("new_text", "")
         rationale = item.get("rationale", "")
@@ -718,6 +945,7 @@ def _load_edits(path: Path, *, json_output: bool) -> tuple[SymbolEdit, ...]:
                 "config_invalid",
                 f"--edits[{index}] op, new_text and rationale must be strings",
                 json_output=json_output,
+                color_mode=color_mode,
             )
         edits.append(SymbolEdit(anchor=parsed_anchor, op=op, new_text=new_text, rationale=rationale))  # type: ignore[arg-type]
     return tuple(edits)
