@@ -221,7 +221,13 @@ def build_app(
     # the callback runs only when no subcommand was named.
     app = typer.Typer(
         name="coding",
-        help="Sandboxed coding runs: execute, inspect, approve and report.",
+        help="Sandboxed coding runs: execute, inspect, approve and report. Use --color auto|always|never for human output; --json is always plain.",
+        epilog=(
+            "Examples:\n"
+            '  orchid coding run --goal "Fix the parser" --accept "pytest -q"\n'
+            "  orchid coding status RUN_ID --color always\n"
+            "  orchid coding interactive --workspace .   (/help lists slash commands)"
+        ),
         no_args_is_help=False,
     )
     host_tools_app = typer.Typer(name="host-tools", help="Inspect declared host tools.")
@@ -258,7 +264,12 @@ def build_app(
         ] = None,
         color: ColorOption = "auto",
     ) -> None:
-        """Start the interactive session when no subcommand is given."""
+        """Start the interactive session when no subcommand is given.
+
+        Examples:
+          orchid coding
+          orchid coding --color always --workspace .
+        """
 
         _resolve_cli_color(color, read_only)
         ctx.obj = {"color": color}
@@ -277,7 +288,12 @@ def build_app(
         ] = None,
         color: OptionalColorOption = None,
     ) -> None:
-        """Start the interactive session explicitly."""
+        """Start the interactive session explicitly.
+
+        Examples:
+          orchid coding interactive
+          orchid coding interactive --config agents.yaml --color never
+        """
 
         launch_repl(workspace, config, _effective_color(color, ctx))
 
@@ -305,7 +321,12 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Start a coding run, or submit it asynchronously."""
+        """Start a coding run, or submit it asynchronously.
+
+        Examples:
+          orchid coding run --goal "Fix the parser" --accept "pytest -q"
+          orchid coding run --goal "Fix" --async --json
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         effective_goal = _goal_from_options(goal, task_file, json_output=json_output, color_mode=color_mode)
@@ -342,7 +363,12 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Print the durable run status."""
+        """Print the durable run status.
+
+        Examples:
+          orchid coding status RUN_ID
+          orchid coding status RUN_ID --json
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -361,7 +387,12 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Show a run, optionally with its diff."""
+        """Show a run, optionally with its diff.
+
+        Examples:
+          orchid coding show RUN_ID
+          orchid coding show RUN_ID --diff --color never
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -387,7 +418,12 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Approve a pending request, or apply corrected edits."""
+        """Approve a pending request, or apply corrected edits.
+
+        Examples:
+          orchid coding approve RUN_ID
+          orchid coding approve RUN_ID --decision edit --edits corrections.json
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         chosen = decision.strip().lower()
@@ -436,7 +472,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Reject a pending request with feedback for the next attempt."""
+        """Reject a pending request with feedback for the next attempt.
+
+        Examples:
+          orchid coding reject RUN_ID --feedback "use the existing helper"
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         approval = CodingApprovalDecision(decision="reject", feedback=feedback)
@@ -458,7 +498,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Cancel a run; the branch and its commits are kept."""
+        """Cancel a run; the branch and its commits are kept.
+
+        Examples:
+          orchid coding abort RUN_ID
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -484,7 +528,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Send typed feedback to the active task without starting a new run."""
+        """Send typed feedback to the active task without starting a new run.
+
+        Examples:
+          orchid coding feedback RUN_ID "use the existing helper"
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -508,7 +556,12 @@ def build_app(
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         color: OptionalColorOption = None,
     ) -> None:
-        """Render the run report for review."""
+        """Render the run report for review.
+
+        Examples:
+          orchid coding report RUN_ID
+          orchid coding report RUN_ID --output json
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only)
         chosen = output.strip().lower()
@@ -533,7 +586,11 @@ def build_app(
         budget: Annotated[int | None, typer.Option("--budget", help="Token budget for the rendered map.")] = None,
         color: OptionalColorOption = None,
     ) -> None:
-        """Print the repository map (signatures only)."""
+        """Print the repository map (signatures only).
+
+        Examples:
+          orchid coding map --budget 4000
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only)
         loaded = _surface(lambda: read_only.load_config(config, None), color_mode=color_mode)
@@ -550,7 +607,12 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Print token utilisation for one window."""
+        """Print token utilisation for one window.
+
+        Examples:
+          orchid coding quota --window week
+          orchid coding quota --json
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         chosen = window.strip().lower()
@@ -604,7 +666,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """List memory rows visible to the run tenant."""
+        """List memory rows visible to the run tenant.
+
+        Examples:
+          orchid coding memory list RUN_ID
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -638,7 +704,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Approve one proposed or conflicted memory row."""
+        """Approve one proposed or conflicted memory row.
+
+        Examples:
+          orchid coding memory approve RUN_ID MEMORY_ID
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -658,7 +728,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Reject one proposed or conflicted memory row."""
+        """Reject one proposed or conflicted memory row.
+
+        Examples:
+          orchid coding memory reject RUN_ID MEMORY_ID
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
 
@@ -685,7 +759,11 @@ def build_app(
         json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """List the declared host tools and their hash status."""
+        """List the declared host tools and their hash status.
+
+        Examples:
+          orchid coding host-tools list
+        """
 
         color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
         loaded = _surface(

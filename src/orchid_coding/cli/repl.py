@@ -18,14 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import os
 import re
 import subprocess
+import sys
 import uuid
-from collections.abc import Callable, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from ..config.loader import (
@@ -46,6 +49,7 @@ from .render import (
     ColorMode,
     render_diff,
     render_error,
+    render_heading,
     render_metadata,
     render_prompt,
     render_status,
@@ -53,7 +57,20 @@ from .render import (
     render_warning,
 )
 
-__all__ = ["CodingRepl", "RepositoryAskResponder"]
+__all__ = [
+    "KNOWN_COMMANDS",
+    "SLASH_HELP",
+    "CodingRepl",
+    "ReadlineCompletion",
+    "RepositoryAskResponder",
+    "SlashHelp",
+    "complete_line",
+    "configure_readline_completion",
+    "make_readline_completer",
+    "prompt_prefix",
+    "slash_help_text",
+    "suggest_command",
+]
 
 InputFunc = Callable[[str], str]
 RepositoryResolver = Callable[[Path], Path | None]
@@ -74,6 +91,7 @@ KNOWN_COMMANDS: tuple[str, ...] = (
     "/model",
     "/resume",
     "/quit",
+    "/help",
 )
 _YES = frozenset({"y", "yes"})
 _KEEP = frozenset({"k", "keep"})
@@ -90,6 +108,369 @@ _SHELL_ESCAPE_MESSAGE = (
     "sandbox against the allowlist, and declared host tools run through the host-tool policy "
     "with approval. Use /task <goal> for work that needs to execute anything."
 )
+_ROLE_NAMES: tuple[str, ...] = ("planner", "implementer", "verifier")
+_COMPLETION_IGNORES: frozenset[str] = frozenset(
+    {".git", ".venv", "__pycache__", "node_modules", "dist", "build", "vendor"}
+)
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class SlashHelp:
+    """One slash command's contextual help and examples."""
+
+    command: str
+    summary: str
+    usage: str
+    examples: tuple[str, ...]
+
+
+# ORCHID-MEM: 01a27fce-130e-7159-9d7e-c31cf613784f — Discoverable REPL slash help, validation suggestions and stdlib readline completion.
+class SlashHelpRegistry:
+    """Contextual slash-command help, validation suggestions and readline completion."""
+
+    entries: Mapping[str, SlashHelp] = MappingProxyType(
+        {
+            "/task": SlashHelp(
+                "/task",
+                "Start a coding run from a non-empty goal (asks for confirmation).",
+                "/task <goal>",
+                ("/task Fix the parser", "/task Add pagination tests for src/api.py"),
+            ),
+            "/status": SlashHelp(
+                "/status",
+                "Show the lane, session, current run and pending approval status.",
+                "/status",
+                ("/status",),
+            ),
+            "/diff": SlashHelp(
+                "/diff",
+                "Show the accumulated diff for the current run.",
+                "/diff",
+                ("/diff",),
+            ),
+            "/approvals": SlashHelp(
+                "/approvals",
+                "Render the pending approval and decide with a/r/e/q.",
+                "/approvals",
+                ("/approvals",),
+            ),
+            "/quota": SlashHelp(
+                "/quota",
+                "Show configured quota windows, models and exhaustion policy.",
+                "/quota",
+                ("/quota",),
+            ),
+            "/workspace": SlashHelp(
+                "/workspace",
+                "Show launch directory, repository, config, store and current run.",
+                "/workspace",
+                ("/workspace",),
+            ),
+            "/model": SlashHelp(
+                "/model",
+                "Show resolved models for all roles or one role.",
+                "/model [planner|implementer|verifier]",
+                ("/model", "/model implementer"),
+            ),
+            "/resume": SlashHelp(
+                "/resume",
+                "Resume the current or named paused/running run.",
+                "/resume [run-id]",
+                ("/resume", "/resume run-1"),
+            ),
+            "/quit": SlashHelp(
+                "/quit",
+                "Ask to keep or discard the session and leave the REPL.",
+                "/quit",
+                ("/quit",),
+            ),
+            "/help": SlashHelp(
+                "/help",
+                "Show slash-command help or contextual help for one command.",
+                "/help [command]",
+                ("/help", "/help /task"),
+            ),
+        }
+    )
+
+
+SLASH_HELP: Mapping[str, SlashHelp] = SlashHelpRegistry.entries
+
+
+def _normalize_command(command: str) -> str:
+    value = command.strip().lower()
+    return value if value.startswith("/") else f"/{value}"
+
+
+def suggest_command(command: str) -> str | None:
+    """Return one unambiguous closest slash command, or ``None``."""
+
+    candidate = _normalize_command(command)
+    matches = difflib.get_close_matches(candidate, KNOWN_COMMANDS, n=3, cutoff=0.55)
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    best = difflib.SequenceMatcher(None, candidate, matches[0]).ratio()
+    second = difflib.SequenceMatcher(None, candidate, matches[1]).ratio()
+    return matches[0] if best - second >= 0.15 else None
+
+
+def _unknown_command_text(command: str) -> str:
+    normalized = command.strip()
+    shown = normalized if normalized.startswith("/") else f"/{normalized}"
+    detail = f"{shown}. Known commands: {', '.join(KNOWN_COMMANDS)}"
+    suggestion = suggest_command(shown)
+    if suggestion:
+        detail += f". Did you mean {suggestion}?"
+    return detail
+
+
+def _invalid_argument_text(name: str, argument: str) -> str | None:
+    """Return a validation message for a slash command, or ``None`` when valid."""
+
+    argument = argument.strip()
+    if argument:
+        entry = SLASH_HELP.get(name)
+        usage = entry.usage if entry is not None else name
+        if name == "/help":
+            return "/help accepts at most one command; usage: /help [command]"
+        return f"{name} takes no arguments; usage: {usage}"
+    return None
+
+
+def slash_help_text(command: str | None = None, *, mode: ColorMode = "plain") -> str:
+    """Render all slash-command help or contextual help for one command."""
+
+    if command is not None and command.strip():
+        requested = command.strip()
+        normalized = _normalize_command(requested)
+        entry = SLASH_HELP.get(normalized)
+        if entry is None:
+            return render_error("unknown command", _unknown_command_text(requested), mode=mode)
+        lines = [
+            render_heading(f"{entry.command} — {entry.summary}", mode=mode),
+            render_metadata(f"usage: {entry.usage}", mode=mode),
+            render_metadata("examples:", mode=mode),
+        ]
+        lines.extend(render_metadata(f"  {example}", mode=mode) for example in entry.examples)
+        return "\n".join(lines)
+    lines = [render_heading("slash commands:", mode=mode)]
+    for name in KNOWN_COMMANDS:
+        entry = SLASH_HELP[name]
+        lines.append(render_heading(f"{entry.command} — {entry.summary}", mode=mode))
+        lines.append(render_metadata(f"  usage: {entry.usage}", mode=mode))
+        lines.append(render_metadata(f"  examples: {'; '.join(entry.examples)}", mode=mode))
+    return "\n".join(lines)
+
+
+def prompt_prefix(lane: str, *, active_run_id: str | None = None) -> str:
+    """Return a consistent REPL prompt prefix with lane and active run when relevant."""
+
+    if active_run_id:
+        return f"[{lane} {active_run_id}] "
+    return f"[{lane}] "
+
+
+def _file_completion_token(text: str, workspace: Path) -> list[str]:
+    if not text:
+        return []
+    if text.endswith(" "):
+        return []
+    head, token = text.rsplit(" ", 1) if " " in text else ("", text)
+    if not token or token.startswith(("/", "~")) or ".." in token.split("/"):
+        return []
+    root = Path(workspace).expanduser().resolve()
+    if not root.is_dir():
+        return []
+    matches: list[str] = []
+    try:
+        for directory, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(name for name in dirnames if name not in _COMPLETION_IGNORES)
+            relative_dir = Path(directory).relative_to(root)
+            for dirname in dirnames:
+                relative = (relative_dir / dirname).as_posix()
+                if relative.startswith(token):
+                    matches.append(relative + "/")
+            for filename in sorted(filenames):
+                relative = (relative_dir / filename).as_posix()
+                if relative.startswith(token):
+                    matches.append(relative)
+            if len(matches) >= 200:
+                break
+    except OSError:
+        return []
+    matches = sorted(dict.fromkeys(matches))[:200]
+    prefix = f"{head} " if head else ""
+    return [f"{prefix}{match}" for match in matches]
+
+
+def _resolve_run_ids(run_ids: Sequence[str] | Callable[[], Sequence[str]]) -> Sequence[str]:
+    if callable(run_ids):
+        try:
+            values = run_ids()
+        except Exception:  # noqa: BLE001 - a broken completion source must not break input
+            return ()
+        return tuple(str(value) for value in values if value)
+    return tuple(str(value) for value in run_ids if value)
+
+
+def complete_line(
+    text: str,
+    *,
+    workspace: Path,
+    known_commands: Sequence[str] = KNOWN_COMMANDS,
+    roles: Sequence[str] = _ROLE_NAMES,
+    run_ids: Sequence[str] | Callable[[], Sequence[str]] = (),
+) -> list[str]:
+    """Return deterministic readline completions for the current line."""
+
+    if not text:
+        return []
+    if not text.startswith("/"):
+        return _file_completion_token(text, workspace)
+    if " " not in text:
+        return [command for command in known_commands if command.startswith(text.lower())]
+    command, _, argument = text.partition(" ")
+    name = command.lower()
+    if name == "/help":
+        if " " in argument.strip():
+            return []
+        fragment = argument.strip()
+        matches = []
+        for candidate in known_commands:
+            bare = candidate.lstrip("/")
+            if candidate.startswith(fragment) or (fragment and bare.startswith(fragment.lower())):
+                matches.append(f"{command} {candidate}")
+        return matches
+    if name == "/model":
+        if " " in argument.strip():
+            return []
+        fragment = argument.strip().lower()
+        return [f"{command} {role}" for role in roles if role.startswith(fragment)]
+    if name == "/resume":
+        if " " in argument.strip():
+            return []
+        fragment = argument.strip()
+        return [f"{command} {run_id}" for run_id in _resolve_run_ids(run_ids) if run_id.startswith(fragment)]
+    if name == "/task":
+        return _file_completion_token(text, workspace)
+    return []
+
+
+def make_readline_completer(
+    *,
+    workspace: Path,
+    known_commands: Sequence[str] = KNOWN_COMMANDS,
+    run_ids: Sequence[str] | Callable[[], Sequence[str]] = (),
+) -> Callable[[str, int], str | None]:
+    """Build a readline ``(text, state)`` completer over :func:`complete_line`."""
+
+    def completer(text: str, state: int) -> str | None:
+        matches = complete_line(
+            text,
+            workspace=workspace,
+            known_commands=known_commands,
+            run_ids=run_ids,
+        )
+        if 0 <= state < len(matches):
+            return matches[state]
+        return None
+
+    return completer
+
+
+class ReadlineCompletion:
+    """Handle that restores the previous readline completer and delimiters."""
+
+    def __init__(self, module: Any, previous_completer: Any, previous_delims: Any) -> None:
+        self._module = module
+        self._previous_completer = previous_completer
+        self._previous_delims = previous_delims
+        self._active = True
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def restore(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        try:
+            setter = getattr(self._module, "set_completer", None)
+            if callable(setter):
+                setter(self._previous_completer)
+        except Exception:  # noqa: BLE001, S110 - restoring a TTY helper must stay best effort
+            pass
+        try:
+            setter = getattr(self._module, "set_completer_delims", None)
+            if callable(setter) and self._previous_delims is not None:
+                setter(self._previous_delims)
+        except Exception:  # noqa: BLE001, S110 - restoring a TTY helper must stay best effort
+            pass
+
+
+def configure_readline_completion(
+    readline_module: Any = _UNSET,
+    *,
+    stream: Any = _UNSET,
+    stdin: Any = _UNSET,
+    workspace: Path | None = None,
+    known_commands: Sequence[str] = KNOWN_COMMANDS,
+    run_ids: Sequence[str] | Callable[[], Sequence[str]] = (),
+) -> ReadlineCompletion | None:
+    """Configure stdlib readline completion only for an available TTY stream."""
+
+    if readline_module is _UNSET:
+        try:
+            import readline as readline_module  # type: ignore[no-redef]
+        except ImportError:
+            return None
+    if readline_module is None or readline_module is False:
+        return None
+    chosen_stream = stream if stream is not _UNSET else (stdin if stdin is not _UNSET else sys.stdin)
+    try:
+        isatty = getattr(chosen_stream, "isatty", None)
+        if not callable(isatty) or not bool(isatty()):
+            return None
+    except Exception:  # noqa: BLE001 - a broken stream disables completion deterministically
+        return None
+    setter = getattr(readline_module, "set_completer", None)
+    if not callable(setter):
+        return None
+    getter = getattr(readline_module, "get_completer", None)
+    try:
+        previous_completer = getter() if callable(getter) else None
+    except Exception:  # noqa: BLE001 - preserve a missing previous completer as None
+        previous_completer = None
+    delims_getter = getattr(readline_module, "get_completer_delims", None)
+    try:
+        previous_delims = delims_getter() if callable(delims_getter) else None
+    except Exception:  # noqa: BLE001 - preserve a missing previous delimiter state as None
+        previous_delims = None
+    completer = make_readline_completer(
+        workspace=workspace or Path.cwd(),
+        known_commands=known_commands,
+        run_ids=run_ids,
+    )
+    try:
+        setter(completer)
+        delims_setter = getattr(readline_module, "set_completer_delims", None)
+        if callable(delims_setter):
+            delims_setter(" \t\n")
+        binder = getattr(readline_module, "parse_and_bind", None)
+        if callable(binder):
+            binder("tab: complete")
+    except Exception:  # noqa: BLE001 - completion is best effort and must never break input
+        try:
+            if previous_completer is not None:
+                setter(previous_completer)
+        except Exception:  # noqa: BLE001, S110 - ignore failed rollback
+            pass
+        return None
+    return ReadlineCompletion(readline_module, previous_completer, previous_delims)
 
 
 class AskResponder(Protocol):
@@ -198,6 +579,8 @@ class CodingRepl:
         output: Output = print,
         clock: Clock | None = None,
         color_mode: ColorMode = "plain",
+        readline_module: Any = _UNSET,
+        stdin: Any | None = None,
     ) -> None:
         self.workspace = Path(workspace).expanduser()
         self._home = Path(home).expanduser() if home is not None else None
@@ -216,6 +599,9 @@ class CodingRepl:
         self._output = output
         self._clock = clock or SystemClock()
         self._color_mode = color_mode
+        self._readline_module = readline_module
+        self._stdin = stdin
+        self._readline_session: ReadlineCompletion | None = None
 
         self.repository = self._repository_resolver(self.workspace)
         self.loaded: LoadedCodingConfig | None = None
@@ -276,7 +662,11 @@ class CodingRepl:
                     mode=self._color_mode,
                 )
             )
-            await self._loop()
+            self._configure_readline()
+            try:
+                await self._loop()
+            finally:
+                self._restore_readline()
         finally:
             await self._shutdown()
         return 0
@@ -445,7 +835,7 @@ class CodingRepl:
                     return
                 continue
             try:
-                raw = await self._read_line(self._prompt_text(f"[{self._lane}] "))
+                raw = await self._read_line(self._prompt_text(self._prompt_prefix()))
             except EOFError:
                 self._output(render_metadata("end of input; asking about the session", mode=self._color_mode))
                 await self._quit()
@@ -471,6 +861,25 @@ class CodingRepl:
     def _prompt_text(self, prompt: str) -> str:
         return render_prompt(prompt, mode=self._color_mode)
 
+    def _prompt_prefix(self) -> str:
+        return prompt_prefix(self._lane, active_run_id=self._active_run_id)
+
+    def _configure_readline(self) -> None:
+        if self._input is not input or self._readline_session is not None or self._readline_module is None:
+            return
+        self._readline_session = configure_readline_completion(
+            self._readline_module,
+            stream=self._stdin if self._stdin is not None else _UNSET,
+            workspace=self.repository or self.workspace,
+            known_commands=KNOWN_COMMANDS,
+            run_ids=lambda: (self._current_run_id,) if self._current_run_id else (),
+        )
+
+    def _restore_readline(self) -> None:
+        session, self._readline_session = self._readline_session, None
+        if session is not None:
+            session.restore()
+
     async def _pump_active_run(self) -> bool:
         """Keep reading input while the background coding run is active."""
 
@@ -482,7 +891,7 @@ class CodingRepl:
             return self._quit_requested
         if self._pending_input is None:
             self._pending_input = asyncio.create_task(
-                asyncio.to_thread(self._input, self._prompt_text(f"[{self._lane}] "))
+                asyncio.to_thread(self._input, self._prompt_text(self._prompt_prefix()))
             )
         reader = self._pending_input
         done, _ = await asyncio.wait({reader, task}, return_when=asyncio.FIRST_COMPLETED)
@@ -573,8 +982,27 @@ class CodingRepl:
     async def _slash(self, text: str) -> None:
         command, _, argument = text.partition(" ")
         name = command.lower()
+        raw_argument = argument.strip()
+        if name == "/help":
+            parts = raw_argument.split()
+            if len(parts) > 1:
+                self._output(
+                    render_error(
+                        "invalid_argument",
+                        "/help accepts at most one command; usage: /help [command]",
+                        mode=self._color_mode,
+                    )
+                )
+                return
+            self._cmd_help(parts[0] if parts else None)
+            return
+        if name in {"/status", "/diff", "/approvals", "/quota", "/workspace", "/quit"}:
+            message = _invalid_argument_text(name, raw_argument)
+            if message:
+                self._output(render_error("invalid_argument", message, mode=self._color_mode))
+                return
         if name == "/task":
-            await self._cmd_task(argument.strip())
+            await self._cmd_task(raw_argument)
         elif name == "/status":
             await self._cmd_status()
         elif name == "/diff":
@@ -586,23 +1014,45 @@ class CodingRepl:
         elif name == "/workspace":
             self._cmd_workspace()
         elif name == "/model":
-            self._cmd_model()
+            self._cmd_model(raw_argument)
         elif name == "/resume":
-            await self._cmd_resume(argument.strip())
+            await self._cmd_resume(raw_argument)
         elif name == "/quit":
             await self._quit()
         else:
             self._output(
                 render_error(
                     "unknown command",
-                    f"{command}. Known commands: {', '.join(KNOWN_COMMANDS)}",
+                    _unknown_command_text(command),
                     mode=self._color_mode,
                 )
             )
 
+    def _cmd_help(self, command: str | None = None) -> None:
+        if command is None:
+            self._output(slash_help_text(mode=self._color_mode))
+            return
+        normalized = _normalize_command(command)
+        if normalized not in SLASH_HELP:
+            self._output(
+                render_error(
+                    "unknown command",
+                    _unknown_command_text(command),
+                    mode=self._color_mode,
+                )
+            )
+            return
+        self._output(slash_help_text(normalized, mode=self._color_mode))
+
     async def _cmd_task(self, goal: str) -> None:
         if not goal:
-            self._output(render_warning("usage: /task <goal>", mode=self._color_mode, prefix=""))
+            self._output(
+                render_error(
+                    "invalid_argument",
+                    "/task needs a non-empty goal; usage: /task <goal>",
+                    mode=self._color_mode,
+                )
+            )
             return
         if self._running:
             self._output(
@@ -912,15 +1362,26 @@ class CodingRepl:
             self._output(render_metadata(f"base ref: {config.workspace.base_ref}", mode=self._color_mode))
         self._output(render_metadata(f"current run: {self._current_run_id or '(none)'}", mode=self._color_mode))
 
-    def _cmd_model(self) -> None:
+    def _cmd_model(self, role: str = "") -> None:
+        requested = role.strip().lower()
+        if requested and (any(ch.isspace() for ch in requested) or requested not in _ROLE_NAMES):
+            self._output(
+                render_error(
+                    "invalid_argument",
+                    f"unknown model role {role.strip()!r}; usage: /model [planner|implementer|verifier]",
+                    mode=self._color_mode,
+                )
+            )
+            return
+        target_roles = (requested,) if requested else _ROLE_NAMES
         roles = getattr(self._facade, "roles", None)
         if roles is not None:
-            for role in ("planner", "implementer", "verifier"):
-                resolved = roles.get(role)
+            for role_name in target_roles:
+                resolved = roles.get(role_name)
                 fallback = f" fallback={resolved.fallback_model}" if resolved.fallback_model else ""
                 self._output(
                     render_metadata(
-                        f"{role}: {resolved.agent} model={resolved.model}{fallback}",
+                        f"{role_name}: {resolved.agent} model={resolved.model}{fallback}",
                         mode=self._color_mode,
                     )
                 )
@@ -934,22 +1395,31 @@ class CodingRepl:
                 )
             )
             return
-        for role in ("planner", "implementer", "verifier"):
+        for role_name in target_roles:
             self._output(
                 render_metadata(
-                    f"{role}: agent={getattr(config.roles, role).agent} model=(resolved when the facade opens)",
+                    f"{role_name}: agent={getattr(config.roles, role_name).agent} model=(resolved when the facade opens)",
                     mode=self._color_mode,
                 )
             )
 
     async def _cmd_resume(self, run_id: str) -> None:
+        if run_id and any(ch.isspace() for ch in run_id):
+            self._output(
+                render_error(
+                    "invalid_argument",
+                    "/resume takes one run id; usage: /resume [run-id]",
+                    mode=self._color_mode,
+                )
+            )
+            return
         target = run_id or self._current_run_id
         if not target:
             self._output(
-                render_warning(
-                    "usage: /resume <run-id> (or /resume after a run has been started)",
+                render_error(
+                    "invalid_argument",
+                    "/resume needs a run id when no run is current; usage: /resume [run-id] (or /resume after a run has been started)",
                     mode=self._color_mode,
-                    prefix="",
                 )
             )
             return
