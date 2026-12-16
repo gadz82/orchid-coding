@@ -235,7 +235,7 @@ def load_coding_config(
         if "quota" in merged_coding:
             _require_quota_models(config, merged_document, resolved_models)
 
-    if "decisions" in merged_document:
+    if "decisions" in merged_document or "decision_models" in merged_document:
         _validate_decisions_block(merged_document)
 
     base_dir = source_path.parent if source_path is not None else search_root

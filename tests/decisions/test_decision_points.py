@@ -57,10 +57,6 @@ class CountingStub(StubDecisionModel):
         super().__init__(**kwargs)
         self.calls: list[tuple[OrchidDecisionState, tuple[OrchidDecisionQuestion, ...], float | None]] = []
 
-    @property
-    def mode(self) -> str:
-        return str(self._mode)
-
     async def decide(
         self,
         state: OrchidDecisionState,
@@ -700,8 +696,99 @@ async def test_validation_and_clock_and_store_requirements() -> None:
         await runner.decide_diff_risk(touched_paths="src/app.py")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="diff_stat"):
         await runner.decide_diff_risk(diff_stat=["not", "mapping"])  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="deletion_count"):
-        await runner.decide_diff_risk(deletion_count=-1)
+    for invalid_deletion in (-1, 2.5, "1", True):
+        with pytest.raises(ValueError, match="deletion_count"):
+            await runner.decide_diff_risk(deletion_count=invalid_deletion)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="target_paths"):
+        await runner.decide_council_invocation(enabled=True, invocation="risky", target_paths="README.md")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="task_constraints"):
+        await runner.decide_council_invocation(
+            enabled=True,
+            invocation="decision",
+            task_constraints="security",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="include"):
+        await runner.decide_diff_risk(touched_paths=("src/a.py",), include="src/**")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="exclude"):
+        await runner.decide_diff_risk(touched_paths=("src/a.py",), exclude="**/x/**")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="target_paths"):
+        risky_council_signal(target_paths="README.md")  # type: ignore[arg-type]
+
+
+class BigUsageModel:
+    async def decide(
+        self,
+        state: OrchidDecisionState,
+        questions: Sequence[OrchidDecisionQuestion],
+        *,
+        timeout: float | None = None,
+    ) -> OrchidDecisionResult:
+        del state, timeout
+        question = questions[0]
+        usage = {f"metric_{i:03d}": i + 1 for i in range(300)}
+        return OrchidDecisionResult(
+            answers={
+                question.name: OrchidDecisionAnswer(
+                    name=question.name,
+                    kind="choice",
+                    value="low",
+                    confidence=0.95,
+                )
+            },
+            provider="big",
+            model="big-model",
+            latency_ms=1.0,
+            usage=usage,
+        )
+
+
+@pytest.mark.asyncio
+async def test_oversized_usage_still_produces_bounded_valid_json_outcome() -> None:
+    store = FakeDecisionStore()
+    runner = _runner(
+        models={"risk": BigUsageModel()},
+        bindings={DIFF_RISK: DecisionBinding(model="risk")},
+        store=store,
+    )
+    outcome = await runner.decide_diff_risk(
+        diff_stat={"files": 1, "lines_added": 3},
+        touched_paths=("src/app.py",),
+    )
+    assert outcome.value == "low"
+    row = store.decisions[-1]
+    assert len(row.outcome) <= 1500
+    parsed = json.loads(row.outcome)
+    assert parsed["value"] == "low"
+    assert parsed["usage"]
+    assert len(parsed["usage"]) <= 8
+    assert all(isinstance(value, int) for value in parsed["usage"].values())
+
+
+@pytest.mark.asyncio
+async def test_model_error_rows_retain_provider_model_latency_and_fallback_flag() -> None:
+    store = FakeDecisionStore()
+    runner = _runner(
+        models={"council_stub": CountingStub(mode="fail"), "risk_stub": CountingStub(mode="fail")},
+        bindings={
+            COUNCIL_INVOCATION: DecisionBinding(model="council_stub"),
+            DIFF_RISK: DecisionBinding(model="risk_stub"),
+        },
+        store=store,
+    )
+    council = await runner.decide_council_invocation(enabled=True, invocation="decision")
+    risk = await runner.decide_diff_risk(diff_stat={"files": 1}, touched_paths=("src/app.py",))
+    assert council.fallback is True and risk.fallback is True
+    council_row, risk_row = store.decisions[-2:]
+    assert council_row.point == COUNCIL_INVOCATION
+    assert council_row.provider == "stub"
+    assert council_row.model == "council_stub"
+    assert isinstance(council_row.latency_ms, int) and council_row.latency_ms >= 0
+    assert council_row.fallback is True
+    assert risk_row.point == DIFF_RISK
+    assert risk_row.provider == "stub"
+    assert risk_row.model == "risk_stub"
+    assert isinstance(risk_row.latency_ms, int) and risk_row.latency_ms >= 0
+    assert risk_row.fallback is True
 
 
 @pytest.mark.asyncio

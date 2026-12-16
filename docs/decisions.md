@@ -14,9 +14,10 @@ network or model call happens during registration or validation.
 ## Binding configuration
 
 Bindings live in the framework top-level `decisions:` block and providers in `decision_models:`.
-The `coding:` schema does not gain a `decisions` key. `load_coding_config` registers the coding
-points and validates the merged document through `OrchidAgentsConfig`, so invalid/unknown points,
-providers or options fail `config_invalid` before a worktree or model call.
+The `coding:` schema does not gain a `decisions` key. When either top-level `decisions:` or
+`decision_models:` is present, `load_coding_config` registers the coding points and validates the
+merged document through `OrchidAgentsConfig`, so invalid/unknown points, providers or options fail
+`config_invalid` before a worktree or model call.
 
 ```yaml
 decision_models:
@@ -38,11 +39,13 @@ decisions:
     diff_risk: {model: risk_stub}
 ```
 
-Binding details (model, threshold, timeout) resolve through the framework's
-`decisions.points.<name>` / `decisions.default` / `decision_models` rules. A point with no binding
-(enabled or default block absent, or `enabled: false`) makes **zero model calls**. Neither point
-currently accepts point-specific `options`; any non-empty `options` mapping is rejected at load
-time.
+Binding fields (`model`, `confidence_threshold`, point `options`) resolve through the framework's
+`decisions.points.<name>` / `decisions.default` / `decision_models` rules. Provider call timeout
+is configured on `decision_models.<name>.timeout_seconds` (binding-level `timeout_seconds` is not
+a valid framework field) and can be overridden per runner call with the explicit `timeout`
+argument. A point with no binding (enabled or default block absent, or `enabled: false`) makes
+**zero model calls**. Neither point currently accepts point-specific `options`; any non-empty
+`options` mapping is rejected at load time.
 
 The runner (`orchid_coding.decisions.DecisionRunner`) takes injected `models` or a lazy
 `model_builder(name)` plus an optional `agents_config`/`bindings`, store port, clock and

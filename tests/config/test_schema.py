@@ -507,6 +507,36 @@ def test_loader_rejects_invalid_decisions_configuration(tmp_path: Path, decision
     assert expected in str(caught.value)
 
 
+def test_loader_accepts_decision_models_only_without_decisions_block(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": coding(), "decision_models": {"decision_stub": {"protocol": "stub"}}},
+    )
+    loaded = load_coding_config(config_path, agent_names=AGENT_NAMES, validate_targets=False)
+    assert loaded.merged_document["decision_models"]["decision_stub"]["protocol"] == "stub"
+
+
+@pytest.mark.parametrize(
+    ("decision_models", "expected"),
+    [
+        ({"bad": {"protocol": "llm"}}, "requires a chat model"),
+        ({"bad": {"protocol": "stub", "nope": 1}}, "Extra inputs are not permitted"),
+        ({"bad": {"protocol": "state-questions", "model": "m", "base_url": "http://insecure"}}, "https"),
+    ],
+)
+def test_loader_rejects_invalid_decision_models_without_decisions_block(
+    tmp_path: Path, decision_models: object, expected: str
+) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": {"enabled": False}, "decision_models": decision_models},
+    )
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path, validate_targets=False)
+    assert caught.value.code == "config_invalid"
+    assert expected in str(caught.value)
+
+
 def test_loader_rejects_a_non_mapping_decisions_block(tmp_path: Path) -> None:
     document = _decisions_document(["not", "a", "mapping"])
     config_path = write_yaml(tmp_path / "coding.yaml", document)

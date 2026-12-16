@@ -121,12 +121,14 @@ def council_invocation_rule(
     and ``decision`` are inconclusive here.
     """
 
+    constraints = _as_string_sequence(task_constraints, "task_constraints")
+    paths = _as_string_sequence(target_paths, "target_paths")
     if not enabled:
         return False, "disabled"
     if invocation == "always":
         return True, "always"
     if invocation == "risky":
-        if risky_council_signal(task_constraints, target_paths) is True:
+        if risky_council_signal(constraints, paths) is True:
             return True, "risky"
         return None
     if invocation == "decision":
@@ -170,8 +172,8 @@ def risky_council_signal(
     caller falls back to no council.
     """
 
-    constraints = [str(item) for item in task_constraints]
-    paths = [str(item) for item in target_paths]
+    constraints = _as_string_sequence(task_constraints, "task_constraints")
+    paths = _as_string_sequence(target_paths, "target_paths")
     haystacks = [item.lower() for item in paths] + [item.lower() for item in constraints]
     if any(marker in text for text in haystacks for marker in RISKY_PATH_MARKERS):
         return True
@@ -192,6 +194,17 @@ def _bounded_paths(paths: Sequence[str]) -> tuple[list[str], int]:
 
 def _bounded_strings(values: Sequence[str], limit: int = _MAX_OPTIONS) -> list[str]:
     return [_clip_text(value, _MAX_PATH_LENGTH) for value in list(values)[:limit]]
+
+
+def _as_string_sequence(values: Any, name: str) -> list[str]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a sequence of strings")  # noqa: TRY004 - public call validation
+    items: list[str] = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValueError(f"{name} entries must be strings")  # noqa: TRY004 - public call validation
+        items.append(item)
+    return items
 
 
 def _bounded_count(value: Any) -> int:
@@ -235,8 +248,10 @@ def council_invocation_state(
 ) -> OrchidDecisionState:
     """Build bounded JSON-safe state for a council invocation decision call."""
 
-    paths, path_count = _bounded_paths(target_paths)
-    constraints = _bounded_strings(task_constraints, limit=10)
+    path_list = _as_string_sequence(target_paths, "target_paths")
+    constraint_list = _as_string_sequence(task_constraints, "task_constraints")
+    paths, path_count = _bounded_paths(path_list)
+    constraints = _bounded_strings(constraint_list, limit=10)
     return OrchidDecisionState(
         text=_clip_text(goal),
         payload={
@@ -262,7 +277,10 @@ def diff_risk_state(
 ) -> OrchidDecisionState:
     """Build bounded JSON-safe state for a diff risk decision call."""
 
-    paths, path_count = _bounded_paths(touched_paths)
+    path_list = _as_string_sequence(touched_paths, "touched_paths")
+    include_list = _as_string_sequence(include, "include")
+    exclude_list = _as_string_sequence(exclude, "exclude")
+    paths, path_count = _bounded_paths(path_list)
     counts = normalise_diff_stat(diff_stat)
     return OrchidDecisionState(
         text="classify applied coding diff risk",
@@ -271,8 +289,8 @@ def diff_risk_state(
             "touched_paths": paths,
             "touched_count": path_count,
             "scope": {
-                "include": _bounded_strings(include),
-                "exclude": _bounded_strings(exclude),
+                "include": _bounded_strings(include_list),
+                "exclude": _bounded_strings(exclude_list),
                 "result": "out_of_scope" if out_of_scope else "in_scope",
             },
             "allow_delete": bool(allow_delete),
@@ -352,11 +370,13 @@ class DecisionRunner:
 
         if invocation not in {"decision", "always", "risky"}:
             raise ValueError("invocation must be one of: decision, always, risky")
+        constraints = _as_string_sequence(task_constraints, "task_constraints")
+        paths = _as_string_sequence(target_paths, "target_paths")
         rule = council_invocation_rule(
             enabled=enabled,
             invocation=invocation,
-            task_constraints=task_constraints,
-            target_paths=target_paths,
+            task_constraints=constraints,
+            target_paths=paths,
         )
         if rule is not None:
             value, rule_name = rule
@@ -370,8 +390,8 @@ class DecisionRunner:
             binding,
             goal=goal,
             invocation=invocation,
-            task_constraints=task_constraints,
-            target_paths=target_paths,
+            task_constraints=constraints,
+            target_paths=paths,
             timeout=timeout,
         )
 
@@ -397,12 +417,12 @@ class DecisionRunner:
         ``high``.
         """
 
-        if not isinstance(touched_paths, Sequence) or isinstance(touched_paths, (str, bytes)):
-            raise ValueError("touched_paths must be a sequence of paths")  # noqa: TRY004 - public call validation
-        paths = [str(path) for path in touched_paths]
-        includes = list(include)
-        excludes = list(exclude)
-        if deletion_count is not None and (isinstance(deletion_count, bool) or deletion_count < 0):
+        paths = _as_string_sequence(touched_paths, "touched_paths")
+        includes = _as_string_sequence(include, "include")
+        excludes = _as_string_sequence(exclude, "exclude")
+        if deletion_count is not None and (
+            isinstance(deletion_count, bool) or not isinstance(deletion_count, int) or deletion_count < 0
+        ):
             raise ValueError("deletion_count must be a non-negative integer or None")
         counts = normalise_diff_stat(diff_stat)
         out_of_scope = _out_of_scope(paths, includes, excludes)
@@ -475,17 +495,27 @@ class DecisionRunner:
         return outcome
 
     async def _record(self, outcome: DecisionOutcome, *, id: str | None = None) -> None:
-        payload = {
-            "value": outcome.value,
-            "source": outcome.source,
-            "rule": outcome.rule,
+        value: bool | str = outcome.value
+        if isinstance(value, str):
+            value = _clip_text(value, 100)
+        payload: dict[str, Any] = {
+            "value": value,
+            "source": _clip_text(outcome.source, 32),
+            "rule": _clip_text(outcome.rule, 64) if outcome.rule else None,
             "reason": _clip_text(outcome.reason, _MAX_REASON_LENGTH) if outcome.reason else None,
-            "usage": dict(outcome.usage),
+            "usage": _bounded_usage(outcome.usage),
         }
         text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        while len(text) > 1500 and payload["usage"]:
+            payload["usage"].pop(next(iter(payload["usage"])))
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         if len(text) > 1500:
-            payload["reason"] = _clip_text(payload.get("reason"), _MAX_REASON_LENGTH)
-            text = json.dumps(payload, sort_keys=True, separators=(",", ":"))[:1500]
+            payload["reason"] = _clip_text(payload.get("reason"), 120)
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if len(text) > 1500:
+            payload["reason"] = None
+            text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
         if self._store is None:
             return
         decision = CodingDecision(
@@ -805,6 +835,16 @@ class DecisionRunner:
         result = self._usage_hook(record)
         if inspect.isawaitable(result):
             await result
+
+
+def _bounded_usage(usage: Mapping[str, Any]) -> dict[str, int]:
+    bounded: dict[str, int] = {}
+    for key in sorted(usage)[:8]:
+        value = usage[key]
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        bounded[_clip_text(key, 48)] = max(0, min(value, 1_000_000_000_000))
+    return bounded
 
 
 def _invalid_answer_reason(answer: Any, threshold: float) -> str:
