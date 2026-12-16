@@ -26,6 +26,7 @@ from orchid_ai.config.errors import OrchidConfigError
 from orchid_ai.config.loader import interpolate_env
 from pydantic import ValidationError
 
+from ..decisions.decision_points import register_coding_decision_points
 from .globs import compile_pattern, has_glob_magic
 from .preset import PRESET_VERSION, preset_document
 from .schema import CodingConfig, CompatConfig
@@ -48,6 +49,9 @@ USER_CONFIG_NAMES: tuple[Path, ...] = (
 
 _ROLE_NAMES = ("planner", "implementer", "verifier", "reviewer")
 _ENV_MODEL = "ORCHID_CODING_MODEL"
+
+# Coding decision points must exist before framework config validation references them.
+register_coding_decision_points()
 
 
 class CodingConfigError(ValueError):
@@ -183,12 +187,6 @@ def load_coding_config(
     for _, document in reversed(documents):
         merged_explicit = _deep_merge(merged_explicit, document)
 
-    if "decisions" in merged_explicit:
-        raise CodingConfigError(
-            "a top-level 'decisions:' block is a v1 contract and is not supported in v0; "
-            "remove it from the coding configuration"
-        )
-
     try:
         merged_document: dict[str, Any] = _interpolate_non_coding_document(merged_explicit)
     except OrchidConfigError as exc:
@@ -237,6 +235,9 @@ def load_coding_config(
         if "quota" in merged_coding:
             _require_quota_models(config, merged_document, resolved_models)
 
+    if "decisions" in merged_document or "decision_models" in merged_document:
+        _validate_decisions_block(merged_document)
+
     base_dir = source_path.parent if source_path is not None else search_root
     config = _resolve_effective_paths(config, base_dir=base_dir, home=home_path)
     if repository is not None:
@@ -279,6 +280,19 @@ def load_coding_config(
         resolved_models=dict(resolved_models),
         missing_models=missing_models,
     )
+
+
+def _validate_decisions_block(document: Mapping[str, Any]) -> None:
+    """Validate top-level ``decisions``/``decision_models`` through the framework schema."""
+
+    from orchid_ai.config import OrchidAgentsConfig
+
+    try:
+        OrchidAgentsConfig.model_validate(dict(document))
+    except ValidationError as exc:
+        raise CodingConfigError(f"invalid decisions configuration: {_format_validation_error(exc)}") from exc
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid decisions configuration: {exc}") from exc
 
 
 def _discover_layers(search_root: Path, home: Path) -> list[ConfigLayer]:
