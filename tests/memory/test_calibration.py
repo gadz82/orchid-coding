@@ -19,7 +19,7 @@ from orchid_ai.core.decision import (
 
 from orchid_coding.config.schema import PromotionConfig
 from orchid_coding.memory.evaluator import MemoryEvaluationError
-from orchid_coding.memory.proposal import PromotionProposal
+from orchid_coding.memory.proposal import EvidenceRef, PromotionProposal
 from tests.memory.calibration import (
     CALIBRATION_CASES,
     CALIBRATION_CASES_V1,
@@ -28,6 +28,7 @@ from tests.memory.calibration import (
     CalibrationOutcome,
     CalibrationReport,
     ThresholdResult,
+    assert_valid_dataset,
     dataset_hash,
     dataset_payload,
     evaluate_threshold_sweep,
@@ -106,6 +107,9 @@ def test_calibration_set_is_versioned_labeled_and_valid() -> None:
         assert case.proposal.evidence
         assert case.rationale.strip()
     assert validate_dataset(CALIBRATION_CASES) == ()
+    assert_valid_dataset(CALIBRATION_CASES)
+    with pytest.raises(ValueError):
+        assert_valid_dataset(CALIBRATION_CASES[:-1])
     payload = dataset_payload(CALIBRATION_CASES)
     assert len(payload) == len(CALIBRATION_CASES)
     assert len(dataset_hash(CALIBRATION_CASES)) == 64
@@ -120,17 +124,61 @@ def test_calibration_set_is_versioned_labeled_and_valid() -> None:
     assert len(tiers) >= 2
     assert any(case.proposal.confidence == 0.8 for case in CALIBRATION_CASES)
     assert any(case.proposal.confidence < 0.8 for case in CALIBRATION_CASES)
+    tags = {tag for case in CALIBRATION_CASES for tag in case.tags}
+    assert {"durable", "run_only", "speculative", "overbroad", "global", "conflict", "expired", "stale"} <= tags
 
 
-def test_dataset_validation_rejects_duplicate_ids_and_secret_content() -> None:
+def test_dataset_validation_rejects_duplicates_secrets_and_raw_content() -> None:
     duplicate = (CALIBRATION_CASES[0], CALIBRATION_CASES[0])
     assert any("duplicate case id" in error for error in validate_dataset(duplicate))
-    secret_case = CALIBRATION_CASES[0]
+    base = CALIBRATION_CASES[0]
     leaky = replace(
-        secret_case,
-        proposal=replace(secret_case.proposal, statement="Use api_key=sk-1234567890abcdef1234567890"),
+        base,
+        proposal=replace(base.proposal, statement="Use api_key=sk-1234567890abcdef1234567890"),
     )
     assert any("secret-like" in error for error in validate_dataset((*CALIBRATION_CASES, leaky)))
+    leaky_evidence = replace(
+        base,
+        proposal=replace(
+            base.proposal,
+            evidence=(EvidenceRef("path", "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789"),),
+        ),
+    )
+    assert any("secret-like" in error for error in validate_dataset((*CALIBRATION_CASES, leaky_evidence)))
+    leaky_tag = replace(base, tags=("sk-1234567890abcdef1234567890",))
+    assert any("secret-like" in error for error in validate_dataset((*CALIBRATION_CASES, leaky_tag)))
+    raw_content = replace(
+        base,
+        proposal=replace(base.proposal, statement="def main():\n    return 1"),
+    )
+    assert any("raw repository content" in error for error in validate_dataset((*CALIBRATION_CASES, raw_content)))
+    oversized = replace(base, rationale="x" * 400)
+    assert any("oversized text" in error for error in validate_dataset((*CALIBRATION_CASES, oversized)))
+
+    invalid_meta = [
+        replace(base, expected_scope="other"),
+        replace(base, expected_disposition="maybe"),
+        replace(base, rationale=" "),
+        replace(base, model_tier=" "),
+    ]
+    for broken in invalid_meta:
+        errors = validate_dataset((*CALIBRATION_CASES, broken))
+        assert errors
+    narrow = tuple(
+        replace(
+            base,
+            id=f"narrow_{index}",
+            proposal=replace(base.proposal, statement=f"Narrow synthetic statement {index}."),
+            expected_scope="tenant",
+            expected_disposition="auto",
+        )
+        for index in range(40)
+    )
+    errors = validate_dataset(narrow)
+    assert any("missing coverage for proposal kind" in error for error in errors)
+    assert any("missing coverage for scope" in error for error in errors)
+    assert any("missing coverage for disposition" in error for error in errors)
+    assert any("at least two model tiers" in error for error in errors)
 
 
 @pytest.mark.asyncio
@@ -223,18 +271,23 @@ def test_audit_metrics_are_counts_only() -> None:
             {"status": "rejected", "auto_promoted": True, "human_overridden": True},
             {"status": "conflicted", "auto_promoted": True},
             {"status": "active", "auto_promoted": False},
+            {"status": "stale", "auto_promoted": False, "human_overridden": True},
+            {"status": "active", "auto_promoted": False, "human_overridden": True},
+            {"status": "stale"},
         ]
     )
 
     assert summary == {
-        "total_rows": 5,
+        "total_rows": 8,
         "auto_promoted": 4,
         "auto_promoted_later_stale": 1,
         "auto_promoted_later_rejected": 1,
         "auto_promoted_later_conflicted": 1,
         "human_overridden": 1,
-        "by_status": {"active": 2, "conflicted": 1, "rejected": 1, "stale": 1},
+        "by_status": {"active": 1, "stale": 1, "rejected": 1, "conflicted": 1, "other": 0},
     }
+    with pytest.raises(TypeError):
+        summarize_audit_rows(["not-a-row"])  # type: ignore[list-item]
 
 
 @pytest.mark.asyncio
@@ -307,7 +360,32 @@ async def test_candidate_sweep_selects_only_without_false_positive_regression() 
     )
     assert sweep["baseline"]["name"] == "baseline"
     assert len(sweep["candidates"]) == 2
-    assert sweep["decision"]["decision"] in {"change", "retain"}
+    assert sweep["decision"]["decision"] == "retain"
+    assert len(model.calls) == len(CALIBRATION_CASES_V1)
+    calls_before_weighted = len(model.calls)
+    high_report = sweep["candidates"][1]["report"]
+    assert high_report["summary"]["false_negatives"] > 0
+
+    weighted = await run_candidate_sweep(
+        model,
+        [
+            {"name": "baseline", "baseline": True},
+            {
+                "name": "durability_heavy",
+                "rubric": {
+                    "durability": 0.5,
+                    "generality": 0.15,
+                    "non_obviousness": 0.15,
+                    "evidence_strength": 0.1,
+                    "cost_of_being_wrong": 0.1,
+                },
+            },
+        ],
+        cases=CALIBRATION_CASES_V1,
+    )
+    assert weighted["decision"]["decision"] in {"change", "retain"}
+    assert len(model.calls) - calls_before_weighted == 2 * len(CALIBRATION_CASES_V1)
+    assert weighted["candidates"][1]["report"]["rubric"]["durability"] == 0.5
 
 
 @pytest.mark.asyncio
@@ -494,14 +572,14 @@ def test_committed_calibration_evidence_is_consistent_and_defaults_are_retained(
     assert defaults.rubric.model_dump() == PromotionConfig().rubric.model_dump()
 
 
-def test_offline_dataset_v2_sweep_evidence_is_reproducible() -> None:
+@pytest.mark.asyncio
+async def test_offline_dataset_v2_sweep_evidence_is_reproducible() -> None:
     payload = json.loads((EVIDENCE_DIR / f"{OFFLINE_EVIDENCE_BASENAME}.json").read_text(encoding="utf-8"))
     summary = (EVIDENCE_DIR / f"{OFFLINE_EVIDENCE_BASENAME}.md").read_text(encoding="utf-8")
 
     assert payload["kind"] == "offline-fake-model-calibration-sweep"
     assert payload["dataset_version"] == DATASET_VERSION
     assert payload["dataset_hash"] == dataset_hash(CALIBRATION_CASES)
-    assert payload["defaults_decision"] == "retain"
     report_payload = payload["report"]
     outcomes = tuple(CalibrationOutcome(**item) for item in report_payload["cases"])
     report = CalibrationReport(
@@ -516,14 +594,27 @@ def test_offline_dataset_v2_sweep_evidence_is_reproducible() -> None:
     )
     assert report.to_dict() == report_payload
     assert report.dataset_hash == dataset_hash(CALIBRATION_CASES)
-    assert report.scope_matches == payload["summary"]["scope_matches"]
+    assert payload["summary"] == report.summary_dict()
     sweep = tuple(ThresholdResult(**item) for item in payload["threshold_sweep"])
     assert sweep == tuple(evaluate_threshold_sweep(report, [0.8, 0.9]))
-    assert "## Threshold sweep" in summary
-    assert (
-        "defaults retained" in payload["decision_rationale"].lower()
-        or "retained" in payload["decision_rationale"].lower()
+    recomputed = await run_candidate_sweep(
+        _model(_default_results()),
+        [
+            {"name": "defaults", "baseline": True},
+            {"name": "threshold_0.9", "auto_approve_confidence": 0.9},
+        ],
     )
+    assert payload["decision"] == recomputed["decision"]
+    assert payload["defaults_decision"] == recomputed["decision"]["decision"] == "retain"
+    assert payload["decision_rationale"] == recomputed["decision"]["rationale"]
+    assert recomputed["baseline"]["report"] == report_payload
+    expected_md = (
+        render_summary(report)
+        + "\n"
+        + render_threshold_sweep(sweep)
+        + "\n> Offline fake-model calibration sweep; not a live model measurement. Shipped defaults are retained.\n"
+    )
+    assert summary == expected_md
     assert PromotionConfig().auto_approve_confidence == 0.8
 
 

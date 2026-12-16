@@ -14,7 +14,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from orchid_ai.core.decision import OrchidDecisionError, OrchidDecisionModel
@@ -262,18 +262,27 @@ def _breakdowns(
 
 
 def summarize_audit_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Count structural audit outcomes without copying row content."""
+    """Count structural outcomes of auto-promoted rows without copying content.
 
+    Each caller-supplied row is a structural projection with keys
+    ``auto_promoted`` (bool), ``status`` (``active|stale|rejected|conflicted``)
+    and optional ``human_overridden`` (bool). Unknown status labels collapse to
+    ``other`` and no statement/content is copied.
+    """
+
+    status_buckets = ("active", "stale", "rejected", "conflicted", "other")
     status_counts: Counter[str] = Counter()
     auto_promoted = 0
     human_overridden = 0
     for row in rows:
         if not isinstance(row, Mapping):
             raise TypeError("audit rows must be mappings")
-        if row.get("auto_promoted") is not False:
-            auto_promoted += 1
-        status = str(row.get("status") or "unknown").strip().lower()
-        status_counts[status] += 1
+        if row.get("auto_promoted") is not True:
+            continue
+        auto_promoted += 1
+        raw_status = row.get("status")
+        status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+        status_counts[status if status in status_buckets else "other"] += 1
         if row.get("human_overridden") is True:
             human_overridden += 1
     return {
@@ -283,7 +292,7 @@ def summarize_audit_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "auto_promoted_later_rejected": status_counts.get("rejected", 0),
         "auto_promoted_later_conflicted": status_counts.get("conflicted", 0),
         "human_overridden": human_overridden,
-        "by_status": dict(sorted(status_counts.items())),
+        "by_status": {name: status_counts.get(name, 0) for name in status_buckets},
     }
 
 
@@ -502,6 +511,39 @@ def select_default_decision(
     }
 
 
+def _redistribute_report(
+    report: CalibrationReport,
+    outcomes: Sequence[CalibrationOutcome],
+    threshold: float,
+    cases: Sequence[CalibrationCase],
+) -> CalibrationReport:
+    """Rebuild a report at another threshold from the same model outcomes (no calls)."""
+
+    redistributed: list[CalibrationOutcome] = []
+    for item in outcomes:
+        if item.disposition == "error":
+            redistributed.append(item)
+            continue
+        disposition = _distribution(item.scope, item.confidence, threshold)
+        redistributed.append(
+            replace(
+                item,
+                disposition=disposition,
+                disposition_match=disposition == item.expected_disposition,
+                false_positive=disposition == "auto" and item.expected_disposition != "auto",
+                false_negative=disposition != "auto" and item.expected_disposition == "auto",
+            )
+        )
+    outcome_tuple = tuple(redistributed)
+    breakdowns = _breakdowns(cases, outcome_tuple, threshold) if report.dataset_version is not None else None
+    return replace(
+        report,
+        auto_approve_confidence=threshold,
+        outcomes=outcome_tuple,
+        breakdowns=breakdowns,
+    )
+
+
 async def run_candidate_sweep(
     decision_model: OrchidDecisionModel,
     candidates: Sequence[Mapping[str, Any]],
@@ -510,36 +552,57 @@ async def run_candidate_sweep(
     timeout: float | None = 120.0,
     min_match_improvement: float = DEFAULT_MIN_MATCH_IMPROVEMENT,
 ) -> dict[str, Any]:
-    """Evaluate candidate rubric/threshold configs with the injected model and select a decision.
+    """Evaluate candidate rubric/threshold configs and select a decision.
 
     Each candidate mapping has ``name``, optional ``auto_approve_confidence`` and
     optional ``rubric`` mapping, plus optional ``baseline: True`` to identify the
-    reference candidate. Threshold-only comparisons need no extra model calls.
+    reference. The model is called once per unique rubric over the dataset;
+    threshold-only candidates reuse those outcomes via deterministic
+    redistribution and make no additional model calls.
     """
 
     if not candidates:
         raise ValueError("candidate sweep needs at least one candidate")
-    reports: list[tuple[str, CalibrationReport]] = []
-    baseline_name: str | None = None
+    parsed: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates):
         name = str(candidate.get("name") or f"candidate_{index}")
         threshold = float(candidate.get("auto_approve_confidence", PromotionConfig().auto_approve_confidence))
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("auto_approve_confidence must be a fraction between 0 and 1")
         raw_rubric = candidate.get("rubric")
-        rubric = PromotionRubric(**dict(raw_rubric)) if isinstance(raw_rubric, Mapping) else None
-        report = await run_calibration(
-            decision_model,
-            cases=cases,
-            auto_approve_confidence=threshold,
-            rubric=rubric,
-            timeout=timeout,
+        rubric = PromotionRubric(**dict(raw_rubric)) if isinstance(raw_rubric, Mapping) else PromotionRubric()
+        rubric_key = tuple(sorted(rubric.as_dict().items()))
+        parsed.append(
+            {
+                "name": name,
+                "threshold": threshold,
+                "rubric": rubric,
+                "rubric_key": rubric_key,
+                "baseline": candidate.get("baseline") is True,
+            }
         )
-        reports.append((name, report))
-        if candidate.get("baseline") is True and baseline_name is None:
-            baseline_name = name
-    if baseline_name is None:
-        baseline_name, baseline_report = reports[0]
-    else:
-        baseline_report = dict(reports)[baseline_name]
+    baseline_entry = next((entry for entry in parsed if entry["baseline"]), parsed[0])
+    baseline_name = baseline_entry["name"]
+    rubric_reports: dict[tuple[tuple[str, float], ...], CalibrationReport] = {}
+    reports: list[tuple[str, CalibrationReport]] = []
+    for entry in parsed:
+        key = entry["rubric_key"]
+        base_report = rubric_reports.get(key)
+        if base_report is None:
+            base_report = await run_calibration(
+                decision_model,
+                cases=cases,
+                auto_approve_confidence=baseline_entry["threshold"],
+                rubric=entry["rubric"],
+                timeout=timeout,
+            )
+            rubric_reports[key] = base_report
+        if entry["threshold"] == base_report.auto_approve_confidence:
+            report = base_report
+        else:
+            report = _redistribute_report(base_report, base_report.outcomes, entry["threshold"], cases)
+        reports.append((entry["name"], report))
+    baseline_report = dict(reports)[baseline_name]
     others = [{"name": name, "report": report} for name, report in reports if name != baseline_name]
     decision = select_default_decision(
         baseline_report,

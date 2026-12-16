@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from orchid_coding.memory.proposal import EvidenceRef, PromotionProposal, PromotionScope
@@ -457,7 +457,7 @@ _V2_ADDITIONS: tuple[CalibrationCase, ...] = (
         "run",
         "Expired guidance that should not be promoted.",
         model_tier="small",
-        tags=("expired", "convention"),
+        tags=("expired", "stale", "convention"),
     ),
     _case(
         "v2_tenant_strong_plugin_fact",
@@ -519,8 +519,28 @@ def dataset_hash(cases: Sequence[CalibrationCase] = CALIBRATION_CASES_V2) -> str
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _text_fields(case: CalibrationCase) -> tuple[tuple[str, str], ...]:
+    fields: list[tuple[str, str]] = [
+        ("id", case.id),
+        ("statement", case.proposal.statement),
+        ("rationale", case.rationale),
+        ("model_tier", case.model_tier),
+    ]
+    fields.extend((f"tags[{index}]", tag) for index, tag in enumerate(case.tags))
+    fields.extend((f"evidence[{index}].value", item.value) for index, item in enumerate(case.proposal.evidence))
+    fields.extend((f"evidence[{index}].kind", item.kind) for index, item in enumerate(case.proposal.evidence))
+    return tuple(fields)
+
+
+def _contains_raw_repository_content(field: str, value: str) -> bool:
+    if "\n" in value or "\r" in value or "```" in value:
+        return True
+    limit = {"statement": 400, "rationale": 300}.get(field, 200)
+    return len(value) > limit
+
+
 def validate_dataset(cases: Sequence[CalibrationCase] = CALIBRATION_CASES_V2) -> tuple[str, ...]:
-    """Return schema/coverage/hashable validation errors (empty when valid)."""
+    """Return schema/coverage/raw-content validation errors (empty when valid)."""
 
     errors: list[str] = []
     if len(cases) < MINIMUM_CASES:
@@ -546,8 +566,11 @@ def validate_dataset(cases: Sequence[CalibrationCase] = CALIBRATION_CASES_V2) ->
             errors.append(f"{case.id}: proposal needs at least one evidence reference")
         if not case.model_tier.strip():
             errors.append(f"{case.id}: model_tier must be non-empty")
-        if redact_secrets(case.proposal.statement)[1] or redact_secrets(case.rationale)[1]:
-            errors.append(f"{case.id}: secret-like content is not allowed")
+        for field, value in _text_fields(case):
+            if not isinstance(value, str) or redact_secrets(value)[1]:
+                errors.append(f"{case.id}: secret-like content is not allowed in {field}")
+            elif _contains_raw_repository_content(field, value):
+                errors.append(f"{case.id}: raw repository content or oversized text is not allowed in {field}")
         kinds[case.proposal.kind] += 1
         scopes.add(case.expected_scope)
         dispositions.add(case.expected_disposition)
@@ -570,13 +593,3 @@ def assert_valid_dataset(cases: Sequence[CalibrationCase] = CALIBRATION_CASES_V2
     errors = validate_dataset(cases)
     if errors:
         raise ValueError("invalid calibration dataset: " + "; ".join(errors))
-
-
-def case_kind(case: CalibrationCase) -> str:
-    return case.proposal.kind
-
-
-def case_metadata(cases: Iterable[CalibrationCase]) -> Mapping[str, Mapping[str, Any]]:
-    return {
-        case.id: {"kind": case.proposal.kind, "model_tier": case.model_tier, "tags": tuple(case.tags)} for case in cases
-    }

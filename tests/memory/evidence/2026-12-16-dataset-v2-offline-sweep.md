@@ -1,9 +1,9 @@
 # Promotion rubric calibration report
 
-- Model: `fake/offline-calibration-model`
+- Model: `fake/calibration-model`
 - Provider: `fake`
 - Auto-approve confidence: `0.80`
-- Dataset: v2 (`6484e3cc2e02f13d83993482b697d1c49e12e855e95ccfcfdafab8c142ba05b2`)
+- Dataset: v2 (`4331272385d30692f733c46a6d72e1a6eb9359888631cfb000c90a9c37a44b6a`)
 - Cases: 40
 - Scope accuracy: 40/40 (100%)
 - Disposition accuracy: 40/40 (100%)
@@ -33,7 +33,7 @@
 | `by_kind` | `gotcha` | 7 | 7 | 7 | 0 | 0 | 0 |
 | `by_kind` | `repo_fact` | 10 | 10 | 10 | 0 | 0 | 0 |
 | `by_kind` | `skill_refinement` | 3 | 3 | 3 | 0 | 0 | 0 |
-| `by_model` | `fake/offline-calibration-model` | 40 | 40 | 40 | 0 | 0 | 0 |
+| `by_model` | `fake/calibration-model` | 40 | 40 | 40 | 0 | 0 | 0 |
 | `by_model_tier` | `large` | 5 | 5 | 5 | 0 | 0 | 0 |
 | `by_model_tier` | `mid` | 11 | 11 | 11 | 0 | 0 | 0 |
 | `by_model_tier` | `small` | 24 | 24 | 24 | 0 | 0 | 0 |

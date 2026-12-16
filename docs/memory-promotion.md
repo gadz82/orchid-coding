@@ -34,9 +34,12 @@ false negatives, errors and mean score, plus `dataset_version`/`dataset_hash` an
 defaults change only when false positives do not regress and disposition matches improve by at
 least 10 percentage points (`min_match_improvement = 0.10`); otherwise defaults are retained with
 a documented rationale and locked by tests. Optional read-only audit metrics
-(`summarize_audit_rows`) count auto-promoted rows that later became stale/rejected/conflicted or
-were human-overridden using explicitly supplied structural rows only (no statements/content
-persisted in evidence).
+(`summarize_audit_rows`) accept caller-supplied structural projections with
+`auto_promoted` (bool), `status` (`active`/`stale`/`rejected`/`conflicted`, unknown values collapse to
+`other`) and optional `human_overridden` (bool), and count only auto-promoted rows (stale/rejected/
+conflicted/human-overridden) without copying statements or row content. The dataset tags cover
+global, conflict, expired and stale cases, and validation rejects secrets across ids, statements,
+rationales, tags and evidence plus multiline/code-block or oversized raw repository content.
 
 Unit tests inject a fake decision model (no live call); an explicit operator run selects a real
 model with `ORCHID_PROMOTION_MODEL` and may select `--dataset v1|v2`, `--thresholds 0.7,0.8,0.9`
@@ -51,7 +54,7 @@ ORCHID_PROMOTION_MODEL=ollama_chat/qwen2.5-coder:7b \
 ```
 
 An offline fake-model runner smoke artifact for dataset v2 (40 cases, hash
-`6484e3cc2e02f13d...`, threshold sweep 0.8 vs 0.9, defaults retained) is checked in at
+`4331272385d30692...`, threshold sweep 0.8 vs 0.9, defaults retained) is checked in at
 `tests/memory/evidence/2026-12-16-dataset-v2-offline-sweep.{json,md}`. It is explicitly labelled
 offline synthetic evidence, not a live model measurement; its aggregates/hash/sweep are recomputed
 by tests. The real-model P-127 evidence below remains the historical live baseline.
