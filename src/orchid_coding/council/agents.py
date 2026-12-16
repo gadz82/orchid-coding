@@ -164,11 +164,13 @@ def _resolve_role(
     if fallback is not None and (not isinstance(fallback, str) or not fallback.strip()):
         raise CouncilConfigError(f"coding.council agent {agent_name!r} has a blank fallback_model")
     raw_temperature = getattr(llm, "temperature", 0.2)
-    if (
-        isinstance(raw_temperature, bool)
-        or not isinstance(raw_temperature, (int, float))
-        or not math.isfinite(float(raw_temperature))
-    ):
+    if isinstance(raw_temperature, bool) or not isinstance(raw_temperature, (int, float)):
+        raise CouncilConfigError(f"coding.council agent {agent_name!r} has an invalid temperature")
+    try:
+        temperature = float(raw_temperature)
+    except OverflowError as exc:
+        raise CouncilConfigError(f"coding.council agent {agent_name!r} has an invalid temperature") from exc
+    if not math.isfinite(temperature):
         raise CouncilConfigError(f"coding.council agent {agent_name!r} has an invalid temperature")
     raw_retries = getattr(llm, "retry_attempts", 0)
     if isinstance(raw_retries, bool) or not isinstance(raw_retries, int) or raw_retries < 0:
@@ -178,7 +180,7 @@ def _resolve_role(
         agent=agent_name,
         model=model.strip(),
         fallback_model=fallback.strip() if isinstance(fallback, str) and fallback.strip() else None,
-        temperature=float(raw_temperature),
+        temperature=temperature,
         retry_attempts=raw_retries,
         prompt=prompt,
     )

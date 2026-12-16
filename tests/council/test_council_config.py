@@ -178,6 +178,15 @@ def test_resolve_council_roles_rejects_invalid_temperature_and_retry_on_fakes() 
                 )
             ),
         )
+    with pytest.raises(CouncilConfigError, match="temperature"):
+        resolve_council_roles(
+            _council(),
+            _agents(
+                council_a=SimpleNamespace(
+                    prompt="p", llm=SimpleNamespace(model="m", temperature=10**400, retry_attempts=0)
+                )
+            ),
+        )
     with pytest.raises(CouncilConfigError, match="retry_attempts"):
         resolve_council_roles(
             _council(),

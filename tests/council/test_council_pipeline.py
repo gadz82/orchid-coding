@@ -656,6 +656,7 @@ async def test_propose_candidate_rejects_non_finite_latency_mixed_usage_and_bad_
     invalid_results = [
         CouncilProposal(proposal="ok", agent="a", model="m", latency_ms=float("nan")),
         CouncilProposal(proposal="ok", agent="a", model="m", latency_ms=float("inf")),
+        CouncilProposal(proposal="ok", agent="a", model="m", latency_ms=10**400),
         CouncilProposal(proposal="ok", agent="a", model="m", latency_ms="bad"),  # type: ignore[arg-type]
         {"proposal": "ok", "agent": "a", "model": "m", "usage": {1: 2, "x": 3}},  # type: ignore[dict-item]
     ]
@@ -1022,6 +1023,9 @@ async def test_judge_callable_can_return_an_orchid_decision_result() -> None:
         {"label": "proposal_0", "confidence": 0.9, "latency_ms": "bad"},
         {"label": "proposal_0", "confidence": 0.9, "usage": {1: 2, "x": 3}},
         {"label": "proposal_0", "confidence": 0.9, "probabilities": {"proposal_0": float("nan")}},
+        JudgeVerdict(label="proposal_0", confidence=10**400),
+        JudgeVerdict(label="proposal_0", confidence=0.9, latency_ms=10**400),
+        {"label": "proposal_0", "confidence": 0.9, "latency_ms": 10**400},
     ],
 )
 async def test_judge_callable_malformed_latency_and_usage_are_typed_errors(verdict: Any) -> None:

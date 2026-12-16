@@ -229,7 +229,13 @@ def _coerce_proposal(result: Any, *, request: ProposalRequest) -> CouncilProposa
     model = proposal.model if isinstance(proposal.model, str) and proposal.model.strip() else request.model
     summary = proposal.summary if isinstance(proposal.summary, str) else ""
     latency = proposal.latency_ms
-    if isinstance(latency, bool) or not isinstance(latency, (int, float)) or not math.isfinite(latency) or latency < 0:
+    if isinstance(latency, bool) or not isinstance(latency, (int, float)):
+        raise CouncilStepError("council proposal latency_ms must be a finite non-negative number")
+    try:
+        latency_value = float(latency)
+    except OverflowError as exc:
+        raise CouncilStepError("council proposal latency_ms must be a finite non-negative number") from exc
+    if not math.isfinite(latency_value) or latency_value < 0:
         raise CouncilStepError("council proposal latency_ms must be a finite non-negative number")
     return CouncilProposal(
         proposal=text[:COUNCIL_MAX_PROPOSAL_CHARS],
@@ -237,7 +243,7 @@ def _coerce_proposal(result: Any, *, request: ProposalRequest) -> CouncilProposa
         model=_clip(model, _MAX_ITEM_CHARS),
         summary=_clip(summary, _MAX_SUMMARY_CHARS),
         usage=_coerce_usage(proposal.usage),
-        latency_ms=float(latency),
+        latency_ms=latency_value,
         fallback=bool(proposal.fallback),
     )
 

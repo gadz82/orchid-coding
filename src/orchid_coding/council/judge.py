@@ -92,7 +92,15 @@ def _confidence(value: Any, *, provider: str) -> float:
             provider=provider,
             retryable=False,
         )
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise OrchidDecisionError(
+            "council judge confidence must be finite and within [0, 1]",
+            code="invalid_response",
+            provider=provider,
+            retryable=False,
+        ) from exc
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         raise OrchidDecisionError(
             "council judge confidence must be finite and within [0, 1]",
@@ -142,7 +150,15 @@ def _latency(value: Any, *, provider: str) -> float:
             provider=provider,
             retryable=False,
         )
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise OrchidDecisionError(
+            "council judge latency_ms must be finite and non-negative",
+            code="invalid_response",
+            provider=provider,
+            retryable=False,
+        ) from exc
     if not math.isfinite(number) or number < 0:
         raise OrchidDecisionError(
             "council judge latency_ms must be finite and non-negative",
@@ -205,18 +221,21 @@ class JudgeDecisionModel(OrchidDecisionModel):
             raise ValueError("judge provider must be non-empty")
         if not isinstance(model, str) or not model.strip():
             raise ValueError("judge model must be non-empty")
-        if timeout is not None and (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ValueError("judge timeout must be a positive finite number or None")
+        timeout_value: float | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ValueError("judge timeout must be a positive finite number or None")
+            try:
+                timeout_value = float(timeout)
+            except OverflowError as exc:
+                raise ValueError("judge timeout must be a positive finite number or None") from exc
+            if not math.isfinite(timeout_value) or timeout_value <= 0:
+                raise ValueError("judge timeout must be a positive finite number or None")
         self._judge = judge
         self._labels = validate_council_labels(labels) if labels is not None else None
         self._provider = provider.strip()
         self._model = model.strip()
-        self._timeout = float(timeout) if timeout is not None else None
+        self._timeout = timeout_value
 
     @property
     def labels(self) -> tuple[str, ...] | None:
