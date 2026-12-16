@@ -561,6 +561,10 @@ def _inject_model(
         raise CodingConfigError(
             f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
         )
+    if isinstance(llm, Mapping):
+        existing_model = llm.get("model")
+        if isinstance(existing_model, str) and existing_model.strip() == model:
+            return
     default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
     base = dict(default_llm) if isinstance(default_llm, Mapping) else {}
     base.update(dict(llm) if isinstance(llm, Mapping) else {})

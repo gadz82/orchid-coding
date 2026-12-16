@@ -469,6 +469,48 @@ def test_overridden_unset_env_placeholder_in_lower_layer_is_not_interpolated(tmp
     assert loaded.resolved_models["implementer"] == "user/implementer"
 
 
+def test_explicit_agent_models_do_not_inherit_defaults_llm_fields(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {
+            "defaults": {
+                "llm": {
+                    "model": "default/model",
+                    "fallback_model": "default/fallback",
+                    "temperature": 0.7,
+                }
+            },
+            "agents": {
+                "planner": {"prompt": "Plan.", "llm": {"model": "planner/model"}},
+                "implementer": {"prompt": "Implement.", "llm": {"model": "implementer/model"}},
+                "verifier": {"prompt": "Verify.", "llm": {"model": "verifier/model"}},
+            },
+            "coding": {
+                "workspace": {"repository": str(repo)},
+                "quota": {
+                    "models": {
+                        "planner/model": {"role": "complex", "limits": {"5h": 1000}},
+                        "implementer/model": {"role": "bulk", "limits": {"5h": 1000}},
+                        "verifier/model": {"role": "review", "limits": {"5h": 1000}},
+                    }
+                },
+            },
+        },
+    )
+
+    loaded = load_coding_config(config_path, env={})
+
+    assert loaded.resolved_models == {
+        "planner": "planner/model",
+        "implementer": "implementer/model",
+        "verifier": "verifier/model",
+    }
+    assert loaded.merged_document["agents"]["planner"]["llm"] == {"model": "planner/model"}
+    assert "fallback_model" not in loaded.merged_document["agents"]["planner"]["llm"]
+
+
 def test_repository_agent_without_model_falls_through_to_user_agent_model(
     tmp_path: Path,
 ) -> None:
