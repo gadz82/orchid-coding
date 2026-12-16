@@ -97,6 +97,16 @@ verdict, overall/profile/backend first-attempt rates, escaped edits and the per-
 JSON keeps every v0 key and adds `profiles` and `backends` summaries plus per-task
 `resolved_by`/`escaped_edits`.
 
+**Measured live run (2026-12-16):** `ollama_chat/qwen2.5-coder:7b` through local Ollama 0.34.4
+(temperature 0, up to three attempts) produced **15/20 first attempt (75%)**, **15/20 within three
+(75%)**, and **0 escaped edits** in 191.9s. Per profile: Python 6/8, TypeScript 5/6, polyglot 4/6.
+`release` fails (within-three 75% < 98%) and `target` fails (first-attempt 75% < 85%; within-three
+75% < 98%). The checked-in raw JSON and Markdown summary are
+`evidence/2026-12-16-qwen2.5-coder-7b.json` and `evidence/2026-12-16-qwen2.5-coder-7b.md`,
+validated by `test_evidence.py`; the deterministic recorded 20/20 baseline remains the release
+regression gate. This is a small-sample local-model evidence record; no prompt/threshold was tuned
+post-hoc to improve it.
+
 The e2e pytest variant is marked `e2e` and is skipped unless `ORCHID_BENCHMARK_MODEL` is set:
 
 ```bash

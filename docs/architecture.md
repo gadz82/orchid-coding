@@ -34,7 +34,7 @@ surface are adapters outside the package.
 | Host tools | `host/policy.py`, `host/executor.py` | Declared argv prefixes, SHA-256 pinning, env allowlist and audit rows. |
 | Quota | `quota/ledger.py`, `quota/counting.py`, `quota/policy.py` | Window ledger, usage counting and downgrade/stop policy. |
 | Roles | `agents/roles.py`, `agents/prompts.py`, `agents/reviewer.py` | Resolve planner/implementer/verifier and optional independent reviewer; render deterministic JSON contracts and reviewer prompt/parser. |
-| Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py`, `memory/service.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, deterministic gates and the composition service that audits, persists, tenant-filters and demotes stale memory on use. |
+| Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py`, `memory/service.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, deterministic gates and the composition service that audits, persists, tenant-filters and demotes stale memory on use. Calibration evidence/default decision: [`memory-promotion.md`](memory-promotion.md). |
 | Code RAG | `rag/chunker.py` | Opt-in one-document-per-symbol chunker and tenant-scoped `OrchidVectorWriter`/`Reader` adapter with source-hash revalidation. |
 | Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal, reconciliation, idempotent feedback signals and live-session heartbeat/polling. |
 | HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads, capped diff, async submit and store-CAS approvals. |

@@ -292,7 +292,9 @@ cover stored lifecycle statuses (`proposed`, `merged`/merge decisions, `conflict
 `tenant_key` (global unowned memory is shared); active memory is revalidated on task-context build,
 demoted to stale with a `memory_stale` decision, excluded from prompts and listed as stale in the report. Malformed proposals or
 gate inputs raise `promotion_invalid`; there is no separate `promotion_conflict` error (a conflict
-is the `escalate` decision persisted as a `conflicted` row).
+is the `escalate` decision persisted as a `conflicted` row). Promotion rubric calibration
+evidence and the measured decision to retain the default weights and `auto_approve_confidence`
+are documented in [`memory-promotion.md`](memory-promotion.md).
 
 ## `rag`
 
