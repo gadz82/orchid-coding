@@ -42,6 +42,7 @@ from ..run.events import (
     VERIFICATION_RESULT,
     VERIFICATION_STARTED,
 )
+from ..security.redaction import redact_secrets, redact_value
 from .render import ColorMode, render_metadata, render_status, status_token
 from .theme import paint
 
@@ -50,6 +51,7 @@ __all__ = [
     "MAX_RECONNECTS",
     "STOP_EVENT_TYPES",
     "event_json_line",
+    "iter_live_run_events",
     "iter_run_events",
     "render_final_status",
     "render_no_events",
@@ -108,12 +110,60 @@ _EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     APPROVAL_PENDING: ("approval_id", "kind", "task_id", "risk", "summary"),
     APPROVAL_DECIDED: ("approval_id", "kind", "task_id", "decision", "remember"),
 }
-_ABS_PATH = re.compile(r"(?<![\w./-])/(?:[^\s\"'<>]+)")
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_WHITESPACE = re.compile(r"\s+")
+_SPACED_POSIX_PATH = re.compile(r"(?<![\w./-])/(?:[^/\n\"'<>|;,]+/)+[^/\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b")
+_POSIX_PATH = re.compile(r"(?<![\w./-])/(?:[^\s\"'<>|;,]+)")
+_SPACED_WINDOWS_PATH = re.compile(
+    r"(?:(?:[A-Za-z]:\\|\\\\)(?:[^\\\n\"'<>|;,]+\\+)*[^\\\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b)"
+)
+_WINDOWS_PATH = re.compile(r"(?:(?:[A-Za-z]:\\|\\\\)[^\s\"'<>|;,]+)")
+_OMIT_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "content",
+        "context_content",
+        "diff",
+        "messages",
+        "model_output",
+        "new_text",
+        "output",
+        "prompt",
+        "raw_model_output",
+        "raw_output",
+        "source",
+        "before_text",
+        "after_text",
+    }
+)
 
 
 def _clip(value: Any, limit: int = _MAX_FIELD_CHARS) -> str:
     text = "" if value is None else str(value)
     return text[:limit] if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _basename(path: str) -> str:
+    cleaned = path.replace("\\", "/").rstrip("/")
+    return cleaned.rsplit("/", 1)[-1] or "."
+
+
+def _scrub_paths(text: str) -> str:
+    text = _SPACED_WINDOWS_PATH.sub(lambda match: _basename(match.group(0)), text)
+    text = _WINDOWS_PATH.sub(lambda match: _basename(match.group(0)), text)
+    text = _SPACED_POSIX_PATH.sub(lambda match: _basename(match.group(0)), text)
+    text = _POSIX_PATH.sub(lambda match: _basename(match.group(0)), text)
+    return text
+
+
+def _sanitize_text(value: Any, limit: int = _MAX_FIELD_CHARS) -> str:
+    text = "" if value is None else str(value)
+    text = _ANSI_ESCAPE.sub("", text)
+    text = redact_secrets(text)[0]
+    text = _scrub_paths(text)
+    text = _CONTROL_CHARS.sub(" ", text)
+    text = _WHITESPACE.sub(" ", text).strip()
+    return _clip(text, limit)
 
 
 def _plain_value(value: Any, limit: int = _MAX_FIELD_CHARS) -> str:
@@ -123,13 +173,11 @@ def _plain_value(value: Any, limit: int = _MAX_FIELD_CHARS) -> str:
         return ""
     if isinstance(value, (Mapping, list, tuple)):
         try:
-            rendered = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+            rendered = json.dumps(redact_value(value), sort_keys=True, separators=(",", ":"), default=str)
         except (TypeError, ValueError):
-            rendered = str(value)
-        return _clip(rendered, limit)
-    text = str(value)
-    text = _ABS_PATH.sub(lambda match: match.group(0).rsplit("/", 1)[-1] or ".", text)
-    return _clip(text, limit)
+            rendered = str(redact_value(value))
+        return _sanitize_text(rendered, limit)
+    return _sanitize_text(value, limit)
 
 
 def _envelope_field(envelope: Any, name: str, default: Any = None) -> Any:
@@ -180,7 +228,8 @@ def _event_details(event_type: str, payload: Mapping[str, Any]) -> str:
     if fields is not None:
         keys = fields
     else:
-        keys = tuple(sorted(str(key) for key in payload)[:_MAX_FIELD_KEYS])
+        safe_keys = [str(key) for key in sorted(payload, key=str) if str(key).lower() not in _OMIT_PAYLOAD_KEYS]
+        keys = tuple(safe_keys[:_MAX_FIELD_KEYS])
     parts: list[str] = []
     for key in keys:
         if key not in payload:
@@ -213,16 +262,16 @@ def _event_token(event_type: str, payload: Mapping[str, Any]) -> str:
 def render_progress_event(envelope: Any, *, mode: ColorMode = "plain") -> str:
     """Render one event envelope as a bounded human progress line."""
 
-    event_type = str(_envelope_field(envelope, "type", "event"))
+    event_type = _sanitize_text(_envelope_field(envelope, "type", "event"), 64) or "event"
     seq = _envelope_field(envelope, "seq", "")
-    timestamp = _envelope_field(envelope, "timestamp", "")
+    timestamp = _sanitize_text(_envelope_field(envelope, "timestamp", ""), 48)
     payload_raw = _envelope_field(envelope, "payload", {})
     payload = payload_raw if isinstance(payload_raw, Mapping) else {}
     head_parts: list[str] = []
     if timestamp:
-        head_parts.append(_clip(timestamp, 48))
+        head_parts.append(timestamp)
     if seq not in (None, ""):
-        head_parts.append(f"[#{_clip(seq, 24)}]")
+        head_parts.append(f"[#{_sanitize_text(seq, 24)}]")
     head = " ".join(head_parts)
     prefix = f"{head} {event_type}" if head else event_type
     details = _event_details(event_type, payload)
@@ -234,7 +283,7 @@ def render_progress_event(envelope: Any, *, mode: ColorMode = "plain") -> str:
 def event_json_line(envelope: Any) -> str:
     """Serialize one envelope as canonical ANSI-free JSON-lines."""
 
-    canonical = _json_safe(_envelope_dict(envelope))
+    canonical = _json_safe(redact_value(_envelope_dict(envelope)))
     return json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -388,8 +437,13 @@ async def _watch_stream(
     if result is None:
         return
     if hasattr(result, "__aiter__"):
-        async for item in result:
-            yield item
+        try:
+            async for item in result:
+                yield item
+        finally:
+            close = getattr(result, "aclose", None)
+            if callable(close):
+                await close()
         return
     if isinstance(result, (str, bytes, bytearray)):
         raise TypeError("watch_events must return an async iterator of event envelopes")
@@ -532,12 +586,96 @@ async def iter_run_events(
                 continue
             if status_getter is None:
                 return
-            status_value, _result = await _read_status(status_getter)
+            try:
+                status_value, _result = await _read_status(status_getter)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _non_retryable(exc):
+                    raise
+                attempts += 1
+                if attempts > max_reconnects:
+                    raise
+                delay = min(poll_interval * (2 ** (attempts - 1)), _MAX_BACKOFF_SECONDS)
+                await _call_sleep(sleep_fn, delay)
+                continue
             if status_value is None:
                 return
             if str(status_value) in _TERMINAL_STATUSES or str(status_value) == "paused":
                 return
             await _call_sleep(sleep_fn, poll_interval)
+
+
+async def iter_live_run_events(
+    source: Any = None,
+    run_id: str = "",
+    *,
+    after: int = 0,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    sleep: Callable[[float], Any] | None = None,
+    keep_going: Callable[[], bool] | None = None,
+    event_source: Any | None = None,
+    max_reconnects: int = MAX_RECONNECTS,
+) -> AsyncIterator[Any]:
+    """Live progress follow loop tolerant of pre-row readiness and empty first polls.
+
+    Unlike ``watch`` (which treats an unknown/pre-v2 run as final), sync/REPL
+    progress runs against a known in-flight task: ``run_not_found`` before the
+    facade creates its run row, and clean empty streams before the first event
+    arrives are retried while ``keep_going()`` is true with bounded backoff.
+    """
+
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise ValueError("after must be a non-negative integer")
+    if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)):
+        raise ValueError("poll_interval must be a positive finite number")  # noqa: TRY004 - public validation
+    poll_interval = float(poll_interval)
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        raise ValueError("poll_interval must be a positive finite number")
+    sleep_fn = sleep or asyncio.sleep
+    cursor = after
+    retries = 0
+    while True:
+        if keep_going is not None and not keep_going():
+            return
+        try:
+            async for raw in iter_run_events(
+                source,
+                run_id,
+                after=cursor,
+                poll_interval=poll_interval,
+                sleep=sleep_fn,
+                max_reconnects=max_reconnects,
+                event_source=event_source,
+            ):
+                seq = _event_seq(raw)
+                if seq is None or seq <= cursor:
+                    continue
+                cursor = seq
+                retries = 0
+                yield raw
+                if str(_envelope_field(raw, "type", "")) in STOP_EVENT_TYPES:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            if keep_going is None or not keep_going():
+                raise
+            retries += 1
+            if _non_retryable(exc) and getattr(exc, "code", None) != "run_not_found":
+                raise
+            if getattr(exc, "code", None) != "run_not_found" and retries > max_reconnects:
+                raise
+            delay = min(poll_interval * (2 ** min(max(retries - 1, 0), 5)), _MAX_BACKOFF_SECONDS)
+            await _call_sleep(sleep_fn, delay)
+            continue
+        else:
+            if keep_going is None or not keep_going():
+                return
+            await _call_sleep(sleep_fn, poll_interval)
+            continue
 
 
 def _status_text_of(result: Any) -> str | None:
@@ -559,6 +697,37 @@ def _result_field(result: Any, name: str) -> Any:
 
 
 # ORCHID-MEM: 01a28056-e7db-761c-b93e-9e4ec8761148 — Event follow loop and watch command core: cursor replay, reconnect, JSON-lines, pre-v2 fallback and exit mapping.
+async def _history_exists(coder: Any, run_id: str, event_source: Any | None) -> bool:
+    for source in (event_source, coder):
+        if source is None:
+            continue
+        method = getattr(source, "run_events", None)
+        if not callable(method):
+            continue
+        try:
+            kwargs: dict[str, Any] = {}
+            if _accepts_keyword(method, "after"):
+                kwargs["after"] = 0
+            if _accepts_keyword(method, "limit"):
+                kwargs["limit"] = 1
+            result = method(run_id, **kwargs) if kwargs else method(run_id)
+            result = await _maybe_await(result)
+            if result is None:
+                return False
+            if hasattr(result, "__aiter__"):
+                async for item in result:
+                    return item is not None
+                return False
+            if isinstance(result, (str, bytes, bytearray)):
+                return False
+            return bool(list(result))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - history probe is best effort
+            return False
+    return False
+
+
 async def watch_run(
     coder: Any,
     run_id: str,
@@ -656,6 +825,23 @@ async def watch_run(
 
     if events_seen == 0:
         final_status = status_text or "unknown"
+        if await _history_exists(coder, run_id, event_source):
+            if not json_output:
+                emit_fn(
+                    render_metadata(
+                        f"--after {after} is past the latest recorded event; showing final status",
+                        mode=color_mode,
+                    )
+                )
+                emit_fn(
+                    render_final_status(
+                        final_status,
+                        report_path=report_path,
+                        approval_id=approval_id,
+                        mode=color_mode,
+                    )
+                )
+            return watch_exit_code(final_status, str(detail) if detail else None)
         if json_output:
             emit_fn(
                 status_fallback_line(

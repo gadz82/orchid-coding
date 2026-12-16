@@ -165,7 +165,10 @@ paused); JSON mode prints exactly one fallback line:
 {"payload":{"events":[],"report_path":"...","status":"completed"},"run_id":"run-1","seq":0,"timestamp":"...","type":"run.status"}
 ```
 
-The fallback never fabricates event history. Reconnect resumes from the last seen `seq` after
+The fallback never fabricates event history and is only used when the run has no recorded events.
+If `--after` is past the latest recorded event, human mode prints final status/report/approval
+lines (with a cursor-past-latest note) instead of `no events recorded`, and JSON mode emits no
+event lines. Reconnect resumes from the last seen `seq` after
 transient read failures with bounded exponential backoff (base `poll_interval`, capped at 2s,
 bounded retry count), deduplicates by sequence and stops on terminal/paused events, disconnect,
 Ctrl-C or EOF without aborting the run. Paused runs stop at `run.paused`.

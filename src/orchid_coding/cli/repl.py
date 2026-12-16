@@ -46,7 +46,7 @@ from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.query import search as search_symbols
 from ..symbols.repo_map import RepoMap, RepoMapBuilder
 from .approvals import InlineApprovals, Output
-from .progress import DEFAULT_POLL_INTERVAL, iter_run_events, render_progress_event
+from .progress import DEFAULT_POLL_INTERVAL, iter_live_run_events, render_progress_event
 from .render import (
     ColorMode,
     render_diff,
@@ -641,6 +641,7 @@ class CodingRepl:
         self._progress_task: asyncio.Task[Any] | None = None
         self._progress_run_id: str | None = None
         self._progress_cursors: dict[str, int] = {}
+        self._progress_buffer: list[str] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
@@ -692,6 +693,7 @@ class CodingRepl:
 
     async def _shutdown(self) -> None:
         await self._stop_progress()
+        self._progress_buffer.clear()
         if self._run_task is not None:
             task, self._run_task = self._run_task, None
             if not task.done():
@@ -928,6 +930,8 @@ class CodingRepl:
                     pass
                 except Exception:  # noqa: BLE001, S110 - a failed reader must not hide the run result
                     pass
+            if self._pending_input is None:
+                self._flush_progress_buffer()
             await self._finish_run_task(task)
             return self._quit_requested
         if progress is not None and progress in done:
@@ -935,6 +939,7 @@ class CodingRepl:
             if reader not in done:
                 return False
         self._pending_input = None
+        self._flush_progress_buffer()
         try:
             raw = reader.result()
         except EOFError:
@@ -960,24 +965,53 @@ class CodingRepl:
         self._progress_run_id = run_id
         self._progress_task = asyncio.create_task(self._progress_reader(run_id, after))
 
+    def _render_progress_line(self, envelope: Any) -> str | None:
+        try:
+            return render_progress_event(envelope, mode=self._color_mode)
+        except Exception:  # noqa: BLE001 - rendering must never change the run or session
+            return None
+
+    def _emit_progress_line(self, line: str) -> None:
+        if self._pending_input is not None and not self._pending_input.done():
+            if len(self._progress_buffer) >= 200:
+                self._progress_buffer = self._progress_buffer[-199:]
+            self._progress_buffer.append(line)
+            return
+        self._output(line)
+
+    def _flush_progress_buffer(self) -> None:
+        if not self._progress_buffer:
+            return
+        lines, self._progress_buffer = self._progress_buffer, []
+        for line in lines:
+            self._output(line)
+
     async def _progress_reader(self, run_id: str, after: int) -> None:
         try:
-            async for envelope in iter_run_events(
+            async for envelope in iter_live_run_events(
                 self._facade,
                 run_id,
                 after=after,
                 poll_interval=self._progress_poll_interval,
                 sleep=self._progress_sleep,
+                keep_going=lambda: (
+                    self._task_run_id == run_id
+                    and self._active_run_id == run_id
+                    and self._run_task is not None
+                    and not self._run_task.done()
+                ),
             ):
                 seq = envelope.get("seq") if isinstance(envelope, Mapping) else getattr(envelope, "seq", None)
                 if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0:
                     self._progress_cursors[run_id] = max(self._progress_cursors.get(run_id, 0), seq)
-                self._output(render_progress_event(envelope, mode=self._color_mode))
+                line = self._render_progress_line(envelope)
+                if line is not None:
+                    self._emit_progress_line(line)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - progress must never alter the run or session
             code = getattr(exc, "code", None) or type(exc).__name__
-            self._output(
+            self._emit_progress_line(
                 render_warning(f"progress unavailable ({code}); the run continues", mode=self._color_mode, prefix="")
             )
 
@@ -997,19 +1031,37 @@ class CodingRepl:
         if not callable(method):
             return
         cursor = self._progress_cursors.get(run_id, 0)
+
+        def emit(envelope: Any) -> None:
+            nonlocal cursor
+            try:
+                seq = envelope.get("seq") if isinstance(envelope, Mapping) else getattr(envelope, "seq", None)
+                if isinstance(seq, bool) or not isinstance(seq, int) or seq <= cursor:
+                    return
+                cursor = seq
+                self._progress_cursors[run_id] = max(self._progress_cursors.get(run_id, 0), seq)
+            except Exception:  # noqa: BLE001 - rendering must never change the session outcome
+                return
+            line = self._render_progress_line(envelope)
+            if line is not None:
+                self._emit_progress_line(line)
+
         try:
             result = method(run_id, after=cursor)
             if inspect.isawaitable(result):
                 result = await result
+            if hasattr(result, "__aiter__"):
+                async for envelope in result:
+                    emit(envelope)
+            elif result is not None:
+                for envelope in result:
+                    emit(envelope)
+        except asyncio.CancelledError:
+            raise
         except Exception:  # noqa: BLE001 - best-effort final drain
             return
-        for envelope in result or []:
-            seq = envelope.get("seq") if isinstance(envelope, Mapping) else getattr(envelope, "seq", None)
-            if isinstance(seq, bool) or not isinstance(seq, int) or seq <= cursor:
-                continue
-            cursor = seq
-            self._progress_cursors[run_id] = max(self._progress_cursors.get(run_id, 0), seq)
-            self._output(render_progress_event(envelope, mode=self._color_mode))
+        if self._pending_input is None:
+            self._flush_progress_buffer()
 
     async def _handle_line(self, text: str) -> bool:
         if text.startswith("!"):
@@ -1295,6 +1347,8 @@ class CodingRepl:
             return
         if result.run_id:
             await self._drain_progress(result.run_id)
+        if self._pending_input is None:
+            self._flush_progress_buffer()
         await self._apply_run_result(result)
         if result.status == "paused":
             await self._handle_pending(result.run_id)
@@ -1643,6 +1697,8 @@ class CodingRepl:
             return
         if result.run_id:
             await self._drain_progress(result.run_id)
+        if self._pending_input is None:
+            self._flush_progress_buffer()
         await self._apply_run_result(result)
         if result.status == "paused":
             self._output(

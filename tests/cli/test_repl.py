@@ -1244,9 +1244,89 @@ def test_task_lane_resume_restarts_progress_from_last_seen_cursor(tmp_path: Path
     )
     harness = _harness(tmp_path, ["/task Fix", "y", "a", "/quit", "k"], facade=facade)
     assert harness.run() == 0
-    assert facade.watch_afters and facade.watch_afters[0] == 0
     assert 2 in facade.watch_afters
     text = harness.io.text
     assert "run.paused" in text
     assert "run.resumed" in text
     assert "run run-1: completed" in text
+
+
+class DelayedLiveProgressFacade(LiveProgressFacade):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ready = asyncio.Event()
+        self.attempted = asyncio.Event()
+        self.observed = asyncio.Event()
+        self.watch_attempts = 0
+
+    def start_run_task(self, spec: CodingTaskSpec) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            await asyncio.wait_for(self.attempted.wait(), timeout=2.0)
+            self.ready.set()
+            await asyncio.wait_for(self.observed.wait(), timeout=2.0)
+            await asyncio.wait_for(self._release.wait(), timeout=2.0)
+            return self.first_result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        self.watch_afters.append(after)
+        self.watch_attempts += 1
+        if not self.ready.is_set():
+            self.attempted.set()
+            raise CodingFacadeError("run_not_found", "run row is not created yet")
+        for item in self._phase_events():
+            if item["seq"] > after:
+                yield item
+                if item["seq"] == 1:
+                    self.observed.set()
+
+
+class BrokenDrainLiveProgressFacade(LiveProgressFacade):
+    async def run_events(self, run_id: str, *, after: int = 0, limit: int | None = None) -> Any:
+        del after, limit
+
+        async def stream() -> Any:
+            raise RuntimeError("drain exploded")
+            yield {}
+
+        return stream()
+
+
+def test_task_lane_progress_tolerates_row_readiness_and_never_warns(tmp_path: Path) -> None:
+    facade = DelayedLiveProgressFacade()
+
+    async def fast_sleep(delay: float) -> None:
+        del delay
+        await asyncio.sleep(0)
+
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "use the existing helper", "/quit", "k"],
+        facade=facade,
+        progress_poll_interval=0.001,
+        progress_sleep=fast_sleep,
+    )
+    assert harness.run() == 0
+    assert facade.watch_attempts > 1
+    assert facade.feedbacks == [("run-1", "use the existing helper")]
+    text = harness.io.text
+    assert "progress unavailable" not in text
+    assert "task.started" in text
+    assert "run run-1: completed" in text
+    assert text.index("task.started") < text.index("run run-1: completed")
+
+
+def test_task_lane_broken_async_drain_does_not_change_session_outcome(tmp_path: Path) -> None:
+    facade = BrokenDrainLiveProgressFacade()
+    harness = _harness(
+        tmp_path,
+        ["/task Fix", "y", "use the existing helper", "/quit", "k"],
+        facade=facade,
+    )
+    assert harness.run() == 0
+    assert "run run-1: completed" in harness.io.text

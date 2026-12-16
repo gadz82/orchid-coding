@@ -11,7 +11,7 @@ from typing import Any, Self
 import pytest
 from typer.testing import CliRunner
 
-from orchid_coding.cli.app import build_app
+from orchid_coding.cli.app import CliSurfaces, build_app
 from orchid_coding.cli.progress import (
     event_json_line,
     iter_run_events,
@@ -538,3 +538,209 @@ def test_sync_run_falls_back_to_final_only_when_streaming_seam_absent() -> None:
     assert result.exit_code == 0
     assert facade.calls == ["run"]
     assert "run_id: run-1" in result.output
+
+
+def test_progress_redacts_secrets_scrubs_paths_and_strips_ansi_controls() -> None:
+    event = envelope(
+        1,
+        "custom.event",
+        {
+            "content": "SECRET_BODY",
+            "diff": "SECRET_RAW_DIFF_LINE",
+            "note": "api_key=sk-secret1234567890abcdef\n\x1b[31mred\x1b[0m",
+            "posix": "/Users/me/My Project/src/x.py",
+            "win": "C:\\Users\\me\\My Project\\x.py",
+            "z": 1,
+        },
+    )
+    line = render_progress_event(event)
+    assert "SECRET_BODY" not in line
+    assert "SECRET_RAW_DIFF_LINE" not in line
+    assert "sk-secret" not in line
+    assert "\x1b" not in line
+    assert "\n" not in line
+    assert "Users/me" not in line and "My Project" not in line
+    assert "x.py" in line
+    assert "z=1" in line
+    known = render_progress_event(
+        envelope(2, REVIEW_OUTCOME, {"rationale": "api_key=sk-secret1234567890abcdef", "decision": "approve"})
+    )
+    assert "sk-secret" not in known
+    machine = event_json_line(event)
+    assert "sk-secret" not in machine
+    assert "\x1b" not in machine
+    assert "\\u001b" in machine  # JSON escapes the control sequence, never raw ESC
+
+
+class PollStatusFlakySource(PollSource):
+    def __init__(self, *, fail_statuses: int = 1) -> None:
+        super().__init__(
+            event_batches=[
+                [
+                    envelope(1, RUN_STARTED, {"status": "running"}),
+                    envelope(2, RUN_COMPLETED, {"status": "completed"}),
+                ]
+            ]
+        )
+        self.fail_statuses = fail_statuses
+        self.status_calls = 0
+
+    async def status(self, run_id: str) -> Any:
+        self.status_calls += 1
+        if self.status_calls <= self.fail_statuses:
+            raise RuntimeError("transient status read")
+        return SimpleNamespace(status="completed")
+
+
+@pytest.mark.asyncio
+async def test_iter_run_events_retries_transient_status_getter_errors() -> None:
+    source = PollSource(event_batches=[[envelope(1, RUN_STARTED, {"status": "running"})]])
+    statuses = PollStatusFlakySource(fail_statuses=1)
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    items = [
+        item
+        async for item in iter_run_events(
+            source,
+            "run-1",
+            poll_interval=0.1,
+            sleep=fake_sleep,
+            max_reconnects=2,
+            status_getter=lambda: statuses.status("run-1"),
+        )
+    ]
+    assert [item["seq"] for item in items] == [1]
+    assert delays == [0.1]
+    assert statuses.status_calls == 2
+
+
+class DelayedReadinessFacade(SyncProgressFacade):
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        super().__init__(events)
+        self.row_ready = asyncio.Event()
+        self.observed = asyncio.Event()
+        self.watch_attempts = 0
+        self.empty_polls = 2
+
+    def start_run_task(self, spec: Any) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            await asyncio.sleep(0.02)
+            self.row_ready.set()
+            await asyncio.wait_for(self.observed.wait(), timeout=2.0)
+            return self.result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        self.watch_attempts += 1
+        if not self.row_ready.is_set():
+            raise CodingFacadeError("run_not_found", "coding run row is not created yet")
+        if self.empty_polls > 0:
+            self.empty_polls -= 1
+            return
+        for item in self.events:
+            if item["seq"] > after:
+                yield item
+                if item["seq"] == 1:
+                    self.observed.set()
+
+
+def test_sync_run_progress_survives_row_and_first_event_readiness_race() -> None:
+    facade = DelayedReadinessFacade(
+        [
+            envelope(1, RUN_STARTED, {"status": "running"}),
+            envelope(2, RUN_COMPLETED, {"status": "completed"}),
+        ]
+    )
+    surfaces = CliSurfaces(progress_poll_interval=0.001)
+    app = build_app(lambda config, repository: facade, surfaces=surfaces)
+    result = CliRunner().invoke(app, ["run", "--goal", "Fix", "--color", "never"])
+
+    assert result.exit_code == 0
+    assert facade.watch_attempts >= 4
+    out = result.output
+    assert "run.started" in out
+    assert "run.completed" in out
+    assert out.index("run.started") < out.index("run_id: run-1")
+
+
+class AsyncDrainFacade:
+    def __init__(self, *, fail_during_drain: bool = False) -> None:
+        self.calls: list[str] = []
+        self.fail_during_drain = fail_during_drain
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    def start_run_task(self, spec: Any) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+
+        async def work() -> CodingRunResult:
+            return make_result()
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, **kwargs: Any) -> Any:
+        if False:
+            yield {}
+
+    async def run_events(self, run_id: str, *, after: int = 0, limit: int | None = None) -> Any:
+        del limit
+
+        async def stream() -> Any:
+            if after < 1:
+                yield envelope(1, RUN_COMPLETED, {"status": "completed"})
+            if self.fail_during_drain:
+                raise RuntimeError("drain exploded")
+
+        return stream()
+
+
+@pytest.mark.parametrize("fail_during_drain", [False, True])
+def test_sync_run_drain_supports_async_iterables_and_is_best_effort(fail_during_drain: bool) -> None:
+    facade = AsyncDrainFacade(fail_during_drain=fail_during_drain)
+    app = build_app(lambda config, repository: facade)
+    result = CliRunner().invoke(app, ["run", "--goal", "Fix", "--color", "never"])
+    assert result.exit_code == 0
+    assert "run_id: run-1" in result.output
+    assert "status: completed" in result.output
+    if not fail_during_drain:
+        assert "run.completed" in result.output
+
+
+class TtyStream:
+    def isatty(self) -> bool:
+        return True
+
+
+def test_progress_colour_respects_no_color_and_tty_auto() -> None:
+    events = [envelope(1, RUN_STARTED, {"status": "running"}), envelope(2, RUN_COMPLETED, {"status": "completed"})]
+    facades: list[SyncProgressFacade] = []
+
+    def factory(config: str | None, repository: Path | None) -> Any:
+        facade = SyncProgressFacade(events)
+        facades.append(facade)
+        return facade
+
+    no_color_app = build_app(
+        factory,
+        surfaces=CliSurfaces(stream=lambda: TtyStream(), env=lambda: {"NO_COLOR": "1"}),
+    )
+    auto_color_app = build_app(
+        factory,
+        surfaces=CliSurfaces(stream=lambda: TtyStream(), env=dict),
+    )
+    plain = CliRunner().invoke(no_color_app, ["run", "--goal", "Fix"])
+    colored = CliRunner().invoke(auto_color_app, ["run", "--goal", "Fix"], color=True)
+    assert plain.exit_code == 0 and "\x1b[" not in plain.output
+    assert colored.exit_code == 0 and "\x1b[" in colored.output

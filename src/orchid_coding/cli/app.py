@@ -38,7 +38,8 @@ from ..run.task import CodingTaskSpec
 from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.repo_map import RepoMapBuilder
 from .progress import (
-    iter_run_events,
+    DEFAULT_POLL_INTERVAL,
+    iter_live_run_events,
     render_progress_event,
     watch_exit_code,
     watch_run,
@@ -169,6 +170,8 @@ class CliSurfaces:
     host_tools: Callable[[LoadedCodingConfig], list[dict[str, Any]]] = _host_tool_rows
     stream: Callable[[], Any] = _default_stream
     env: Callable[[], Mapping[str, str]] = _default_env
+    progress_poll_interval: float = DEFAULT_POLL_INTERVAL
+    progress_sleep: Callable[[float], Any] | None = None
 
 
 def _source_value(source: Any) -> Any:
@@ -355,7 +358,13 @@ def build_app(
                     typer.echo(render_success(run_id, mode=color_mode))
                 return
             if not json_output and callable(getattr(coder, "start_run_task", None)) and _has_event_stream(coder):
-                result = await _run_sync_with_progress(coder, spec, color_mode=color_mode)
+                result = await _run_sync_with_progress(
+                    coder,
+                    spec,
+                    color_mode=color_mode,
+                    poll_interval=read_only.progress_poll_interval,
+                    sleep=read_only.progress_sleep,
+                )
             else:
                 result = await coder.run(spec)
             _print_result(result, json_output=json_output, color_mode=color_mode)
@@ -406,7 +415,15 @@ def build_app(
             if code:
                 raise typer.Exit(code=code)
 
-        _execute(factory, config, None, action, json_output=json_output, color_mode=color_mode)
+        _execute(
+            factory,
+            config,
+            None,
+            action,
+            json_output=json_output,
+            color_mode=color_mode,
+            interrupt_exit=0,
+        )
 
     @app.command("status")
     def status_command(
@@ -936,11 +953,20 @@ def _execute(
     *,
     json_output: bool,
     color_mode: ColorMode = "plain",
+    interrupt_exit: int | None = None,
 ) -> Any:
     try:
         facade = factory(config, repository)
         return asyncio.run(_with_facade(facade, action))
     except typer.Exit:
+        raise
+    except KeyboardInterrupt:
+        if interrupt_exit is not None:
+            raise typer.Exit(code=interrupt_exit) from None
+        raise
+    except asyncio.CancelledError:
+        if interrupt_exit is not None:
+            raise typer.Exit(code=interrupt_exit) from None
         raise
     except Exception as exc:  # noqa: BLE001 - the CLI boundary maps every error to an exit code
         code = getattr(exc, "code", None)
@@ -991,20 +1017,39 @@ def _event_seq(envelope: Any) -> int | None:
     return raw
 
 
-async def _run_sync_with_progress(coder: Any, spec: CodingTaskSpec, *, color_mode: ColorMode) -> CodingRunResult:
+async def _run_sync_with_progress(
+    coder: Any,
+    spec: CodingTaskSpec,
+    *,
+    color_mode: ColorMode,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    sleep: Callable[[float], Any] | None = None,
+) -> CodingRunResult:
     """Start the live run task and stream bounded progress lines while it runs."""
 
     run_id, task = coder.start_run_task(spec)
     state = {"cursor": 0}
 
+    def emit(envelope: Any) -> None:
+        try:
+            seq = _event_seq(envelope)
+            if seq is None or seq <= state["cursor"]:
+                return
+            state["cursor"] = seq
+            typer.echo(render_progress_event(envelope, mode=color_mode))
+        except Exception:  # noqa: BLE001 - rendering must never change the run outcome
+            return
+
     async def consume() -> None:
         try:
-            async for envelope in iter_run_events(coder, run_id):
-                seq = _event_seq(envelope)
-                if seq is None or seq <= state["cursor"]:
-                    continue
-                state["cursor"] = seq
-                typer.echo(render_progress_event(envelope, mode=color_mode))
+            async for envelope in iter_live_run_events(
+                coder,
+                run_id,
+                poll_interval=poll_interval,
+                sleep=sleep,
+                keep_going=lambda: not task.done(),
+            ):
+                emit(envelope)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - progress is best effort and never changes the run
@@ -1019,21 +1064,28 @@ async def _run_sync_with_progress(coder: Any, spec: CodingTaskSpec, *, color_mod
             reader.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await reader
-        drain = getattr(coder, "run_events", None)
-        if callable(drain):
-            try:
-                events = drain(run_id, after=state["cursor"])
-                if inspect.isawaitable(events):
-                    events = await events
-            except Exception:  # noqa: BLE001 - final drain is best effort
-                events = []
-            for envelope in events or []:
-                seq = _event_seq(envelope)
-                if seq is None or seq <= state["cursor"]:
-                    continue
-                state["cursor"] = seq
-                typer.echo(render_progress_event(envelope, mode=color_mode))
+        await _drain_sync_progress(coder, run_id, state, emit)
     return result
+
+
+async def _drain_sync_progress(coder: Any, run_id: str, state: dict[str, int], emit: Callable[[Any], None]) -> None:
+    drain = getattr(coder, "run_events", None)
+    if not callable(drain):
+        return
+    try:
+        events = drain(run_id, after=state["cursor"])
+        if inspect.isawaitable(events):
+            events = await events
+        if hasattr(events, "__aiter__"):
+            async for envelope in events:
+                emit(envelope)
+        elif events is not None:
+            for envelope in events:
+                emit(envelope)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - final drain is best effort
+        return
 
 
 def _result_payload(result: CodingRunResult, *, include_diff: bool = False) -> dict[str, Any]:

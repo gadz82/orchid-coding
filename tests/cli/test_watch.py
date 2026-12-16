@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any, Self
 
@@ -436,3 +441,145 @@ def test_watch_cli_json_fallback_for_pre_v2_run() -> None:
         "report_path": "reports/old.md",
         "events": [],
     }
+
+
+@pytest.mark.asyncio
+async def test_watch_after_past_latest_event_shows_final_status_not_no_events() -> None:
+    facade = WatchFacade(
+        events=[
+            envelope(1, RUN_STARTED, {"status": "running"}),
+            envelope(2, RUN_COMPLETED, {"status": "completed", "report_path": "reports/r.md"}),
+        ],
+        result=make_result(report_path=Path("reports/r.md")),
+    )
+    human: list[str] = []
+    code = await watch_run(facade, "run-1", after=5, emit=human.append)
+    text = "\n".join(human)
+    assert code == 0
+    assert "no events recorded" not in text
+    assert "status: completed" in text
+    assert "report_path: reports/r.md" in text
+
+    json_lines: list[str] = []
+    code = await watch_run(facade, "run-1", after=5, json_output=True, emit=json_lines.append)
+    assert code == 0
+    assert json_lines == []
+
+
+class PollWatchFacade:
+    def __init__(
+        self,
+        *,
+        events: list[dict[str, Any]],
+        result: CodingRunResult,
+        fail_statuses: int = 1,
+    ) -> None:
+        self.events = list(events)
+        self.result = result
+        self.fail_statuses = fail_statuses
+        self.status_calls = 0
+        self.calls: list[str] = []
+        self.aborted = 0
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        return None
+
+    async def status(self, run_id: str) -> CodingRunResult:
+        self.calls.append("status")
+        self.status_calls += 1
+        if self.status_calls <= self.fail_statuses:
+            raise RuntimeError("transient status read")
+        return self.result
+
+    async def run_events(self, run_id: str, *, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+        del limit
+        self.calls.append("run_events")
+        return [item for item in self.events if item["seq"] > after]
+
+    async def abort(self, run_id: str) -> None:
+        self.aborted += 1
+
+
+@pytest.mark.asyncio
+async def test_watch_polling_retries_transient_status_errors_without_duplicates() -> None:
+    facade = PollWatchFacade(
+        events=[envelope(1, RUN_STARTED, {"status": "running"})],
+        result=make_result(),
+        fail_statuses=1,
+    )
+    lines: list[str] = []
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    code = await watch_run(
+        facade,
+        "run-1",
+        json_output=True,
+        emit=lines.append,
+        sleep=fake_sleep,
+        poll_interval=0.05,
+        max_reconnects=2,
+    )
+    assert code == 0
+    assert [json.loads(line)["seq"] for line in lines] == [1]
+    assert delays == [0.05]
+    assert facade.status_calls == 3
+    assert facade.aborted == 0
+
+
+def test_watch_cli_real_sigint_exits_zero_without_aborting_run(tmp_path: Path) -> None:
+    marker = tmp_path / "watch_ready"
+    script = tmp_path / "watch_probe.py"
+    script.write_text(
+        "import asyncio, os, sys\n"
+        "from pathlib import Path\n"
+        "from orchid_coding.cli.app import build_app\n"
+        "marker = Path(os.environ['WATCH_MARKER'])\n"
+        "class Facade:\n"
+        "    async def __aenter__(self):\n"
+        "        return self\n"
+        "    async def __aexit__(self, *args):\n"
+        "        return None\n"
+        "    async def watch_events(self, run_id, *, after=0, poll_interval=0.25, sleep=None):\n"
+        "        marker.write_text('ready', encoding='utf-8')\n"
+        "        await asyncio.Event().wait()\n"
+        "        if False:\n"
+        "            yield {}\n"
+        "    async def status(self, run_id):\n"
+        "        return None\n"
+        "app = build_app(lambda config, repository: Facade())\n"
+        "sys.argv = ['coding', 'watch', 'run-1']\n"
+        "app()\n",
+        encoding="utf-8",
+    )
+    source_root = Path(__file__).resolve().parents[2] / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+    env["WATCH_MARKER"] = str(marker)
+    process = subprocess.Popen(
+        [sys.executable, str(script)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 8.0
+        while not marker.exists() and time.monotonic() < deadline:
+            if process.poll() is not None:
+                break
+            time.sleep(0.02)
+        assert marker.exists(), "watch CLI did not enter the event stream"
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=8)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+    assert process.returncode == 0, (stdout, stderr)
+    assert "Traceback" not in stderr
