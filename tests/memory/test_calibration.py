@@ -16,7 +16,7 @@ from orchid_ai.core.decision import (
 )
 
 from orchid_coding.config.schema import PromotionConfig
-from orchid_coding.memory.evaluator import MemoryEvaluationError, MemoryPromotionEvaluator
+from orchid_coding.memory.evaluator import MemoryEvaluationError
 from orchid_coding.memory.proposal import PromotionProposal
 from tests.memory.calibration import (
     CALIBRATION_CASES,
@@ -77,8 +77,8 @@ def _default_results() -> dict[str, tuple[float, str]]:
     return results
 
 
-def _evaluator(results: dict[str, tuple[float, str]]) -> MemoryPromotionEvaluator:
-    return MemoryPromotionEvaluator(CalibrationDecisionModel(results))
+def _model(results: dict[str, tuple[float, str]]) -> CalibrationDecisionModel:
+    return CalibrationDecisionModel(results)
 
 
 def test_calibration_set_is_fixed_labeled_and_valid() -> None:
@@ -95,9 +95,7 @@ def test_calibration_set_is_fixed_labeled_and_valid() -> None:
 
 @pytest.mark.asyncio
 async def test_the_calibration_runner_reports_matches_and_publishable_summary() -> None:
-    evaluator = _evaluator(_default_results())
-
-    report = await run_calibration(evaluator)
+    report = await run_calibration(_model(_default_results()))
 
     assert report.cases == 8
     assert report.model == "fake/calibration-model"
@@ -132,7 +130,7 @@ async def test_the_calibration_runner_counts_false_positives_and_false_negatives
     results[CALIBRATION_CASES[3].proposal.statement] = (3.0, "tenant")
     results[CALIBRATION_CASES[0].proposal.statement] = (1.0, "run")
 
-    report = await run_calibration(_evaluator(results))
+    report = await run_calibration(_model(results))
 
     assert report.false_positives == 1
     assert report.false_negatives == 1
@@ -147,12 +145,18 @@ async def test_the_calibration_runner_counts_false_positives_and_false_negatives
 
 @pytest.mark.asyncio
 async def test_a_provider_failure_is_recorded_as_calibration_error() -> None:
-    class RaisingEvaluator:
-        async def evaluate(self, proposal: object, *, timeout: float | None = None) -> object:
-            del proposal, timeout
+    class RaisingDecisionModel(OrchidDecisionModel):
+        async def decide(
+            self,
+            state: OrchidDecisionState,
+            questions: Sequence[OrchidDecisionQuestion],
+            *,
+            timeout: float | None = None,
+        ) -> OrchidDecisionResult:
+            del state, questions, timeout
             raise MemoryEvaluationError("provider unavailable")
 
-    report = await run_calibration(RaisingEvaluator(), cases=(CALIBRATION_CASES[0],))  # type: ignore[arg-type]
+    report = await run_calibration(RaisingDecisionModel(), cases=(CALIBRATION_CASES[0],))
 
     assert report.cases == 1
     assert report.errors == 1
@@ -183,8 +187,47 @@ def test_the_calibration_cli_writes_evidence_from_an_injected_model(
     assert payload["summary"]["errors"] == 0
     assert payload["summary"]["scope_accuracy"] == 1.0
     text = summary.read_text(encoding="utf-8")
-    assert "Model: `fake/cli-model`" in text or "Model: `fake/calibration-model`" in text
+    assert "Model: `fake/calibration-model`" in text
     assert "False positives: 0" in text
+
+
+def test_the_calibration_cli_returns_one_when_model_calls_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RaisingDecisionModel(OrchidDecisionModel):
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+
+        async def decide(
+            self,
+            state: OrchidDecisionState,
+            questions: Sequence[OrchidDecisionQuestion],
+            *,
+            timeout: float | None = None,
+        ) -> OrchidDecisionResult:
+            del state, questions, timeout
+            raise MemoryEvaluationError("provider unavailable")
+
+    monkeypatch.setenv(ENV_PROMOTION_MODEL, "fake/cli-model")
+    monkeypatch.setattr("orchid_ai.llm_factory.build_chat_model", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("orchid_ai.decision.llm.LLMDecisionModel", RaisingDecisionModel)
+    output = tmp_path / "calibration-errors.json"
+
+    exit_code = main(["--output", str(output)])
+
+    assert exit_code == 1
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["summary"]["errors"] == 8
+    assert all(item["disposition"] == "error" for item in payload["cases"])
+
+
+def test_the_calibration_cli_rejects_out_of_range_confidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ENV_PROMOTION_MODEL, "fake/model")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--auto-approve-confidence", "1.5"])
+
+    assert exc_info.value.code == 2
 
 
 def test_committed_calibration_evidence_is_consistent_and_defaults_are_retained() -> None:
@@ -202,6 +245,28 @@ def test_committed_calibration_evidence_is_consistent_and_defaults_are_retained(
     assert report.to_dict() == payload
     assert render_summary(report) == summary
     assert report.model == "ollama_chat/qwen2.5-coder:7b"
+    by_case = {case.id: case for case in CALIBRATION_CASES}
+    assert [item["case_id"] for item in payload["cases"]] == [case.id for case in CALIBRATION_CASES]
+    for item in payload["cases"]:
+        case = by_case[item["case_id"]]
+        assert item["statement"] == case.proposal.statement
+        assert item["expected_scope"] == case.expected_scope
+        assert item["expected_disposition"] == case.expected_disposition
+        assert item["proposed_scope"] == case.proposal.proposed_scope
+        assert item["confidence"] == case.proposal.confidence
+        if item["scope"] == "run":
+            disposition = "run"
+        elif item["scope"] == "global":
+            disposition = "human"
+        elif item["scope"] == "tenant":
+            disposition = "auto" if item["confidence"] >= payload["auto_approve_confidence"] else "human"
+        else:
+            disposition = "error"
+        assert item["disposition"] == disposition
+        assert item["scope_match"] is (item["scope"] == case.expected_scope)
+        assert item["disposition_match"] is (disposition == case.expected_disposition)
+        assert item["false_positive"] is (disposition == "auto" and case.expected_disposition != "auto")
+        assert item["false_negative"] is (disposition != "auto" and case.expected_disposition == "auto")
     assert report.cases == 8
     assert report.scope_matches == 3
     assert report.disposition_matches == 3

@@ -27,7 +27,7 @@ model with `ORCHID_PROMOTION_MODEL`:
 ```bash
 cd workspace-py/orchid-coding
 ORCHID_PROMOTION_MODEL=ollama_chat/qwen2.5-coder:7b \
-  PYTHONPATH=src .venv/bin/python -m tests.memory.calibration.runner \
+  PYTHONPATH=src .venv/bin/python -m tests.memory.calibration \
   --output tests/memory/evidence/2026-12-16-qwen2.5-coder-7b-calibration.json \
   --summary tests/memory/evidence/2026-12-16-qwen2.5-coder-7b-calibration.md
 ```
@@ -51,9 +51,18 @@ and
 | Mean score | 0.148 |
 
 The model was conservative: it recommended `run` for the three durable tenant cases (scores
-0.125–0.188), recommended `tenant` for the speculative style case, and matched the one-off/run,
-global/human and low-confidence/human dispositions only weakly through `run`. No proposal was
-wrongly auto-promoted (0 false positives), but three durable tenant candidates were missed.
+0.125–0.188; these are the three false negatives). It matched both one-off observations
+(`run_one_off_docker_race`, `run_unset_env_failure`) with `run` and matched the global claim
+(`global_cross_repo_claim`) with `global`/`human`, giving 3/8 scope and disposition matches. Two
+further cases missed: the speculative style proposal was scoped `tenant` at confidence 0.60
+(actual disposition `human` because it is below the threshold and the expected label was `run`),
+and the low-confidence tenant proposal was scoped `run` (expected `tenant`/`human`). No proposal
+was wrongly auto-promoted (0 false positives), but three durable tenant candidates were missed.
+
+The disposition labels are calibration summaries: `run` stays in the run, `global` maps to
+`human` (always human; under the default tenant `scope_ceiling` a global proposal is also
+over-ceiling), and `tenant` is `auto` at or above `auto_approve_confidence` and `human` below it.
+The runtime promotion gate and scoring protocol are unchanged.
 
 ## Rubric decision: defaults retained
 

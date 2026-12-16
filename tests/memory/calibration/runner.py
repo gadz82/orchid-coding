@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from orchid_ai.core.decision import OrchidDecisionError
+from orchid_ai.core.decision import OrchidDecisionError, OrchidDecisionModel
 
 from orchid_coding.config.schema import PromotionConfig
 from orchid_coding.memory.evaluator import MemoryEvaluationError, MemoryPromotionEvaluator, PromotionRubric
@@ -157,7 +157,7 @@ def _distribution(scope: str, confidence: float, auto_approve_confidence: float)
 
 
 async def run_calibration(
-    evaluator: MemoryPromotionEvaluator,
+    decision_model: OrchidDecisionModel,
     *,
     cases: Sequence[CalibrationCase] = CALIBRATION_CASES,
     auto_approve_confidence: float = 0.8,
@@ -169,6 +169,7 @@ async def run_calibration(
     if not 0.0 <= auto_approve_confidence <= 1.0:
         raise ValueError("auto_approve_confidence must be a fraction between 0 and 1")
     effective_rubric = rubric or PromotionRubric()
+    evaluator = MemoryPromotionEvaluator(decision_model, rubric=effective_rubric)
     outcomes: list[CalibrationOutcome] = []
     for case in cases:
         proposal = case.proposal
@@ -232,6 +233,16 @@ async def run_calibration(
         rubric=effective_rubric.as_dict(),
         outcomes=tuple(outcomes),
     )
+
+
+def _confidence(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number between 0 and 1") from exc
+    if not 0.0 <= number <= 1.0:
+        raise argparse.ArgumentTypeError("must be within [0, 1]")
+    return number
 
 
 def _score_text(score: float | None) -> str:
@@ -306,7 +317,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--output", type=os.path.abspath, help="write JSON calibration evidence")
     parser.add_argument("--summary", type=os.path.abspath, help="write Markdown summary")
-    parser.add_argument("--auto-approve-confidence", type=float, default=PromotionConfig().auto_approve_confidence)
+    parser.add_argument(
+        "--auto-approve-confidence",
+        type=_confidence,
+        default=PromotionConfig().auto_approve_confidence,
+    )
     parser.add_argument("--timeout", type=float, default=120.0, help="per-decision timeout in seconds")
     args = parser.parse_args(argv)
     model_name = str(args.model).strip()
@@ -324,10 +339,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         provider=provider,
         timeout=args.timeout,
     )
-    evaluator = MemoryPromotionEvaluator(decision_model)
     report = asyncio.run(
         run_calibration(
-            evaluator,
+            decision_model,
             auto_approve_confidence=args.auto_approve_confidence,
             timeout=args.timeout,
         )

@@ -66,6 +66,26 @@ def test_the_live_benchmark_evidence_is_schema_consistent_and_published() -> Non
     report = _report_from_payload(payload)
 
     assert report.to_dict() == payload
+    by_task = {task.id: task for task in TASKS}
+    assert {row["id"] for row in payload["tasks"]} == set(by_task)
+    for row in payload["tasks"]:
+        task = by_task[row["id"]]
+        assert row["fixture"] == task.fixture
+        assert row["target_file"] == task.target_file
+        attempts = row["attempts"]
+        succeeded = [item["applied"] and item["exit_code"] == 0 and not item["timed_out"] for item in attempts]
+        assert row["first_attempt"] is (bool(attempts) and succeeded[0])
+        assert row["within_three"] is any(
+            ok for item, ok in zip(attempts, succeeded, strict=True) if item["number"] <= 3
+        )
+        assert row["passed"] is any(succeeded)
+        resolved = next(
+            (item["resolved_by"] for item, ok in zip(attempts, succeeded, strict=True) if ok and item["resolved_by"]),
+            "",
+        )
+        if not resolved:
+            resolved = next((item["resolved_by"] for item in reversed(attempts) if item["resolved_by"]), "")
+        assert row["resolved_by"] == resolved
     assert report.mode == "model"
     assert report.model == MODEL
     assert report.tasks_total == len(TASKS) == 20
