@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v1.1.0 (2026-12-16)
+
+### Bug Fixes
+
+- **benchmark**: Enforce check modes and exercise the model publication path
+  ([`d353036`](https://github.com/gadz82/orchid-coding/commit/d3530366f9c68a40fd8052d417e289ea10906e33))
+
+### Documentation
+
+- **context**: Record P-126 benchmark guidance
+  ([`f659bf3`](https://github.com/gadz82/orchid-coding/commit/f659bf3630c8ace5f7423afeb764180a6f0162a7))
+
+### Features
+
+- **benchmark**: Complete the v1 twenty-task suite and calibrate gates
+  ([`c2756dc`](https://github.com/gadz82/orchid-coding/commit/c2756dc49b97bbc37ab0db5150ae662bd6b6653b))
+
+
 ## v1.0.1 (2026-12-15)
 
 ### Bug Fixes
