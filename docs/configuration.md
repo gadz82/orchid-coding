@@ -4,8 +4,10 @@ The `coding:` block is optional. Every key below is validated by a strict Pydant
 unknown key, a wrong type or an out-of-range value fails before a run starts, and the error names
 the rejected key and the accepted shape. v1 adds the optional `review`, `compat`, `memory` and
 `rag` blocks; a v0 configuration with none of them validates unchanged and every v1 feature stays
-off/absent by default. A top-level `decisions:` block is rejected by the loader with
-`config_invalid` (as in v0) and is not part of the `coding:` schema.
+off/absent by default. A top-level `decisions:` block remains outside the `coding:` schema, but v2
+accepts it for the registered coding decision points (`council_invocation`, `diff_risk`) and
+validates it through the framework `OrchidAgentsConfig` schema; unknown points, providers, or
+spurious point options still fail `config_invalid`. See `docs/decisions.md`.
 
 v2 adds the versioned built-in agent preset (`v2`: planner/implementer/verifier prompt templates
 and default role bindings; the reviewer stays optional). A repository with no config files, or a
@@ -62,6 +64,32 @@ model now fails closed with `model_not_configured`; add `agents.<role>.llm.model
 `defaults.llm.model`) or set `ORCHID_CODING_MODEL` before starting a task. `--config PATH` works on
 `run`, `interactive`, and all read-only commands that load configuration; when passed it disables
 repository/user discovery and wins over the environment.
+
+## Top-level decision bindings
+
+The `coding:` schema stays strict; framework decision points are bound in the separate top-level
+`decisions:` and `decision_models:` blocks. `orchid-coding` registers `council_invocation`
+(fleet scope, fallback `single_implementer`) and `diff_risk` (agent scope, fallback `high`) before
+validating the merged document, so this is accepted:
+
+```yaml
+decision_models:
+  risk_stub:
+    protocol: stub
+    stub:
+      answers:
+        diff_risk: {choice: medium}
+
+decisions:
+  points:
+    council_invocation: {model: risk_stub, confidence_threshold: 0.8}
+    diff_risk: {model: risk_stub}
+```
+
+An absent `decisions:` block is unchanged (zero decision calls). Point options are currently
+rejected (`does not accept options`) so typos fail before a run; `enabled: false` disables a
+point. Binding semantics, deterministic rules, fallbacks, audit rows and counting are documented
+in `docs/decisions.md`.
 
 ## Top level
 

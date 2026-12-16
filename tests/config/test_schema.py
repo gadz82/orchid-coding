@@ -422,18 +422,100 @@ def test_loader_reports_a_missing_file(tmp_path: Path) -> None:
         load_coding_config(tmp_path / "absent.yaml")
 
 
-def test_loader_rejects_a_root_level_decisions_block(tmp_path: Path) -> None:
-    config_path = write_yaml(
-        tmp_path / "coding.yaml",
-        {"decisions": {"route": {}}, "coding": coding()},
+FULL_AGENTS = {
+    name: {"description": f"{name} description", "prompt": f"{name} prompt", **config}
+    for name, config in AGENTS.items()
+}
+
+
+def _decisions_document(decisions: object, *, decision_models: object | None = None) -> dict[str, object]:
+    document: dict[str, object] = {"agents": FULL_AGENTS, "coding": coding(), "decisions": decisions}
+    if decision_models is not None:
+        document["decision_models"] = decision_models
+    return document
+
+
+def test_loader_accepts_registered_decision_points_with_stub_provider(tmp_path: Path) -> None:
+    from orchid_ai.config import OrchidAgentsConfig
+
+    document = _decisions_document(
+        {
+            "points": {
+                "council_invocation": {"model": "decision_stub", "confidence_threshold": 0.8},
+                "diff_risk": {"model": "decision_stub"},
+            }
+        },
+        decision_models={
+            "decision_stub": {
+                "protocol": "stub",
+                "stub": {"answers": {"diff_risk": {"choice": "medium"}}},
+            }
+        },
     )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    loaded = load_coding_config(config_path, validate_targets=False)
+
+    assert loaded.merged_document["decisions"] == document["decisions"]
+    parsed = OrchidAgentsConfig.model_validate(loaded.merged_document)
+    assert parsed.decisions.resolve("council_invocation").model == "decision_stub"
+    assert parsed.decisions.resolve("council_invocation").confidence_threshold == 0.8
+    assert parsed.decisions.resolve("diff_risk").model == "decision_stub"
+
+
+def test_loader_accepts_registered_decision_point_with_llm_provider(tmp_path: Path) -> None:
+    document = _decisions_document(
+        {"points": {"diff_risk": {"model": "decision_llm"}}},
+        decision_models={"decision_llm": {"protocol": "llm", "model": "gpt-4o-mini"}},
+    )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    loaded = load_coding_config(config_path, validate_targets=False)
+
+    assert loaded.merged_document["decision_models"]["decision_llm"]["protocol"] == "llm"
+
+
+@pytest.mark.parametrize(
+    ("decisions", "expected"),
+    [
+        ({"points": {"unknown_point": {"model": "decision_stub"}}}, "unknown decision point"),
+        ({"points": {"diff_risk": {"model": "missing_provider"}}}, "unknown decision provider"),
+        (
+            {"points": {"diff_risk": {"model": "decision_stub", "options": {"threshold": 1}}}},
+            "does not accept options",
+        ),
+        (
+            {"points": {"council_invocation": {"model": "decision_stub", "options": {"mode": "always"}}}},
+            "does not accept options",
+        ),
+        ({"points": {"council_invocation": {}}}, "no provider is selected"),
+        ({"points": {"diff_risk": {"model": "decision_stub", "mode": "filter"}}}, "only valid for rag"),
+    ],
+)
+def test_loader_rejects_invalid_decisions_configuration(tmp_path: Path, decisions: object, expected: str) -> None:
+    document = _decisions_document(
+        decisions,
+        decision_models={"decision_stub": {"protocol": "stub"}},
+    )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
 
     with pytest.raises(CodingConfigError) as caught:
-        load_coding_config(config_path, agent_names=AGENT_NAMES)
+        load_coding_config(config_path, validate_targets=False)
 
     assert caught.value.code == "config_invalid"
     assert "decisions" in str(caught.value)
-    assert "v1 contract" in str(caught.value)
+    assert expected in str(caught.value)
+
+
+def test_loader_rejects_a_non_mapping_decisions_block(tmp_path: Path) -> None:
+    document = _decisions_document(["not", "a", "mapping"])
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path, validate_targets=False)
+
+    assert caught.value.code == "config_invalid"
+    assert "decisions" in str(caught.value)
 
 
 def test_loader_requires_agents_when_agent_names_are_not_supplied(tmp_path: Path) -> None:
