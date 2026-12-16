@@ -257,6 +257,147 @@ def test_preset_quota_validation_uses_resolved_models(tmp_path: Path, monkeypatc
     assert "env/model" in str(caught.value)
 
 
+@pytest.mark.asyncio
+async def test_defaults_model_is_injected_into_partial_llm_agent_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {
+            "defaults": {
+                "llm": {
+                    "model": "defaults/model",
+                    "fallback_model": "defaults/fallback",
+                    "temperature": 0.1,
+                }
+            },
+            "agents": {
+                "planner": {"prompt": "Plan.", "llm": {"temperature": 0.3}},
+                "implementer": {"prompt": "Implement."},
+                "verifier": {"prompt": "Verify."},
+            },
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    loaded = load_coding_config(config_path, env={})
+
+    assert loaded.resolved_models == {
+        "planner": "defaults/model",
+        "implementer": "defaults/model",
+        "verifier": "defaults/model",
+    }
+    assert loaded.missing_models == ()
+    agents = loaded.merged_document["agents"]
+    assert agents["planner"]["llm"]["model"] == "defaults/model"
+    assert agents["planner"]["llm"]["temperature"] == 0.3
+    assert agents["planner"]["llm"]["fallback_model"] == "defaults/fallback"
+    assert agents["implementer"]["llm"]["model"] == "defaults/model"
+
+    facade = OrchidCodingAgent.from_config_path(
+        config_path,
+        store=OrchidSQLiteCodingStore(tmp_path / "coding.db"),
+    )
+    try:
+        assert facade.roles.planner.model == "defaults/model"
+        assert facade.roles.implementer.model == "defaults/model"
+        assert facade.roles.verifier.model == "defaults/model"
+        assert facade.roles.planner.model != "gemini/gemini-2.5-flash"
+    finally:
+        await facade.close()
+
+
+def test_non_mapping_llm_block_is_rejected_even_when_env_selects_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("ORCHID_CODING_MODEL", "env/model")
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {
+            "agents": {"planner": {"prompt": "Plan.", "llm": "not-a-mapping"}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path)
+
+    assert caught.value.code == "config_invalid"
+    assert "agents.planner.llm" in str(caught.value)
+    assert "mapping" in str(caught.value)
+
+
+def test_repository_defaults_model_beats_user_agent_model_per_layer_precedence(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {"planner": {"llm": {"model": "user/planner"}}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+    write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "defaults": {"llm": {"model": "repo/default"}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    loaded = load_coding_config(repository=repo, home=home, env={})
+
+    assert loaded.resolved_models == {
+        "planner": "repo/default",
+        "implementer": "repo/default",
+        "verifier": "repo/default",
+    }
+    assert loaded.merged_document["agents"]["planner"]["llm"]["model"] == "repo/default"
+
+
+def test_repository_agent_without_model_falls_through_to_user_agent_model(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {"planner": {"llm": {"model": "user/planner"}}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+    write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "agents": {"planner": {"prompt": "Unsaved repo prompt"}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    loaded = load_coding_config(
+        repository=repo,
+        home=home,
+        env={"ORCHID_CODING_MODEL": "env/model"},
+    )
+
+    assert loaded.resolved_models == {
+        "planner": "user/planner",
+        "implementer": "env/model",
+        "verifier": "env/model",
+    }
+    assert loaded.merged_document["agents"]["planner"]["prompt"] == "Unsaved repo prompt"
+
+
 def test_ask_lane_style_load_without_model_does_not_require_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

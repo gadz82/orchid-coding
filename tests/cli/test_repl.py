@@ -337,6 +337,44 @@ def test_repository_config_overrides_the_user_layer_and_the_resolution_is_printe
     assert "(applied)" in harness.io.text
 
 
+def test_interactive_explicit_config_is_authoritative_in_repl(tmp_path: Path) -> None:
+    repository = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".orchid" / "coding").mkdir(parents=True, exist_ok=True)
+    (home / ".orchid" / "coding" / "agents.yaml").write_text(
+        "coding:\n  interactive:\n    editor: user-editor\n",
+        encoding="utf-8",
+    )
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(
+        "\n".join(
+            [
+                "coding:",
+                "  interactive:",
+                "    editor: explicit-editor",
+                "  workspace:",
+                f"    repository: {repository}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    harness = _harness(
+        tmp_path,
+        ["/quit", "k"],
+        repository=repository,
+        home=home,
+        config_path=explicit,
+    )
+
+    assert harness.run() == 0
+    assert harness.repl.config is not None
+    assert harness.repl.config.interactive.editor == "explicit-editor"
+    assert "editor=explicit-editor" in harness.io.text
+    assert "user-editor" not in harness.io.text
+
+
 def test_ask_lane_stays_available_when_no_model_is_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = _make_repo(tmp_path)
     home = tmp_path / "home"

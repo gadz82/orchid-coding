@@ -6,9 +6,12 @@ after ``/task`` and an explicit deterministic confirmation. There is no shell
 escape: commands run inside a task's sandbox, and declared host tools run through
 the host-tool policy with approval.
 
-Configuration resolves repository first, then the user layer, then built-in
-defaults. The resolution is printed at startup, and a non-git launch directory is
-refused before a store, facade, worktree or sandbox exists.
+Configuration resolves an explicit --config file (authoritative and the only
+config source) or the repository layer, then the user layer, then the versioned
+built-in preset; model selection stays explicit and fails closed before task
+execution. The resolution is printed at startup, the ask lane works without a
+model, and a non-git launch directory is refused before a store, facade, worktree
+or sandbox exists.
 """
 
 from __future__ import annotations
@@ -170,6 +173,7 @@ class CodingRepl:
         workspace: str | Path,
         *,
         home: str | Path | None = None,
+        config_path: str | Path | None = None,
         config_loader: ConfigLoader | None = None,
         repository_resolver: RepositoryResolver | None = None,
         facade: Any | None = None,
@@ -186,6 +190,7 @@ class CodingRepl:
     ) -> None:
         self.workspace = Path(workspace).expanduser()
         self._home = Path(home).expanduser() if home is not None else None
+        self._config_path = Path(config_path).expanduser() if config_path is not None else None
         self._config_loader = config_loader or load_coding_config
         self._repository_resolver = repository_resolver or _git_toplevel
         self._initial_facade = facade
@@ -288,7 +293,7 @@ class CodingRepl:
     # ── Configuration ─────────────────────────────────────────────────────
 
     def _load_configuration(self) -> None:
-        loaded = self._config_loader(None, repository=self.repository, home=self._home)
+        loaded = self._config_loader(self._config_path, repository=self.repository, home=self._home)
         self.loaded = loaded
         self.config = loaded.config
         self.using_defaults = loaded.source_path is None
@@ -344,7 +349,7 @@ class CodingRepl:
                 candidate = self._facade_factory()
             elif candidate is None and self.config is not None and self.config.enabled:
                 candidate = OrchidCodingAgent.from_config_path(
-                    None,
+                    self._config_path,
                     repository=self.repository,
                     home=self._home,
                 )

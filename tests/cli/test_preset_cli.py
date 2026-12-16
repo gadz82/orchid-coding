@@ -77,6 +77,47 @@ def test_run_without_config_uses_env_model_and_does_not_call_provider(
     assert facade.roles.planner.model == "ollama_chat/test-model"
 
 
+def test_interactive_accepts_explicit_config_option(tmp_path: Path) -> None:
+    class FakeRepl:
+        def __init__(self, workspace: Path, config_path: str | None = None) -> None:
+            self.workspace = workspace
+            self.config_path = config_path
+
+        def run(self) -> int:
+            return 0
+
+    seen: list[tuple[Path, str | None]] = []
+
+    def factory(workspace: Path, config_path: str | None = None) -> FakeRepl:
+        seen.append((workspace, config_path))
+        return FakeRepl(workspace, config_path)
+
+    app = build_app(repl_factory=factory)
+    result = RUNNER.invoke(
+        app,
+        ["interactive", "--workspace", str(tmp_path), "--config", "agents.yaml"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [(tmp_path, "agents.yaml")]
+
+
+def test_interactive_without_config_still_uses_one_argument_repl_factory(tmp_path: Path) -> None:
+    class OneArgRepl:
+        def __init__(self, workspace: Path) -> None:
+            self.workspace = workspace
+
+        def run(self) -> int:
+            return 0
+
+    seen: list[Path] = []
+    app = build_app(repl_factory=lambda workspace: seen.append(workspace) or OneArgRepl(workspace))
+    result = RUNNER.invoke(app, ["interactive", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [tmp_path]
+
+
 def _unexpected_model_call(*args: object, **kwargs: object) -> object:
     raise AssertionError("configuration resolution must not call a model provider")
 

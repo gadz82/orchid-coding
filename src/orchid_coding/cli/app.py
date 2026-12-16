@@ -37,7 +37,7 @@ from ..symbols.repo_map import RepoMapBuilder
 __all__ = ["app", "build_app"]
 
 FacadeFactory = Callable[[str | None, Path | None], Any]
-ReplFactory = Callable[[Path], Any]
+ReplFactory = Callable[..., Any]
 
 
 def _load_cli_config(config: str | None, repository: Path | None) -> LoadedCodingConfig:
@@ -48,10 +48,10 @@ def _default_facade(config: str | None, repository: Path | None) -> OrchidCoding
     return OrchidCodingAgent.from_config_path(config, repository=repository)
 
 
-def _default_repl(workspace: Path) -> Any:
+def _default_repl(workspace: Path, config_path: str | None = None) -> Any:
     from .repl import CodingRepl
 
-    return CodingRepl(workspace)
+    return CodingRepl(workspace, config_path=config_path)
 
 
 def _repo_map_text(loaded: LoadedCodingConfig, budget: int | None) -> str:
@@ -160,11 +160,11 @@ def build_app(
     memory_app = typer.Typer(name="memory", help="Inspect and decide promoted memory proposals.")
     app.add_typer(memory_app, name="memory")
 
-    def launch_repl(workspace: Path | None) -> None:
+    def launch_repl(workspace: Path | None, config: str | None = None) -> None:
         target = Path(workspace).expanduser() if workspace is not None else Path.cwd()
         code = 0
         try:
-            repl = start_repl(target)
+            repl = start_repl(target) if config is None else start_repl(target, config_path=config)
             code = repl.run()
         except typer.Exit:
             raise
@@ -182,21 +182,29 @@ def build_app(
         workspace: Annotated[
             Path | None, typer.Option("--workspace", "-w", help="Start the session on this directory.")
         ] = None,
+        config: Annotated[
+            str | None,
+            typer.Option("--config", help="Path to the coding/agents YAML; omit to resolve layers."),
+        ] = None,
     ) -> None:
         """Start the interactive session when no subcommand is given."""
 
         if ctx.invoked_subcommand is None:
-            launch_repl(workspace)
+            launch_repl(workspace, config)
 
     @app.command("interactive")
     def interactive_command(
         workspace: Annotated[
             Path | None, typer.Option("--workspace", "-w", help="Start the session on this directory.")
         ] = None,
+        config: Annotated[
+            str | None,
+            typer.Option("--config", help="Path to the coding/agents YAML; omit to resolve layers."),
+        ] = None,
     ) -> None:
         """Start the interactive session explicitly."""
 
-        launch_repl(workspace)
+        launch_repl(workspace, config)
 
     @app.command("run")
     def run_command(

@@ -86,9 +86,10 @@ ORCHID_CODING_MODEL=ollama_chat/qwen2.5-coder:7b orchid coding run --goal "Fix t
 Model precedence: selected config layer `agents.<role>.llm.model` / `defaults.llm.model`, then
 user layer, then `ORCHID_CODING_MODEL`; the framework default hosted model is never chosen
 implicitly. The deterministic ask lane in `orchid coding interactive` loads and answers without a
-model; its task lane prints a clear `model_not_configured` hint until one is configured. See
-[`docs/configuration.md`](docs/configuration.md) for the preset version, partial per-key merge and
-migration notes.
+model; its task lane prints a clear `model_not_configured` hint until one is configured.
+`orchid coding interactive --config agents.yaml` (and the no-subcommand form) accepts an explicit
+authoritative config file too. See [`docs/configuration.md`](docs/configuration.md) for the preset
+templates, version, partial per-key merge, migration notes and interactive `--config` behavior.
 
 ### 1. Configure the roles and the coding block
 

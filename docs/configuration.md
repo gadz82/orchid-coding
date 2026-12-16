@@ -43,6 +43,26 @@ model; `from_config_path`, `run`, `submit`, `resume` and any task path fail befo
 model call. The interactive startup prints the effective source, candidates, effective values and
 role models/missing-model note so the operator can see which layer supplied what.
 
+### Built-in preset templates (`v2`) and migration notes
+
+Preset version `v2` ships these default prompts (`agents.<name>.prompt`, overridable per field)
+and role bindings (`coding.roles.<role>.agent`):
+
+| Role/agent | Default binding | Prompt template purpose |
+|---|---|---|
+| `planner` | `planner` | Decompose the operator goal into the smallest ordered task list with an executable acceptance command per task. |
+| `implementer` | `implementer` | Emit the smallest set of symbol-anchored edits that completes the current task. |
+| `verifier` | `verifier` | Check the current task against its acceptance command and report a precise verdict. |
+
+Reviewer remains optional and has no preset binding. Templates are versioned by `PRESET_VERSION`
+in `orchid_coding.config.preset` and documented here; overriding a model, prompt, temperature or
+limit keeps the other preset fields. Migration notes: existing v0/v1 YAML remains valid and
+explicit values are unchanged, but a config/agent that previously relied on the framework default
+model now fails closed with `model_not_configured`; add `agents.<role>.llm.model` (or
+`defaults.llm.model`) or set `ORCHID_CODING_MODEL` before starting a task. `--config PATH` works on
+`run`, `interactive`, and all read-only commands that load configuration; when passed it disables
+repository/user discovery and wins over the environment.
+
 ## Top level
 
 | Key | Type | Default | Notes |

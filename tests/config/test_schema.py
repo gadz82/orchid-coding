@@ -891,7 +891,10 @@ def test_loader_quota_requires_agents_to_resolve_models(tmp_path: Path) -> None:
     assert "requires an agents: section" in str(caught.value)
 
 
-def test_loader_does_not_implicitly_use_the_framework_default_model(tmp_path: Path) -> None:
+def test_loader_does_not_implicitly_use_the_framework_default_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
     default_model = OrchidLLMConfig().model
     agents = {name: {} for name in AGENT_NAMES}
     quota = {"models": {default_model: {"role": "complex", "limits": {"5h": 100}}}}
@@ -907,7 +910,10 @@ def test_loader_does_not_implicitly_use_the_framework_default_model(tmp_path: Pa
     assert default_model not in loaded.resolved_models.values()
 
 
-def test_loader_uses_preset_and_reports_missing_models_when_no_files_exist(tmp_path: Path) -> None:
+def test_loader_uses_preset_and_reports_missing_models_when_no_files_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
     repo = tmp_path / "empty-repo"
     home = tmp_path / "empty-home"
     repo.mkdir()

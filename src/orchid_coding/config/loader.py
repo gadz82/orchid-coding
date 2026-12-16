@@ -1,12 +1,16 @@
 """Load, merge, validate and resolve the optional ``coding:`` configuration.
 
-Precedence is nearest-first: the repository file overrides the user file.
-Relative path fields are resolved against the file that declared them *before*
-the layers merge, so a user-layer path never inherits the repository directory.
+Without an explicit path the repository file overrides the user file and both
+override the versioned built-in preset per key; an explicit path is the only
+config source merged over the preset. Relative path fields are resolved against
+the file that declared them before the layers merge, so a user-layer path never
+inherits the repository directory.
 
-Quota is validated against the resolved agents: every role agent's primary
-model and optional fallback model must be a key in the model-id-keyed
-``quota.models`` matrix.
+Model selection is explicit and fails closed: role model comes from the selected
+config layer, then the user layer, then ``ORCHID_CODING_MODEL``; the framework
+default model is never chosen implicitly. Missing models are reported as
+diagnostics (so the deterministic ask lane can load) and fail closed in run
+composition. Quota is validated against the resolved role models and fallbacks.
 """
 
 from __future__ import annotations
@@ -143,6 +147,7 @@ def load_coding_config(
     home: str | Path | None = None,
     agent_names: Iterable[str] | None = None,
     validate_targets: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> LoadedCodingConfig:
     """Load the coding configuration from an explicit file or layered sources.
 
@@ -186,6 +191,9 @@ def load_coding_config(
 
     try:
         merged_document: dict[str, Any] = _interpolate_non_coding_document(merged_explicit)
+        model_documents = [
+            (document_path, _interpolate_non_coding_document(document)) for document_path, document in documents
+        ]
     except OrchidConfigError as exc:
         raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
 
@@ -223,7 +231,12 @@ def load_coding_config(
         else:
             resolved_agent_names = _agent_names(merged_document.get("agents"))
         _require_role_agents(config, resolved_agent_names)
-        resolved_models, missing_models = _resolve_role_models(config, merged_document)
+        resolved_models, missing_models = _resolve_role_models(
+            config,
+            merged_document,
+            layer_documents=model_documents,
+            env=env,
+        )
         if "quota" in merged_coding:
             _require_quota_models(config, merged_document, resolved_models)
 
@@ -398,14 +411,20 @@ def _resolve_role_models(
     config: CodingConfig,
     merged_document: dict[str, Any],
     *,
+    layer_documents: Iterable[tuple[Path, Mapping[str, Any]]] = (),
     env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
-    """Resolve explicit models per role; env is last resort, never implicit."""
+    """Resolve explicit models per role; env is last resort, never implicit.
+
+    Layer precedence is explicit file > repository > user > ``ORCHID_CODING_MODEL``
+    > missing; within a layer the agent model wins over ``defaults.llm.model``.
+    """
 
     environment = os.environ if env is None else env
+    layers = tuple(layer_documents)
     agents = merged_document.get("agents")
     agents_map = agents if isinstance(agents, Mapping) else {}
-    defaults = merged_document.get("defaults")
+    merged_defaults = merged_document.get("defaults")
     env_model = _model_name(environment.get(_ENV_MODEL))
     resolved: dict[str, str] = {}
     missing: list[str] = []
@@ -416,37 +435,85 @@ def _resolve_role_models(
         if role_config is None:
             continue
         agent_name = role_config.agent
-        entry = agents_map.get(agent_name)
-        entry_map = entry if isinstance(entry, Mapping) else {}
-        model = _explicit_model(entry_map, defaults, role=role, agent_name=agent_name)
+        merged_entry = agents_map.get(agent_name)
+        if merged_entry is not None and not isinstance(merged_entry, Mapping):
+            raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
+        if isinstance(merged_entry, Mapping) and "llm" in merged_entry:
+            merged_llm = merged_entry.get("llm")
+            if merged_llm is not None and not isinstance(merged_llm, Mapping):
+                raise CodingConfigError(
+                    f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, "
+                    f"got {type(merged_llm).__name__}"
+                )
+        model, source = _resolve_model_from_layers(agent_name, role=role, layers=layers)
         if model is None:
             model = env_model
-            if model is not None and isinstance(agents_map, Mapping):
-                _inject_model(merged_document, agent_name, model)
+            source = "env" if model is not None else None
         if model is None:
             missing.append(role)
-        else:
-            resolved[role] = model
+            continue
+        resolved[role] = model
+        if isinstance(merged_entry, Mapping):
+            _inject_model(
+                merged_document,
+                agent_name,
+                model,
+                defaults=merged_defaults,
+                only_when_implicit=source != "agent",
+            )
     return resolved, tuple(missing)
 
 
-def _explicit_model(
-    agent: Mapping[str, Any],
+def _resolve_model_from_layers(
+    agent_name: str,
+    *,
+    role: str,
+    layers: Iterable[tuple[Path, Mapping[str, Any]]],
+) -> tuple[str | None, str | None]:
+    for _, document in layers:
+        agents = document.get("agents")
+        entry = agents.get(agent_name) if isinstance(agents, Mapping) else None
+        model, source = _model_from_layer(entry, document.get("defaults"), role=role, agent_name=agent_name)
+        if model is not None:
+            return model, source
+    return None, None
+
+
+def _model_from_layer(
+    entry: Any,
     defaults: Any,
     *,
     role: str,
     agent_name: str,
-) -> str | None:
-    llm = agent.get("llm")
-    if isinstance(llm, Mapping) and "model" in llm:
-        return _validated_model(llm.get("model"), role=role, agent_name=agent_name, location="llm.model")
-    if isinstance(defaults, Mapping):
-        default_llm = defaults.get("llm")
-        if isinstance(default_llm, Mapping) and "model" in default_llm:
-            return _validated_model(
-                default_llm.get("model"), role=role, agent_name=agent_name, location="defaults.llm.model"
+) -> tuple[str | None, str | None]:
+    if entry is not None and not isinstance(entry, Mapping):
+        raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
+    if isinstance(entry, Mapping) and "llm" in entry:
+        llm = entry.get("llm")
+        if llm is not None and not isinstance(llm, Mapping):
+            raise CodingConfigError(
+                f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
             )
-    return None
+        if isinstance(llm, Mapping) and "model" in llm:
+            return (
+                _validated_model(llm.get("model"), role=role, agent_name=agent_name, location="llm.model"),
+                "agent",
+            )
+    if isinstance(defaults, Mapping) and "llm" in defaults:
+        default_llm = defaults.get("llm")
+        if default_llm is not None and not isinstance(default_llm, Mapping):
+            raise CodingConfigError(f"agents.{agent_name}: defaults.llm must be a mapping of LLM configuration keys")
+        if isinstance(default_llm, Mapping) and "model" in default_llm:
+            return (
+                _validated_model(
+                    default_llm.get("model"),
+                    role=role,
+                    agent_name=agent_name,
+                    location="defaults.llm.model",
+                ),
+                "defaults",
+            )
+    return None, None
 
 
 def _validated_model(value: Any, *, role: str, agent_name: str, location: str) -> str:
@@ -458,7 +525,14 @@ def _validated_model(value: Any, *, role: str, agent_name: str, location: str) -
     return value.strip()
 
 
-def _inject_model(merged_document: dict[str, Any], agent_name: str, model: str) -> None:
+def _inject_model(
+    merged_document: dict[str, Any],
+    agent_name: str,
+    model: str,
+    *,
+    defaults: Any,
+    only_when_implicit: bool,
+) -> None:
     agents = merged_document.get("agents")
     if not isinstance(agents, Mapping):
         return
@@ -468,11 +542,18 @@ def _inject_model(merged_document: dict[str, Any], agent_name: str, model: str) 
         return
     entry_copy = dict(entry)
     llm = entry_copy.get("llm")
-    llm_copy = dict(llm) if isinstance(llm, Mapping) else {}
-    llm_copy["model"] = model
-    entry_copy["llm"] = llm_copy
-    agents_copy[agent_name] = entry_copy
-    merged_document["agents"] = agents_copy
+    if llm is not None and not isinstance(llm, Mapping):
+        raise CodingConfigError(
+            f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
+        )
+    if only_when_implicit:
+        default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
+        base = dict(default_llm) if isinstance(default_llm, Mapping) else {}
+        base.update(dict(llm) if isinstance(llm, Mapping) else {})
+        base["model"] = model
+        entry_copy["llm"] = base
+        agents_copy[agent_name] = entry_copy
+        merged_document["agents"] = agents_copy
 
 
 def _resolved_fallback_model(agent: Mapping[str, Any], defaults: Any) -> str | None:
