@@ -19,24 +19,18 @@ import os
 import re
 import subprocess
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC
 from pathlib import Path
 from typing import Any, Protocol
 
-from orchid_ai.config.schema_agent import OrchidAgentConfig
-
-from ..agents.roles import resolve_roles
 from ..config.loader import (
-    REPOSITORY_CONFIG_NAMES,
-    USER_CONFIG_NAMES,
     CodingConfigError,
-    ConfigLayer,
     LoadedCodingConfig,
     load_coding_config,
 )
-from ..config.schema import CodingConfig, RoleConfig, RolesConfig, StoreConfig, WorkspaceConfig
+from ..config.schema import CodingConfig
 from ..facade import OrchidCodingAgent, exit_code_for
 from ..run.session import Clock, CodingRunResult, SystemClock
 from ..run.task import CodingTaskSpec
@@ -44,7 +38,6 @@ from ..store.base import CodingSession, OrchidCodingStore
 from ..store.sqlite import OrchidSQLiteCodingStore
 from ..symbols.query import search as search_symbols
 from ..symbols.repo_map import RepoMap, RepoMapBuilder
-from ..workspace.git import WorkspaceGit
 from .approvals import InlineApprovals, Output
 
 __all__ = ["CodingRepl", "RepositoryAskResponder"]
@@ -84,21 +77,6 @@ _SHELL_ESCAPE_MESSAGE = (
     "sandbox against the allowlist, and declared host tools run through the host-tool policy "
     "with approval. Use /task <goal> for work that needs to execute anything."
 )
-
-_BUILTIN_PROMPTS: Mapping[str, str] = {
-    "planner": (
-        "You are the coding planner. Decompose the operator's goal into the smallest ordered task "
-        "list, and give every task an executable acceptance command."
-    ),
-    "implementer": (
-        "You are the coding implementer. Emit the smallest set of symbol-anchored edits that "
-        "completes the current task."
-    ),
-    "verifier": (
-        "You are the coding verifier. Check the current task against its acceptance command and "
-        "report a precise verdict."
-    ),
-}
 
 
 class AskResponder(Protocol):
@@ -226,7 +204,6 @@ class CodingRepl:
         self.loaded: LoadedCodingConfig | None = None
         self.config: CodingConfig | None = None
         self.using_defaults = False
-        self._builtin_agents: Mapping[str, OrchidAgentConfig] = {}
         self._store: OrchidCodingStore | None = None
         self._store_opened = False
         self._facade: Any | None = None
@@ -311,15 +288,10 @@ class CodingRepl:
     # ── Configuration ─────────────────────────────────────────────────────
 
     def _load_configuration(self) -> None:
-        try:
-            loaded = self._config_loader(None, repository=self.repository, home=self._home)
-        except CodingConfigError as exc:
-            if "no coding configuration found" not in str(exc):
-                raise
-            loaded = self._builtin_configuration()
-            self.using_defaults = True
+        loaded = self._config_loader(None, repository=self.repository, home=self._home)
         self.loaded = loaded
         self.config = loaded.config
+        self.using_defaults = loaded.source_path is None
         self._lane = loaded.config.interactive.default_mode
         if self._ask is None and self.repository is not None:
             self._ask = RepositoryAskResponder(
@@ -327,33 +299,6 @@ class CodingRepl:
                 include=loaded.config.target.include,
                 exclude=loaded.config.target.exclude,
             )
-
-    def _builtin_configuration(self) -> LoadedCodingConfig:
-        repository = self.repository
-        assert repository is not None
-        home = self._home or Path.home()
-        config = CodingConfig(
-            workspace=WorkspaceConfig(
-                repository=repository,
-                worktree_root=home / ".orchid" / "coding" / "worktrees",
-            ),
-            store=StoreConfig(path=home / ".orchid" / "coding" / "coding.db"),
-            roles=RolesConfig(
-                planner=RoleConfig(agent="planner"),
-                implementer=RoleConfig(agent="implementer"),
-                verifier=RoleConfig(agent="verifier"),
-            ),
-        )
-        self._builtin_agents = {
-            name: OrchidAgentConfig(description=f"Built-in coding {name}", prompt=prompt)
-            for name, prompt in _BUILTIN_PROMPTS.items()
-        }
-        layers = (
-            ConfigLayer("repository", (repository / REPOSITORY_CONFIG_NAMES[0]).resolve(), False),
-            ConfigLayer("user", (home / USER_CONFIG_NAMES[0]).resolve(), False),
-            ConfigLayer("defaults", None, False, applied=True, detail="built-in defaults"),
-        )
-        return LoadedCodingConfig(config=config, source_path=None, layers=layers)
 
     def _print_resolution(self) -> None:
         loaded = self.loaded
@@ -369,7 +314,14 @@ class CodingRepl:
             f" editor={interactive.editor}"
         )
         if self.using_defaults:
-            self._output("  note: built-in role templates are bound to the framework default model")
+            self._output("  note: built-in role templates loaded from the versioned preset")
+        if loaded.missing_models:
+            self._output(
+                "  model: missing for "
+                + ", ".join(loaded.missing_models)
+                + "; set agents.<role>.llm.model or ORCHID_CODING_MODEL before starting a task "
+                "(the ask lane remains available)"
+            )
 
     # ── Store, facade and session ─────────────────────────────────────────
 
@@ -386,48 +338,28 @@ class CodingRepl:
         self._store_opened = True
 
     async def _open_facade(self) -> None:
-        candidate: Any | None = self._initial_facade
-        if candidate is None and self._facade_factory is not None:
-            candidate = self._facade_factory()
-        elif candidate is None and self.using_defaults:
-            candidate = self._builtin_facade()
-        elif candidate is None and self.config is not None and self.config.enabled:
-            candidate = OrchidCodingAgent.from_config_path(
-                None,
-                repository=self.repository,
-                home=self._home,
-            )
-        if candidate is None:
-            return
-        enter = getattr(candidate, "__aenter__", None)
-        if enter is None:
-            self._facade = candidate
-            return
         try:
+            candidate: Any | None = self._initial_facade
+            if candidate is None and self._facade_factory is not None:
+                candidate = self._facade_factory()
+            elif candidate is None and self.config is not None and self.config.enabled:
+                candidate = OrchidCodingAgent.from_config_path(
+                    None,
+                    repository=self.repository,
+                    home=self._home,
+                )
+            if candidate is None:
+                return
+            enter = getattr(candidate, "__aenter__", None)
+            if enter is None:
+                self._facade = candidate
+                return
             self._facade = await enter()
+            self._facade_context = candidate
         except Exception as exc:  # noqa: BLE001 - a broken task lane must not disable ask
             code = getattr(exc, "code", None) or "internal_error"
             self._output(f"task lane unavailable ({code}): {exc}")
             self._facade = None
-            return
-        self._facade_context = candidate
-
-    def _builtin_facade(self) -> OrchidCodingAgent:
-        assert self.config is not None
-        assert self.repository is not None
-        assert self._store is not None
-        workspace = WorkspaceGit(
-            repository=self.repository,
-            worktree_root=self.config.workspace.worktree_root,
-            base_ref=self.config.workspace.base_ref,
-        )
-        roles = resolve_roles(self.config, self._builtin_agents)
-        return OrchidCodingAgent(
-            config=self.config,
-            roles=roles,
-            store=self._store,
-            workspace=workspace,
-        )
 
     async def _create_session(self) -> None:
         assert self._store is not None

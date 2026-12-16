@@ -11,6 +11,7 @@ model and optional fallback model must be a key in the model-id-keyed
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,13 +20,14 @@ from typing import Any
 import yaml
 from orchid_ai.config.errors import OrchidConfigError
 from orchid_ai.config.loader import interpolate_env
-from orchid_ai.config.schema import OrchidLLMConfig
 from pydantic import ValidationError
 
 from .globs import compile_pattern, has_glob_magic
+from .preset import PRESET_VERSION, preset_document
 from .schema import CodingConfig, CompatConfig
 
 __all__ = [
+    "PRESET_VERSION",
     "REPOSITORY_CONFIG_NAMES",
     "USER_CONFIG_NAMES",
     "CodingConfigError",
@@ -41,7 +43,7 @@ USER_CONFIG_NAMES: tuple[Path, ...] = (
 )
 
 _ROLE_NAMES = ("planner", "implementer", "verifier", "reviewer")
-_FRAMEWORK_DEFAULT_MODEL = OrchidLLMConfig().model
+_ENV_MODEL = "ORCHID_CODING_MODEL"
 
 
 class CodingConfigError(ValueError):
@@ -76,6 +78,8 @@ class LoadedCodingConfig:
     layers: tuple[ConfigLayer, ...]
     warnings: tuple[str, ...] = ()
     merged_document: Mapping[str, Any] = field(default_factory=dict)
+    resolved_models: Mapping[str, str] = field(default_factory=dict)
+    missing_models: tuple[str, ...] = ()
 
     def resolution_lines(self) -> tuple[str, ...]:
         lines = ["coding configuration"]
@@ -110,6 +114,13 @@ class LoadedCodingConfig:
             or "none"
         )
         lines.append(f"    host_tools: {host_tools}")
+        models = ", ".join(f"{role}={model}" for role, model in sorted(self.resolved_models.items())) or "none"
+        lines.append(f"    models: {models}")
+        if self.missing_models:
+            missing = ", ".join(self.missing_models)
+            lines.append(
+                f"    missing models: {missing} (set agents.<role>.llm.model or {_ENV_MODEL} before starting a task)"
+            )
         compat = self.config.compat
         for name in CompatConfig.model_fields:
             value = getattr(compat, name)
@@ -133,22 +144,24 @@ def load_coding_config(
     agent_names: Iterable[str] | None = None,
     validate_targets: bool = True,
 ) -> LoadedCodingConfig:
-    """Load the coding configuration from an explicit file or the nearest layer.
+    """Load the coding configuration from an explicit file or layered sources.
 
-    ``repository`` is both the discovery start when ``path`` is absent and an
-    override of ``workspace.repository`` in every case. ``agent_names``
-    overrides the ``agents:`` keys for role validation; when it is ``None`` the
-    effective ``agents:`` section is authoritative and must contain every role
-    agent. ``validate_targets`` is an explicit test seam: production callers
-    leave it ``True`` so literal include paths and glob syntax are checked.
-    Target semantics and role/quota checks are skipped when ``coding.enabled``
-    is false; structural Pydantic validation still runs.
+    With an explicit ``path`` that file is the only source and must contain a
+    ``coding:`` block; it is merged over the built-in preset. Without a path the
+    repository and user layers are merged over the preset (an absent layer is
+    fine, including both layers absent for a zero-config run). ``repository``
+    is both the discovery start and an override of ``workspace.repository``.
+    ``agent_names`` overrides the ``agents:`` keys for role validation.
+    ``validate_targets`` is an explicit test seam. Missing role models are
+    reported as ``missing_models`` so the deterministic ask lane can still load;
+    run composition fails closed with ``model_not_configured``.
     """
 
     home_path = _absolute(Path(home) if home is not None else Path.home(), base=Path.cwd())
     search_root = _absolute(Path(repository) if repository is not None else Path.cwd(), base=Path.cwd())
+    explicit = path is not None
 
-    if path is not None:
+    if explicit:
         config_path = _absolute(Path(path), base=Path.cwd())
         if not config_path.is_file():
             raise CodingConfigError(f"configuration file not found: {config_path}")
@@ -160,22 +173,21 @@ def load_coding_config(
     else:
         layers = _discover_layers(search_root, home_path)
         documents = [(layer.path, _read_yaml(layer.path)) for layer in layers if layer.path and layer.present]
-        if not documents:
-            raise CodingConfigError(
-                "no coding configuration found; create "
-                f"{search_root / REPOSITORY_CONFIG_NAMES[0]} or "
-                f"{home_path / USER_CONFIG_NAMES[0]}"
-            )
 
-    merged_document: dict[str, Any] = {}
+    merged_explicit: dict[str, Any] = {}
     for _, document in reversed(documents):
-        merged_document = _deep_merge(merged_document, document)
+        merged_explicit = _deep_merge(merged_explicit, document)
 
-    if "decisions" in merged_document:
+    if "decisions" in merged_explicit:
         raise CodingConfigError(
             "a top-level 'decisions:' block is a v1 contract and is not supported in v0; "
             "remove it from the coding configuration"
         )
+
+    try:
+        merged_document: dict[str, Any] = _interpolate_non_coding_document(merged_explicit)
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
 
     coding_blocks: list[dict[str, Any]] = []
     source_path: Path | None = None
@@ -188,35 +200,35 @@ def load_coding_config(
         if source_path is None:
             source_path = document_path
         coding_blocks.append(_resolve_layer_paths(coding, base_dir=document_path.parent, home=home_path))
-    if source_path is None:
+    if source_path is None and explicit:
         searched = ", ".join(str(document_path) for document_path, _ in documents)
         raise CodingConfigError(f"no 'coding:' block found in {searched}")
 
     merged_coding: dict[str, Any] = {}
     for block in reversed(coding_blocks):
         merged_coding = _deep_merge(merged_coding, block)
-
-    try:
-        merged_document = _interpolate_non_coding_document(merged_document)
-    except OrchidConfigError as exc:
-        raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
+    if merged_coding.get("enabled", True) is not False:
+        merged_coding, merged_document = _apply_preset_defaults(merged_coding, merged_document)
 
     try:
         config = CodingConfig.model_validate(merged_coding)
     except ValidationError as exc:
         raise CodingConfigError(f"invalid coding configuration: {_format_validation_error(exc)}") from exc
 
+    resolved_models: dict[str, str] = {}
+    missing_models: tuple[str, ...] = ()
     if config.enabled:
         if agent_names is not None:
             resolved_agent_names = {str(name) for name in agent_names}
         else:
             resolved_agent_names = _agent_names(merged_document.get("agents"))
         _require_role_agents(config, resolved_agent_names)
-
+        resolved_models, missing_models = _resolve_role_models(config, merged_document)
         if "quota" in merged_coding:
-            _require_quota_models(config, merged_document)
+            _require_quota_models(config, merged_document, resolved_models)
 
-    config = _resolve_effective_paths(config, base_dir=source_path.parent, home=home_path)
+    base_dir = source_path.parent if source_path is not None else search_root
+    config = _resolve_effective_paths(config, base_dir=base_dir, home=home_path)
     if repository is not None:
         config = config.model_copy(
             update={"workspace": config.workspace.model_copy(update={"repository": search_root})}
@@ -254,6 +266,8 @@ def load_coding_config(
         layers=tuple(resolved_layers),
         warnings=tuple(warnings),
         merged_document=dict(merged_document),
+        resolved_models=dict(resolved_models),
+        missing_models=missing_models,
     )
 
 
@@ -299,7 +313,11 @@ def _require_role_agents(config: CodingConfig, agent_names: Iterable[str]) -> No
             )
 
 
-def _require_quota_models(config: CodingConfig, merged_document: Mapping[str, Any]) -> None:
+def _require_quota_models(
+    config: CodingConfig,
+    merged_document: Mapping[str, Any],
+    resolved_models: Mapping[str, str],
+) -> None:
     if config.roles is None:
         return
     agents = merged_document.get("agents")
@@ -314,8 +332,9 @@ def _require_quota_models(config: CodingConfig, merged_document: Mapping[str, An
             continue
         agent_name = role_config.agent
         entry = agents.get(agent_name)
-        model, fallback = _resolved_agent_models(entry if isinstance(entry, Mapping) else {}, defaults)
-        if model not in config.quota.models:
+        model = resolved_models.get(role)
+        fallback = _resolved_fallback_model(entry if isinstance(entry, Mapping) else {}, defaults)
+        if model is not None and model not in config.quota.models:
             raise CodingConfigError(
                 f"coding.quota.models is missing model {model!r} used by coding.roles.{role}.agent {agent_name!r}"
             )
@@ -326,22 +345,149 @@ def _require_quota_models(config: CodingConfig, merged_document: Mapping[str, An
             )
 
 
-def _resolved_agent_models(agent: Mapping[str, Any], defaults: Any) -> tuple[str, str | None]:
+def _apply_preset_defaults(
+    merged_coding: Mapping[str, Any],
+    merged_document: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fill omitted role bindings/prompts from the built-in preset per key."""
+
+    preset = preset_document()
+    preset_roles = preset["coding"]["roles"]
+    coding = dict(merged_coding)
+    existing_roles = coding.get("roles")
+    if existing_roles is None:
+        coding["roles"] = {role: dict(binding) for role, binding in preset_roles.items()}
+    elif isinstance(existing_roles, Mapping):
+        coding["roles"] = _deep_merge(preset_roles, dict(existing_roles))
+    else:
+        return coding, dict(merged_document)
+
+    roles = coding.get("roles")
+    needed_preset_agents: list[str] = []
+    if isinstance(roles, Mapping):
+        for role in _ROLE_NAMES:
+            binding = roles.get(role)
+            if not isinstance(binding, Mapping):
+                continue
+            agent = binding.get("agent")
+            if isinstance(agent, str) and agent in preset["agents"]:
+                needed_preset_agents.append(agent)
+    if not needed_preset_agents:
+        return coding, dict(merged_document)
+
+    document = dict(merged_document)
+    raw_agents = document.get("agents")
+    if raw_agents is None:
+        agents: dict[str, Any] = {}
+    elif isinstance(raw_agents, Mapping):
+        agents = dict(raw_agents)
+    else:
+        return coding, document
+    for agent_name in dict.fromkeys(needed_preset_agents):
+        preset_agent = preset["agents"][agent_name]
+        existing = agents.get(agent_name)
+        if existing is None:
+            agents[agent_name] = dict(preset_agent)
+        elif isinstance(existing, Mapping):
+            agents[agent_name] = _deep_merge(preset_agent, dict(existing))
+    document["agents"] = agents
+    return coding, document
+
+
+def _resolve_role_models(
+    config: CodingConfig,
+    merged_document: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Resolve explicit models per role; env is last resort, never implicit."""
+
+    environment = os.environ if env is None else env
+    agents = merged_document.get("agents")
+    agents_map = agents if isinstance(agents, Mapping) else {}
+    defaults = merged_document.get("defaults")
+    env_model = _model_name(environment.get(_ENV_MODEL))
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    if config.roles is None:
+        return resolved, ()
+    for role in _ROLE_NAMES:
+        role_config = getattr(config.roles, role)
+        if role_config is None:
+            continue
+        agent_name = role_config.agent
+        entry = agents_map.get(agent_name)
+        entry_map = entry if isinstance(entry, Mapping) else {}
+        model = _explicit_model(entry_map, defaults, role=role, agent_name=agent_name)
+        if model is None:
+            model = env_model
+            if model is not None and isinstance(agents_map, Mapping):
+                _inject_model(merged_document, agent_name, model)
+        if model is None:
+            missing.append(role)
+        else:
+            resolved[role] = model
+    return resolved, tuple(missing)
+
+
+def _explicit_model(
+    agent: Mapping[str, Any],
+    defaults: Any,
+    *,
+    role: str,
+    agent_name: str,
+) -> str | None:
+    llm = agent.get("llm")
+    if isinstance(llm, Mapping) and "model" in llm:
+        return _validated_model(llm.get("model"), role=role, agent_name=agent_name, location="llm.model")
+    if isinstance(defaults, Mapping):
+        default_llm = defaults.get("llm")
+        if isinstance(default_llm, Mapping) and "model" in default_llm:
+            return _validated_model(
+                default_llm.get("model"), role=role, agent_name=agent_name, location="defaults.llm.model"
+            )
+    return None
+
+
+def _validated_model(value: Any, *, role: str, agent_name: str, location: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise CodingConfigError(
+            f"coding.roles.{role}.agent {agent_name!r} has an invalid model in {location}; "
+            "set a non-empty model id or remove it and set ORCHID_CODING_MODEL"
+        )
+    return value.strip()
+
+
+def _inject_model(merged_document: dict[str, Any], agent_name: str, model: str) -> None:
+    agents = merged_document.get("agents")
+    if not isinstance(agents, Mapping):
+        return
+    agents_copy = dict(agents)
+    entry = agents_copy.get(agent_name)
+    if not isinstance(entry, Mapping):
+        return
+    entry_copy = dict(entry)
+    llm = entry_copy.get("llm")
+    llm_copy = dict(llm) if isinstance(llm, Mapping) else {}
+    llm_copy["model"] = model
+    entry_copy["llm"] = llm_copy
+    agents_copy[agent_name] = entry_copy
+    merged_document["agents"] = agents_copy
+
+
+def _resolved_fallback_model(agent: Mapping[str, Any], defaults: Any) -> str | None:
     llm = agent.get("llm")
     if isinstance(llm, Mapping):
-        return _model_name(llm.get("model")) or _FRAMEWORK_DEFAULT_MODEL, _model_name(llm.get("fallback_model"))
+        return _model_name(llm.get("fallback_model"))
     default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
     if isinstance(default_llm, Mapping):
-        return (
-            _model_name(default_llm.get("model")) or _FRAMEWORK_DEFAULT_MODEL,
-            _model_name(default_llm.get("fallback_model")),
-        )
-    return _FRAMEWORK_DEFAULT_MODEL, None
+        return _model_name(default_llm.get("fallback_model"))
+    return None
 
 
 def _model_name(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
-        return value
+        return value.strip()
     return None
 
 

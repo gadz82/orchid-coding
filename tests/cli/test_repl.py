@@ -337,6 +337,30 @@ def test_repository_config_overrides_the_user_layer_and_the_resolution_is_printe
     assert "(applied)" in harness.io.text
 
 
+def test_ask_lane_stays_available_when_no_model_is_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
+    io = Scripted(["where is main?", "/quit", "k"])
+    store = FakeStore()
+    ask = FakeAsk("deterministic answer")
+    repl = CodingRepl(
+        repository,
+        home=home,
+        repository_resolver=lambda _path: repository,
+        store=store,
+        ask_responder=ask,
+        input_func=io.input,
+        output=io.output,
+    )
+
+    assert repl.run() == 0
+    assert "deterministic answer" in io.text
+    assert "task lane unavailable (model_not_configured)" in io.text
+    assert ask.questions == ["where is main?"]
+
+
 def test_a_non_git_directory_is_refused_before_any_store_or_facade(tmp_path: Path) -> None:
     launch = tmp_path / "not-a-repository"
     launch.mkdir()

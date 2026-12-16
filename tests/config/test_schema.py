@@ -891,7 +891,7 @@ def test_loader_quota_requires_agents_to_resolve_models(tmp_path: Path) -> None:
     assert "requires an agents: section" in str(caught.value)
 
 
-def test_loader_quota_resolves_the_framework_default_model(tmp_path: Path) -> None:
+def test_loader_does_not_implicitly_use_the_framework_default_model(tmp_path: Path) -> None:
     default_model = OrchidLLMConfig().model
     agents = {name: {} for name in AGENT_NAMES}
     quota = {"models": {default_model: {"role": "complex", "limits": {"5h": 100}}}}
@@ -903,8 +903,20 @@ def test_loader_quota_resolves_the_framework_default_model(tmp_path: Path) -> No
     loaded = load_coding_config(config_path)
 
     assert default_model in loaded.config.quota.models
+    assert loaded.missing_models == ("planner", "implementer", "verifier")
+    assert default_model not in loaded.resolved_models.values()
 
 
-def test_loader_fails_when_no_configuration_exists(tmp_path: Path) -> None:
-    with pytest.raises(CodingConfigError, match="no coding configuration found"):
-        load_coding_config(repository=tmp_path / "empty-repo", home=tmp_path / "empty-home")
+def test_loader_uses_preset_and_reports_missing_models_when_no_files_exist(tmp_path: Path) -> None:
+    repo = tmp_path / "empty-repo"
+    home = tmp_path / "empty-home"
+    repo.mkdir()
+    home.mkdir()
+
+    loaded = load_coding_config(repository=repo, home=home)
+
+    assert loaded.source_path is None
+    assert loaded.config.roles is not None
+    assert loaded.config.workspace.repository == repo.resolve()
+    assert loaded.missing_models == ("planner", "implementer", "verifier")
+    assert loaded.resolved_models == {}

@@ -200,7 +200,13 @@ def build_app(
 
     @app.command("run")
     def run_command(
-        config: Annotated[str, typer.Option("--config", help="Path to the coding/agents YAML.")],
+        config: Annotated[
+            str | None,
+            typer.Option(
+                "--config",
+                help="Path to the coding/agents YAML; omit to resolve repository/user/preset layers.",
+            ),
+        ] = None,
         goal: Annotated[str | None, typer.Option("--goal", "-g", help="The task goal.")] = None,
         accept: Annotated[list[str] | None, typer.Option("--accept", help="Acceptance command; repeatable.")] = None,
         target: Annotated[list[str] | None, typer.Option("--target", help="Target path; repeatable.")] = None,
