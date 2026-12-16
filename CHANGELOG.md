@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v1.2.0 (2026-12-16)
+
+### Bug Fixes
+
+- **calibration**: Correct measured prose and harden evidence validation
+  ([`3cbb69c`](https://github.com/gadz82/orchid-coding/commit/3cbb69cc8c6e71d0136ace18548060645a290978))
+
+### Documentation
+
+- **context**: Record P-127 live benchmark and rubric guidance
+  ([`a07bb7d`](https://github.com/gadz82/orchid-coding/commit/a07bb7d44e72394dd57fbdc69c24378ad37ac15d))
+
+### Features
+
+- **benchmark**: Publish live model evidence and promotion rubric calibration
+  ([`316ab8f`](https://github.com/gadz82/orchid-coding/commit/316ab8fd35e7317b4af075110d3b1a250f3fa7b4))
+
+
 ## v1.1.0 (2026-12-16)
 
 ### Bug Fixes
