@@ -235,6 +235,15 @@ def load_coding_config(
         if "quota" in merged_coding:
             _require_quota_models(config, merged_document, resolved_models)
 
+    if config.enabled and config.council is not None and config.council.enabled:
+        _validate_enabled_council(
+            config,
+            merged_document,
+            layer_documents=documents,
+            env=env,
+            quota_configured="quota" in merged_coding,
+        )
+
     if "decisions" in merged_document or "decision_models" in merged_document:
         _validate_decisions_block(merged_document)
 
@@ -280,6 +289,97 @@ def load_coding_config(
         resolved_models=dict(resolved_models),
         missing_models=missing_models,
     )
+
+
+def _validate_enabled_council(
+    config: CodingConfig,
+    merged_document: dict[str, Any],
+    *,
+    layer_documents: Iterable[tuple[Path, Mapping[str, Any]]],
+    env: Mapping[str, str] | None,
+    quota_configured: bool,
+) -> None:
+    """Resolve council agents, synthesize the judge provider and validate pipeline/roles."""
+
+    from orchid_ai.config import OrchidAgentsConfig
+
+    from ..council.agents import CouncilError, resolve_council_roles
+    from ..council.pipeline import COUNCIL_JUDGE_DECISION_MODEL, compile_council_pipeline
+
+    council = config.council
+    if council is None:
+        return
+    environments = os.environ if env is None else env
+    layers = tuple(layer_documents)
+    env_model = _model_name(environments.get(_ENV_MODEL))
+    agents_section = merged_document.get("agents")
+    if not isinstance(agents_section, Mapping):
+        raise CodingConfigError(
+            "coding.council requires an agents: section declaring every proposer and judge agent",
+            code="config_invalid",
+        )
+    names = list(dict.fromkeys([*council.proposers, council.judge]))
+    resolved_models: dict[str, str] = {}
+    defaults = merged_document.get("defaults")
+    for agent_name in names:
+        entry = agents_section.get(agent_name)
+        if entry is None:
+            raise CodingConfigError(
+                f"coding.council references unknown agent {agent_name!r} in agents:",
+                code="config_invalid",
+            )
+        if not isinstance(entry, Mapping):
+            raise CodingConfigError(
+                f"agents.{agent_name} must be a mapping of agent configuration keys",
+                code="config_invalid",
+            )
+        model, _source = _resolve_model_from_layers(
+            agent_name,
+            role="council",
+            layers=layers,
+            label=f"coding.council agent {agent_name!r}",
+        )
+        if model is None:
+            model = env_model
+        if model is None:
+            raise CodingConfigError(
+                f"coding.council agent {agent_name!r} has no explicit model; "
+                f"set agents.{agent_name}.llm.model or {_ENV_MODEL}",
+                code="model_not_configured",
+            )
+        resolved_models[agent_name] = model
+        _inject_model(merged_document, agent_name, model, defaults=defaults)
+
+    raw_decision_models = merged_document.get("decision_models")
+    if raw_decision_models is None:
+        decision_models: dict[str, Any] = {}
+    elif isinstance(raw_decision_models, Mapping):
+        decision_models = dict(raw_decision_models)
+    else:
+        raise CodingConfigError("decision_models must be a mapping", code="config_invalid")
+    if COUNCIL_JUDGE_DECISION_MODEL not in decision_models:
+        decision_models[COUNCIL_JUDGE_DECISION_MODEL] = {
+            "protocol": "llm",
+            "model": resolved_models[council.judge],
+        }
+    merged_document["decision_models"] = decision_models
+
+    try:
+        agents_config = OrchidAgentsConfig.model_validate(dict(merged_document))
+    except ValidationError as exc:
+        raise CodingConfigError(f"invalid council configuration: {_format_validation_error(exc)}") from exc
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid council configuration: {exc}") from exc
+
+    quota_models = config.quota.models if quota_configured else None
+    try:
+        roles = resolve_council_roles(council, agents_config.agents, quota_models=quota_models)
+    except CouncilError as exc:
+        raise CodingConfigError(str(exc), code=exc.code) from exc
+    try:
+        compile_council_pipeline(merged_document, council, roles, pipelines=agents_config.pipelines)
+    except CouncilError as exc:
+        raise CodingConfigError(str(exc), code=exc.code) from exc
 
 
 def _validate_decisions_block(document: Mapping[str, Any]) -> None:
@@ -482,11 +582,19 @@ def _resolve_model_from_layers(
     *,
     role: str,
     layers: Iterable[tuple[Path, Mapping[str, Any]]],
+    label: str | None = None,
 ) -> tuple[str | None, str | None]:
+    owner = label or f"coding.roles.{role}.agent {agent_name!r}"
     for _, document in layers:
         agents = document.get("agents")
         entry = agents.get(agent_name) if isinstance(agents, Mapping) else None
-        model, source = _model_from_layer(entry, document.get("defaults"), role=role, agent_name=agent_name)
+        model, source = _model_from_layer(
+            entry,
+            document.get("defaults"),
+            role=role,
+            agent_name=agent_name,
+            owner=owner,
+        )
         if model is not None:
             return model, source
     return None, None
@@ -498,6 +606,7 @@ def _model_from_layer(
     *,
     role: str,
     agent_name: str,
+    owner: str,
 ) -> tuple[str | None, str | None]:
     if entry is not None and not isinstance(entry, Mapping):
         raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
@@ -508,9 +617,9 @@ def _model_from_layer(
                 f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
             )
         if isinstance(llm, Mapping) and "model" in llm:
-            value = _interpolate_model_value(llm.get("model"), role=role, agent_name=agent_name, location="llm.model")
+            value = _interpolate_model_value(llm.get("model"), owner=owner, location="llm.model")
             return (
-                _validated_model(value, role=role, agent_name=agent_name, location="llm.model"),
+                _validated_model(value, owner=owner, location="llm.model"),
                 "agent",
             )
     if isinstance(defaults, Mapping) and "llm" in defaults:
@@ -518,31 +627,27 @@ def _model_from_layer(
         if default_llm is not None and not isinstance(default_llm, Mapping):
             raise CodingConfigError(f"agents.{agent_name}: defaults.llm must be a mapping of LLM configuration keys")
         if isinstance(default_llm, Mapping) and "model" in default_llm:
-            value = _interpolate_model_value(
-                default_llm.get("model"), role=role, agent_name=agent_name, location="defaults.llm.model"
-            )
+            value = _interpolate_model_value(default_llm.get("model"), owner=owner, location="defaults.llm.model")
             return (
-                _validated_model(value, role=role, agent_name=agent_name, location="defaults.llm.model"),
+                _validated_model(value, owner=owner, location="defaults.llm.model"),
                 "defaults",
             )
     return None, None
 
 
-def _interpolate_model_value(value: Any, *, role: str, agent_name: str, location: str) -> Any:
+def _interpolate_model_value(value: Any, *, owner: str, location: str) -> Any:
     if not isinstance(value, str):
         return value
     try:
         return interpolate_env(value)
     except OrchidConfigError as exc:
-        raise CodingConfigError(
-            f"invalid environment reference in coding.roles.{role}.agent {agent_name!r} {location}: {exc}"
-        ) from exc
+        raise CodingConfigError(f"invalid environment reference in {owner} {location}: {exc}") from exc
 
 
-def _validated_model(value: Any, *, role: str, agent_name: str, location: str) -> str:
+def _validated_model(value: Any, *, owner: str, location: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CodingConfigError(
-            f"coding.roles.{role}.agent {agent_name!r} has an invalid model in {location}; "
+            f"{owner} has an invalid model in {location}; "
             "set a non-empty model id or remove it and set ORCHID_CODING_MODEL"
         )
     return value.strip()
