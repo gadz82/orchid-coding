@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from orchid_ai.core.decision import (
@@ -20,16 +22,28 @@ from orchid_coding.memory.evaluator import MemoryEvaluationError
 from orchid_coding.memory.proposal import PromotionProposal
 from tests.memory.calibration import (
     CALIBRATION_CASES,
+    CALIBRATION_CASES_V1,
+    DATASET_VERSION,
     ENV_PROMOTION_MODEL,
     CalibrationOutcome,
     CalibrationReport,
+    ThresholdResult,
+    dataset_hash,
+    dataset_payload,
+    evaluate_threshold_sweep,
     main,
     render_summary,
+    render_threshold_sweep,
     run_calibration,
+    run_candidate_sweep,
+    select_default_decision,
+    summarize_audit_rows,
+    validate_dataset,
 )
 
 EVIDENCE_DIR = Path(__file__).resolve().parent / "evidence"
 EVIDENCE_BASENAME = "2026-12-16-qwen2.5-coder-7b-calibration"
+OFFLINE_EVIDENCE_BASENAME = "2026-12-16-dataset-v2-offline-sweep"
 
 
 class CalibrationDecisionModel(OrchidDecisionModel):
@@ -63,14 +77,14 @@ class CalibrationDecisionModel(OrchidDecisionModel):
         )
 
 
-def _default_results() -> dict[str, tuple[float, str]]:
+def _default_results(cases: Sequence[Any] = CALIBRATION_CASES) -> dict[str, tuple[float, str]]:
     results: dict[str, tuple[float, str]] = {}
-    for case in CALIBRATION_CASES:
+    for case in cases:
         if case.expected_disposition == "auto":
             results[case.proposal.statement] = (3.6, "tenant")
         elif case.expected_scope == "global":
             results[case.proposal.statement] = (3.0, "global")
-        elif case.id == "tenant_low_confidence":
+        elif case.expected_scope == "tenant":
             results[case.proposal.statement] = (3.0, "tenant")
         else:
             results[case.proposal.statement] = (1.0, "run")
@@ -81,32 +95,68 @@ def _model(results: dict[str, tuple[float, str]]) -> CalibrationDecisionModel:
     return CalibrationDecisionModel(results)
 
 
-def test_calibration_set_is_fixed_labeled_and_valid() -> None:
-    assert len(CALIBRATION_CASES) == 8
-    assert len({case.id for case in CALIBRATION_CASES}) == 8
+def test_calibration_set_is_versioned_labeled_and_valid() -> None:
+    assert DATASET_VERSION == "2"
+    assert len(CALIBRATION_CASES) >= 40
+    assert len({case.id for case in CALIBRATION_CASES}) == len(CALIBRATION_CASES)
     assert {case.expected_disposition for case in CALIBRATION_CASES} == {"auto", "run", "human"}
     assert {case.expected_scope for case in CALIBRATION_CASES} == {"run", "tenant", "global"}
     for case in CALIBRATION_CASES:
         assert isinstance(case.proposal, PromotionProposal)
         assert case.proposal.evidence
         assert case.rationale.strip()
-    assert sum(1 for case in CALIBRATION_CASES if case.expected_disposition == "auto") == 3
+    assert validate_dataset(CALIBRATION_CASES) == ()
+    payload = dataset_payload(CALIBRATION_CASES)
+    assert len(payload) == len(CALIBRATION_CASES)
+    assert len(dataset_hash(CALIBRATION_CASES)) == 64
+    assert dataset_hash(CALIBRATION_CASES) == dataset_hash(tuple(CALIBRATION_CASES))
+    too_small = validate_dataset(CALIBRATION_CASES[:-1])
+    assert any("at least 40" in error for error in too_small)
+    original_ids = {case.id for case in CALIBRATION_CASES_V1}
+    assert original_ids <= {case.id for case in CALIBRATION_CASES}
+    kinds = {case.proposal.kind for case in CALIBRATION_CASES}
+    assert kinds == {"convention", "gotcha", "repo_fact", "failure_pattern", "skill_refinement"}
+    tiers = {case.model_tier for case in CALIBRATION_CASES}
+    assert len(tiers) >= 2
+    assert any(case.proposal.confidence == 0.8 for case in CALIBRATION_CASES)
+    assert any(case.proposal.confidence < 0.8 for case in CALIBRATION_CASES)
+
+
+def test_dataset_validation_rejects_duplicate_ids_and_secret_content() -> None:
+    duplicate = (CALIBRATION_CASES[0], CALIBRATION_CASES[0])
+    assert any("duplicate case id" in error for error in validate_dataset(duplicate))
+    secret_case = CALIBRATION_CASES[0]
+    leaky = replace(
+        secret_case,
+        proposal=replace(secret_case.proposal, statement="Use api_key=sk-1234567890abcdef1234567890"),
+    )
+    assert any("secret-like" in error for error in validate_dataset((*CALIBRATION_CASES, leaky)))
 
 
 @pytest.mark.asyncio
 async def test_the_calibration_runner_reports_matches_and_publishable_summary() -> None:
     report = await run_calibration(_model(_default_results()))
+    total = len(CALIBRATION_CASES)
 
-    assert report.cases == 8
+    assert report.cases == total
     assert report.model == "fake/calibration-model"
     assert report.provider == "fake"
-    assert report.scope_matches == 8
-    assert report.disposition_matches == 8
+    assert report.scope_matches == total
+    assert report.disposition_matches == total
     assert report.false_positives == 0
     assert report.false_negatives == 0
     assert report.errors == 0
-    assert report.mean_score == pytest.approx(0.61875)
-    assert report.to_dict()["summary"]["cases"] == 8
+    assert report.mean_score == pytest.approx(
+        sum(item.score for item in report.outcomes if item.score is not None) / total
+    )
+    assert report.dataset_version == DATASET_VERSION
+    assert report.dataset_hash == dataset_hash(CALIBRATION_CASES)
+    assert report.breakdowns is not None
+    assert set(report.breakdowns) == {"by_kind", "by_model_tier", "by_model", "by_confidence"}
+    assert report.breakdowns["by_kind"]["convention"]["cases"] > 0
+    assert report.to_dict()["summary"]["cases"] == total
+    assert report.to_dict()["dataset_version"] == "2"
+    assert report.to_dict()["dataset_hash"] == report.dataset_hash
     assert report.rubric == {
         "durability": 0.30,
         "generality": 0.25,
@@ -117,8 +167,10 @@ async def test_the_calibration_runner_reports_matches_and_publishable_summary() 
     text = render_summary(report)
     assert "# Promotion rubric calibration report" in text
     assert "Model: `fake/calibration-model`" in text
-    assert "Scope accuracy: 8/8 (100%)" in text
+    assert f"Dataset: v2 (`{report.dataset_hash}`)" in text
+    assert f"Scope accuracy: {total}/{total} (100%)" in text
     assert "False positives: 0" in text
+    assert "## Breakdowns" in text
     assert "| `tenant_build_convention` | `tenant` | `auto`" in text
     assert "| `run_one_off_docker_race` | `run` | `run`" in text
     assert "| `global_cross_repo_claim` | `global` | `human`" in text
@@ -131,16 +183,131 @@ async def test_the_calibration_runner_counts_false_positives_and_false_negatives
     results[CALIBRATION_CASES[0].proposal.statement] = (1.0, "run")
 
     report = await run_calibration(_model(results))
+    total = len(CALIBRATION_CASES)
 
     assert report.false_positives == 1
     assert report.false_negatives == 1
-    assert report.scope_matches == 6
-    assert report.disposition_matches == 6
+    assert report.scope_matches == total - 2
+    assert report.disposition_matches == total - 2
     by_id = {outcome.case_id: outcome for outcome in report.outcomes}
     assert by_id["run_one_off_docker_race"].false_positive is True
     assert by_id["run_one_off_docker_race"].disposition == "auto"
     assert by_id["tenant_build_convention"].false_negative is True
     assert by_id["tenant_build_convention"].disposition == "run"
+
+
+@pytest.mark.asyncio
+async def test_threshold_sweep_reproduces_baseline_and_boundary() -> None:
+    report = await run_calibration(_model(_default_results()))
+
+    sweep = evaluate_threshold_sweep(report, [0.8, 0.79, 0.81])
+
+    assert [item.threshold for item in sweep] == [0.8, 0.79, 0.81]
+    assert sweep[0].disposition_matches == report.disposition_matches
+    assert sweep[0].false_positives == report.false_positives
+    assert sweep[0].false_negatives == report.false_negatives
+    assert sweep[1].disposition_matches <= report.disposition_matches
+    assert sweep[1].false_positives >= 0
+    assert sweep[2].disposition_matches < report.disposition_matches
+    assert sweep[2].false_negatives > report.false_negatives
+    assert "## Threshold sweep" in render_threshold_sweep(sweep)
+    with pytest.raises(ValueError):
+        evaluate_threshold_sweep(report, [1.5])
+
+
+def test_audit_metrics_are_counts_only() -> None:
+    summary = summarize_audit_rows(
+        [
+            {"status": "active", "auto_promoted": True},
+            {"status": "stale", "auto_promoted": True},
+            {"status": "rejected", "auto_promoted": True, "human_overridden": True},
+            {"status": "conflicted", "auto_promoted": True},
+            {"status": "active", "auto_promoted": False},
+        ]
+    )
+
+    assert summary == {
+        "total_rows": 5,
+        "auto_promoted": 4,
+        "auto_promoted_later_stale": 1,
+        "auto_promoted_later_rejected": 1,
+        "auto_promoted_later_conflicted": 1,
+        "human_overridden": 1,
+        "by_status": {"active": 2, "conflicted": 1, "rejected": 1, "stale": 1},
+    }
+
+
+@pytest.mark.asyncio
+async def test_candidate_sweep_selects_only_without_false_positive_regression() -> None:
+    model = _model(_default_results())
+
+    def _report(outcomes: Sequence[CalibrationOutcome], *, name: str = "fake") -> CalibrationReport:
+        return CalibrationReport(
+            model=name,
+            provider="fake",
+            auto_approve_confidence=0.8,
+            rubric={
+                "durability": 0.3,
+                "generality": 0.25,
+                "non_obviousness": 0.2,
+                "evidence_strength": 0.15,
+                "cost_of_being_wrong": 0.1,
+            },
+            outcomes=tuple(outcomes),
+        )
+
+    def _outcome(*, matches: bool, fp: bool = False, fn: bool = False) -> CalibrationOutcome:
+        disposition = "auto" if fp else ("run" if fn else "human")
+        return CalibrationOutcome(
+            case_id="case",
+            statement="statement",
+            expected_scope="tenant",
+            expected_disposition="auto" if fn else "run",
+            proposed_scope="tenant",
+            confidence=0.9,
+            score=0.9,
+            scope="tenant",
+            disposition=disposition,
+            scope_match=disposition == "auto" or matches,
+            disposition_match=matches,
+            false_positive=fp,
+            false_negative=fn,
+            rationale="fake",
+            model="fake",
+            provider="fake",
+            latency_ms=1.0,
+        )
+
+    baseline = _report([_outcome(matches=False), _outcome(matches=False)])
+    improved = _report([_outcome(matches=True), _outcome(matches=True)])
+    with_fp = _report([_outcome(matches=True), _outcome(matches=True, fp=True)])
+
+    retain = select_default_decision(baseline, [{"name": "with_fp", "report": with_fp}])
+    assert retain["decision"] == "retain"
+    assert retain["selected"] is None
+
+    small_gain = select_default_decision(
+        baseline,
+        [{"name": "same", "report": baseline}],
+        min_match_improvement=0.10,
+    )
+    assert small_gain["decision"] == "retain"
+
+    change = select_default_decision(baseline, [{"name": "better", "report": improved}])
+    assert change["decision"] == "change"
+    assert change["selected"] == "better"
+
+    sweep = await run_candidate_sweep(
+        model,
+        [
+            {"name": "baseline", "baseline": True},
+            {"name": "high_threshold", "auto_approve_confidence": 0.99},
+        ],
+        cases=CALIBRATION_CASES_V1,
+    )
+    assert sweep["baseline"]["name"] == "baseline"
+    assert len(sweep["candidates"]) == 2
+    assert sweep["decision"]["decision"] in {"change", "retain"}
 
 
 @pytest.mark.asyncio
@@ -181,14 +348,53 @@ def test_the_calibration_cli_writes_evidence_from_an_injected_model(
 
     exit_code = main(["--output", str(output), "--summary", str(summary)])
 
+    total = len(CALIBRATION_CASES)
     assert exit_code == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["summary"]["cases"] == 8
+    assert payload["summary"]["cases"] == total
     assert payload["summary"]["errors"] == 0
     assert payload["summary"]["scope_accuracy"] == 1.0
+    assert payload["dataset_version"] == DATASET_VERSION
+    assert payload["dataset_hash"] == dataset_hash(CALIBRATION_CASES)
+    assert "breakdowns" in payload
     text = summary.read_text(encoding="utf-8")
     assert "Model: `fake/calibration-model`" in text
     assert "False positives: 0" in text
+
+
+def test_the_calibration_cli_supports_thresholds_and_v1_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeDecisionModel(CalibrationDecisionModel):
+        def __init__(self, **kwargs: object) -> None:
+            del kwargs
+            super().__init__(_default_results(CALIBRATION_CASES_V1))
+
+    monkeypatch.setenv(ENV_PROMOTION_MODEL, "fake/cli-model")
+    monkeypatch.setattr("orchid_ai.llm_factory.build_chat_model", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("orchid_ai.decision.llm.LLMDecisionModel", FakeDecisionModel)
+    output = tmp_path / "calibration.json"
+    summary = tmp_path / "calibration.md"
+
+    exit_code = main(
+        [
+            "--dataset",
+            "v1",
+            "--thresholds",
+            "0.7,0.8,0.9",
+            "--output",
+            str(output),
+            "--summary",
+            str(summary),
+        ]
+    )
+
+    assert exit_code == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["dataset_version"] == "1"
+    assert payload["summary"]["cases"] == len(CALIBRATION_CASES_V1)
+    assert [item["threshold"] for item in payload["threshold_sweep"]] == [0.7, 0.8, 0.9]
+    assert "## Threshold sweep" in summary.read_text(encoding="utf-8")
 
 
 def test_the_calibration_cli_returns_one_when_model_calls_error(
@@ -217,7 +423,7 @@ def test_the_calibration_cli_returns_one_when_model_calls_error(
 
     assert exit_code == 1
     payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["summary"]["errors"] == 8
+    assert payload["summary"]["errors"] == len(CALIBRATION_CASES)
     assert all(item["disposition"] == "error" for item in payload["cases"])
 
 
@@ -245,8 +451,8 @@ def test_committed_calibration_evidence_is_consistent_and_defaults_are_retained(
     assert report.to_dict() == payload
     assert render_summary(report) == summary
     assert report.model == "ollama_chat/qwen2.5-coder:7b"
-    by_case = {case.id: case for case in CALIBRATION_CASES}
-    assert [item["case_id"] for item in payload["cases"]] == [case.id for case in CALIBRATION_CASES]
+    by_case = {case.id: case for case in CALIBRATION_CASES_V1}
+    assert [item["case_id"] for item in payload["cases"]] == [case.id for case in CALIBRATION_CASES_V1]
     for item in payload["cases"]:
         case = by_case[item["case_id"]]
         assert item["statement"] == case.proposal.statement
@@ -285,6 +491,40 @@ def test_committed_calibration_evidence_is_consistent_and_defaults_are_retained(
         "cost_of_being_wrong": 0.10,
     }
     assert defaults.rubric.model_dump() == payload["rubric"]
+    assert defaults.rubric.model_dump() == PromotionConfig().rubric.model_dump()
+
+
+def test_offline_dataset_v2_sweep_evidence_is_reproducible() -> None:
+    payload = json.loads((EVIDENCE_DIR / f"{OFFLINE_EVIDENCE_BASENAME}.json").read_text(encoding="utf-8"))
+    summary = (EVIDENCE_DIR / f"{OFFLINE_EVIDENCE_BASENAME}.md").read_text(encoding="utf-8")
+
+    assert payload["kind"] == "offline-fake-model-calibration-sweep"
+    assert payload["dataset_version"] == DATASET_VERSION
+    assert payload["dataset_hash"] == dataset_hash(CALIBRATION_CASES)
+    assert payload["defaults_decision"] == "retain"
+    report_payload = payload["report"]
+    outcomes = tuple(CalibrationOutcome(**item) for item in report_payload["cases"])
+    report = CalibrationReport(
+        model=report_payload["model"],
+        provider=report_payload["provider"],
+        auto_approve_confidence=report_payload["auto_approve_confidence"],
+        rubric=report_payload["rubric"],
+        outcomes=outcomes,
+        dataset_version=report_payload["dataset_version"],
+        dataset_hash=report_payload["dataset_hash"],
+        breakdowns=report_payload["breakdowns"],
+    )
+    assert report.to_dict() == report_payload
+    assert report.dataset_hash == dataset_hash(CALIBRATION_CASES)
+    assert report.scope_matches == payload["summary"]["scope_matches"]
+    sweep = tuple(ThresholdResult(**item) for item in payload["threshold_sweep"])
+    assert sweep == tuple(evaluate_threshold_sweep(report, [0.8, 0.9]))
+    assert "## Threshold sweep" in summary
+    assert (
+        "defaults retained" in payload["decision_rationale"].lower()
+        or "retained" in payload["decision_rationale"].lower()
+    )
+    assert PromotionConfig().auto_approve_confidence == 0.8
 
 
 def test_the_calibration_cli_requires_a_model_environment(

@@ -10,19 +10,37 @@ rules, persist tenant ownership and demote stale items. Promotion is disabled un
 
 ## Calibration set and runner
 
-`tests/memory/calibration/` defines a fixed eight-case labeled set covering durable tenant
-conventions/facts, a repository gotcha, one-off failures, speculative style, a global claim, low
-confidence and an overbroad environment failure. Labels are expected scope (`run`/`tenant`/
-`global`) and expected disposition (`run`/`human`/`auto`):
+`tests/memory/calibration/` keeps the historical eight-case P-127 set (`CALIBRATION_CASES_V1`)
+and ships the default versioned v2 dataset (`dataset_v2.py`, `DATASET_VERSION = "2"`, at least 40
+labeled cases) covering durable tenant conventions/facts/gotchas, reusable skill refinements,
+one-off failures, speculative/overbroad claims, global/conflict/expired cases, confidence tiers
+around the default threshold and multiple model tiers. Each case has a stable id, statement,
+evidence, expected scope (`run`/`tenant`/`global`), expected disposition (`run`/`human`/`auto`),
+rationale and tags. The dataset has a canonical schema/hash (`dataset_hash`), contains synthetic
+labels/rationales only (no secrets or raw private repository content) and is validated by tests.
+
+Labels are expected scope and expected gate disposition:
 
 - `auto`: tenant scope with confidence at or above `auto_approve_confidence` (default `0.80`);
 - `human`: `global` scope or tenant below the confidence floor;
 - `run`: observations that should stay in the run and never be promoted.
 
-The runner evaluates the set through `MemoryPromotionEvaluator` and an injected decision model,
-then reports scope accuracy, disposition accuracy, false positives, false negatives and mean score.
+`run_calibration` evaluates the selected dataset through `MemoryPromotionEvaluator` and an
+injected decision model, then reports scope accuracy, disposition accuracy, false positives,
+false negatives, errors and mean score, plus `dataset_version`/`dataset_hash` and breakdowns
+(`by_kind`, `by_model_tier`, `by_model`, `by_confidence`). `evaluate_threshold_sweep` compares
+`auto_approve_confidence` thresholds without additional model calls, and `run_candidate_sweep` /
+`select_default_decision` compare candidate rubric/threshold reports with a pre-declared rule:
+defaults change only when false positives do not regress and disposition matches improve by at
+least 10 percentage points (`min_match_improvement = 0.10`); otherwise defaults are retained with
+a documented rationale and locked by tests. Optional read-only audit metrics
+(`summarize_audit_rows`) count auto-promoted rows that later became stale/rejected/conflicted or
+were human-overridden using explicitly supplied structural rows only (no statements/content
+persisted in evidence).
+
 Unit tests inject a fake decision model (no live call); an explicit operator run selects a real
-model with `ORCHID_PROMOTION_MODEL`:
+model with `ORCHID_PROMOTION_MODEL` and may select `--dataset v1|v2`, `--thresholds 0.7,0.8,0.9`
+for the no-call threshold sweep:
 
 ```bash
 cd workspace-py/orchid-coding
@@ -31,6 +49,12 @@ ORCHID_PROMOTION_MODEL=ollama_chat/qwen2.5-coder:7b \
   --output tests/memory/evidence/2026-12-16-qwen2.5-coder-7b-calibration.json \
   --summary tests/memory/evidence/2026-12-16-qwen2.5-coder-7b-calibration.md
 ```
+
+An offline fake-model runner smoke artifact for dataset v2 (40 cases, hash
+`6484e3cc2e02f13d...`, threshold sweep 0.8 vs 0.9, defaults retained) is checked in at
+`tests/memory/evidence/2026-12-16-dataset-v2-offline-sweep.{json,md}`. It is explicitly labelled
+offline synthetic evidence, not a live model measurement; its aggregates/hash/sweep are recomputed
+by tests. The real-model P-127 evidence below remains the historical live baseline.
 
 ## Measured calibration run (2026-12-16)
 
