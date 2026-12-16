@@ -370,7 +370,7 @@ def make_readline_completer(
 
     def completer(text: str, state: int) -> str | None:
         nonlocal cached_text, cached_matches
-        if text != cached_text:
+        if state == 0 or text != cached_text:
             cached_text = text
             cached_matches = complete_line(
                 text,

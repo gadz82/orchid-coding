@@ -394,6 +394,27 @@ def test_readline_completer_returns_state_candidates(tmp_path: Path) -> None:
     assert completer("", 0) is None
 
 
+def test_readline_completer_recomputes_dynamic_sources_on_new_invocation(tmp_path: Path) -> None:
+    repository = _repo(tmp_path)
+    current: dict[str, tuple[str, ...]] = {"ids": ()}
+    completer = make_readline_completer(workspace=repository, run_ids=lambda: current["ids"])
+
+    assert completer("/resume ", 0) is None
+    current["ids"] = ("run-1", "run-2")
+    matches = []
+    state = 0
+    while True:
+        item = completer("/resume ", state)
+        if item is None:
+            break
+        matches.append(item)
+        state += 1
+    assert matches == ["/resume run-1", "/resume run-2"]
+    current["ids"] = ("run-3",)
+    assert completer("/resume ", 0) == "/resume run-3"
+    assert completer("/resume ", 1) is None
+
+
 def test_repl_skips_readline_for_scripted_input_and_restores_when_configured(tmp_path: Path) -> None:
     repository = _repo(tmp_path)
     fake = FakeReadline(previous_completer="old")
