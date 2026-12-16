@@ -258,6 +258,8 @@ async def test_sse_replays_ordered_frames_and_cursor_without_duplicates(store: O
             "/coding/runs/run-1/events",
             headers={"Last-Event-ID": "99"},
         )
+        max_cursor = await client.get("/coding/runs/run-1/events", params={"after": str(2**63 - 1)})
+        overflow_cursor = await client.get("/coding/runs/run-1/events", params={"after": str(2**63)})
 
     assert full.status_code == 200
     frames, _ = _parse_sse(full.text)
@@ -277,6 +279,8 @@ async def test_sse_replays_ordered_frames_and_cursor_without_duplicates(store: O
     assert [frame["id"] for frame in header_frames] == ["2", "3", "4"]
     assert covered.status_code == 200 and covered.text == ""
     assert covered_header.status_code == 200 and covered_header.text == ""
+    assert max_cursor.status_code == 200 and max_cursor.text == ""
+    assert overflow_cursor.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -324,7 +328,7 @@ async def test_malformed_cursor_is_422_and_negative_invalid(store: OrchidSQLiteC
     )
     app = _app(store)
     transport = httpx.ASGITransport(app=app)
-    bad_values = ["abc", "-1", "1.5", "+1", "", "1e2", "1\n", "9" * 4500]
+    bad_values = ["abc", "-1", "1.5", "+1", "", "1e2", "1\n", str(2**63), "9" * 4500]
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         for value in bad_values:
             response = await client.get("/coding/runs/run-1/events", params={"after": value})
@@ -674,6 +678,51 @@ async def test_injected_event_source_errors_map_cleanly_before_and_during_stream
 
 
 @pytest.mark.asyncio
+async def test_queued_facade_run_not_found_keeps_synthetic_queued_stream(store: OrchidSQLiteCodingStore) -> None:
+    class QueuedFallbackFacade(RouterFacade):
+        async def run_events(
+            self,
+            run_id: str,
+            *,
+            after: int = 0,
+            limit: int | None = None,
+        ) -> list[Any]:
+            run = await store.get_run(run_id)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+            return await store.list_run_events(run_id, after_seq=after, limit=limit)
+
+    state = {"sleeps": 0}
+
+    async def fake_sleep(delay: float) -> None:
+        del delay
+        state["sleeps"] += 1
+        if state["sleeps"] == 1:
+            await store.create_run(_run_row("run-new", status="completed"))
+            await store.append_run_event("run-new", RUN_QUEUED, {"status": "queued"}, at=NOW, retention_limit=10)
+            await store.append_run_event("run-new", RUN_STARTED, {"status": "running"}, at=NOW, retention_limit=10)
+            await store.append_run_event("run-new", RUN_COMPLETED, {"status": "completed"}, at=NOW, retention_limit=10)
+
+    app = _app(
+        store,
+        facade=QueuedFallbackFacade(store),
+        poll_interval=0.001,
+        sleep=fake_sleep,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        accepted = await client.post("/coding/runs", json={"goal": "Fix", "acceptance": []})
+        run_id = accepted.json()["run_id"]
+        response = await client.get(f"/coding/runs/{run_id}/events")
+
+    assert response.status_code == 200
+    frames, _ = _parse_sse(response.text)
+    assert [frame["event"] for frame in frames] == [RUN_QUEUED, RUN_STARTED, RUN_COMPLETED]
+    assert [frame["id"] for frame in frames] == ["1", "2", "3"]
+    assert state["sleeps"] == 1
+
+
+@pytest.mark.asyncio
 async def test_mapping_config_events_heartbeat_controls_keepalive(store: OrchidSQLiteCodingStore) -> None:
     await _seed(store, "run-1", [(RUN_STARTED, {"status": "running"})], status="running")
     clock = FloatClock()
@@ -755,6 +804,8 @@ async def test_facade_run_events_returns_envelopes_and_handles_pre_v2_unknown_an
             await agent.run_events("run-1", after=-1)
         with pytest.raises(CodingFacadeError) as bad_limit:
             await agent.run_events("run-1", limit=0)
+        with pytest.raises(CodingFacadeError) as huge_after:
+            await agent.run_events("run-1", after=2**63)
     finally:
         await agent.close()
 
@@ -774,6 +825,7 @@ async def test_facade_run_events_returns_envelopes_and_handles_pre_v2_unknown_an
     assert missing.value.code == "run_not_found"
     assert bad_after.value.code == "config_invalid"
     assert bad_limit.value.code == "config_invalid"
+    assert huge_after.value.code == "config_invalid"
 
 
 @pytest.mark.asyncio

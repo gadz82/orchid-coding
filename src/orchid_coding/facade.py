@@ -1109,8 +1109,8 @@ class OrchidCodingAgent:
         """Return durable event envelopes after ``after`` for an existing/queued run."""
 
         await self._ensure_open()
-        if not isinstance(after, int) or isinstance(after, bool) or after < 0:
-            raise CodingFacadeError("config_invalid", "after must be a non-negative integer")
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
         if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
             raise CodingFacadeError("config_invalid", "limit must be positive")
         try:
@@ -1144,8 +1144,8 @@ class OrchidCodingAgent:
         """
 
         await self._ensure_open()
-        if not isinstance(after, int) or isinstance(after, bool) or after < 0:
-            raise CodingFacadeError("config_invalid", "after must be a non-negative integer")
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
         if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)):
             raise CodingFacadeError("config_invalid", "poll_interval must be a positive number")
         poll_interval = float(poll_interval)
@@ -1494,6 +1494,7 @@ class OrchidCodingAgent:
 
 
 _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
+_MAX_CURSOR = 2**63 - 1
 
 
 def _event_envelope(event: Any) -> dict[str, Any]:

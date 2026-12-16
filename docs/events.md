@@ -138,8 +138,9 @@ GET /coding/runs/{run_id}/events
   Callers use the durable run status as the fallback.
 - **Cursor:** use the `after` query parameter or the `Last-Event-ID` header with a non-negative
   ASCII integer. If both are present the header wins (and the query value is ignored). Malformed,
-  signed or negative values return `422`. Replay yields only `seq > cursor`, exactly once, in
-  ascending order.
+  signed or negative values return `422`, as do values above the SQLite signed 64-bit maximum
+  (`2^63 - 1`); valid cursors above every emitted sequence are covered cursors. Replay yields only
+  `seq > cursor`, exactly once, in ascending order.
 - **Retention expiry:** when rows have been pruned (`min_seq > 1`) and the cursor is older than
   `min_seq - 1`, the route returns `410 Gone` with
   `detail: {"code": "cursor_expired", "cursor": <n>, "min_seq": <n>, "max_seq": <n>}`. A cursor at

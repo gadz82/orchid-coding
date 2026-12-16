@@ -42,6 +42,7 @@ _DEFAULT_DIFF_CAP = 200_000
 _DEFAULT_EVENT_POLL = 0.25
 _DEFAULT_EVENT_HEARTBEAT = 15.0
 _EVENT_PAGE_SIZE = 200
+_SQLITE_MAX_INT = 2**63 - 1
 _CURSOR_DIGITS = re.compile(r"[0-9]+")
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
 logger = logging.getLogger(__name__)
@@ -56,9 +57,12 @@ def parse_event_cursor(value: str | None) -> int | None:
     if not isinstance(value, str) or _CURSOR_DIGITS.fullmatch(value) is None:
         raise HTTPException(status_code=422, detail="cursor must be a non-negative integer")
     try:
-        return int(value)
+        cursor = int(value)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="cursor must be a non-negative integer") from exc
+    if cursor > _SQLITE_MAX_INT:
+        raise HTTPException(status_code=422, detail="cursor is out of range")
+    return cursor
 
 
 def format_sse_event(envelope: Mapping[str, Any]) -> str:
@@ -370,7 +374,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             except CodingFacadeError as exc:
                 if exc.code == "facade_closed":
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise
             except Exception as exc:
                 logger.warning("coding event source failed: %s", redact_value(f"{type(exc).__name__}: {exc}"))
                 raise HTTPException(status_code=503, detail="coding event source unavailable") from exc
@@ -386,7 +390,7 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
             except CodingFacadeError as exc:
                 if exc.code == "facade_closed":
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise
             except Exception as exc:
                 raise HTTPException(status_code=503, detail="coding event facade unavailable") from exc
         try:
