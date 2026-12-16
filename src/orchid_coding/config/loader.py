@@ -191,9 +191,6 @@ def load_coding_config(
 
     try:
         merged_document: dict[str, Any] = _interpolate_non_coding_document(merged_explicit)
-        model_documents = [
-            (document_path, _interpolate_non_coding_document(document)) for document_path, document in documents
-        ]
     except OrchidConfigError as exc:
         raise CodingConfigError(f"invalid environment reference in the configuration: {exc}") from exc
 
@@ -234,7 +231,7 @@ def load_coding_config(
         resolved_models, missing_models = _resolve_role_models(
             config,
             merged_document,
-            layer_documents=model_documents,
+            layer_documents=documents,
             env=env,
         )
         if "quota" in merged_coding:
@@ -398,11 +395,18 @@ def _apply_preset_defaults(
         return coding, document
     for agent_name in dict.fromkeys(needed_preset_agents):
         preset_agent = preset["agents"][agent_name]
-        existing = agents.get(agent_name)
-        if existing is None:
+        if agent_name in agents:
+            existing = agents[agent_name]
+            if existing is None:
+                raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
+            if isinstance(existing, Mapping):
+                agents[agent_name] = _deep_merge(preset_agent, dict(existing))
+            else:
+                raise CodingConfigError(
+                    f"agents.{agent_name} must be a mapping of agent configuration keys, got {type(existing).__name__}"
+                )
+        else:
             agents[agent_name] = dict(preset_agent)
-        elif isinstance(existing, Mapping):
-            agents[agent_name] = _deep_merge(preset_agent, dict(existing))
     document["agents"] = agents
     return coding, document
 
@@ -435,6 +439,8 @@ def _resolve_role_models(
         if role_config is None:
             continue
         agent_name = role_config.agent
+        if agent_name in agents_map and agents_map.get(agent_name) is None:
+            raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
         merged_entry = agents_map.get(agent_name)
         if merged_entry is not None and not isinstance(merged_entry, Mapping):
             raise CodingConfigError(f"agents.{agent_name} must be a mapping of agent configuration keys")
@@ -445,22 +451,15 @@ def _resolve_role_models(
                     f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, "
                     f"got {type(merged_llm).__name__}"
                 )
-        model, source = _resolve_model_from_layers(agent_name, role=role, layers=layers)
+        model, _source = _resolve_model_from_layers(agent_name, role=role, layers=layers)
         if model is None:
             model = env_model
-            source = "env" if model is not None else None
         if model is None:
             missing.append(role)
             continue
         resolved[role] = model
         if isinstance(merged_entry, Mapping):
-            _inject_model(
-                merged_document,
-                agent_name,
-                model,
-                defaults=merged_defaults,
-                only_when_implicit=source != "agent",
-            )
+            _inject_model(merged_document, agent_name, model, defaults=merged_defaults)
     return resolved, tuple(missing)
 
 
@@ -495,8 +494,9 @@ def _model_from_layer(
                 f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
             )
         if isinstance(llm, Mapping) and "model" in llm:
+            value = _interpolate_model_value(llm.get("model"), role=role, agent_name=agent_name, location="llm.model")
             return (
-                _validated_model(llm.get("model"), role=role, agent_name=agent_name, location="llm.model"),
+                _validated_model(value, role=role, agent_name=agent_name, location="llm.model"),
                 "agent",
             )
     if isinstance(defaults, Mapping) and "llm" in defaults:
@@ -504,16 +504,25 @@ def _model_from_layer(
         if default_llm is not None and not isinstance(default_llm, Mapping):
             raise CodingConfigError(f"agents.{agent_name}: defaults.llm must be a mapping of LLM configuration keys")
         if isinstance(default_llm, Mapping) and "model" in default_llm:
+            value = _interpolate_model_value(
+                default_llm.get("model"), role=role, agent_name=agent_name, location="defaults.llm.model"
+            )
             return (
-                _validated_model(
-                    default_llm.get("model"),
-                    role=role,
-                    agent_name=agent_name,
-                    location="defaults.llm.model",
-                ),
+                _validated_model(value, role=role, agent_name=agent_name, location="defaults.llm.model"),
                 "defaults",
             )
     return None, None
+
+
+def _interpolate_model_value(value: Any, *, role: str, agent_name: str, location: str) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return interpolate_env(value)
+    except OrchidConfigError as exc:
+        raise CodingConfigError(
+            f"invalid environment reference in coding.roles.{role}.agent {agent_name!r} {location}: {exc}"
+        ) from exc
 
 
 def _validated_model(value: Any, *, role: str, agent_name: str, location: str) -> str:
@@ -531,8 +540,14 @@ def _inject_model(
     model: str,
     *,
     defaults: Any,
-    only_when_implicit: bool,
 ) -> None:
+    """Make the resolved model explicit in the merged agent document.
+
+    The framework parser falls back to the hosted default when an agent block
+    has no llm or a higher layer nulled it; writing the resolved model back
+    keeps the effective role model identical to resolution.
+    """
+
     agents = merged_document.get("agents")
     if not isinstance(agents, Mapping):
         return
@@ -546,14 +561,13 @@ def _inject_model(
         raise CodingConfigError(
             f"agents.{agent_name}.llm must be a mapping of LLM configuration keys, got {type(llm).__name__}"
         )
-    if only_when_implicit:
-        default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
-        base = dict(default_llm) if isinstance(default_llm, Mapping) else {}
-        base.update(dict(llm) if isinstance(llm, Mapping) else {})
-        base["model"] = model
-        entry_copy["llm"] = base
-        agents_copy[agent_name] = entry_copy
-        merged_document["agents"] = agents_copy
+    default_llm = defaults.get("llm") if isinstance(defaults, Mapping) else None
+    base = dict(default_llm) if isinstance(default_llm, Mapping) else {}
+    base.update(dict(llm) if isinstance(llm, Mapping) else {})
+    base["model"] = model
+    entry_copy["llm"] = base
+    agents_copy[agent_name] = entry_copy
+    merged_document["agents"] = agents_copy
 
 
 def _resolved_fallback_model(agent: Mapping[str, Any], defaults: Any) -> str | None:

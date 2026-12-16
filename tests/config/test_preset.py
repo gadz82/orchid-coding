@@ -363,6 +363,112 @@ def test_repository_defaults_model_beats_user_agent_model_per_layer_precedence(
     assert loaded.merged_document["agents"]["planner"]["llm"]["model"] == "repo/default"
 
 
+@pytest.mark.asyncio
+async def test_user_model_survives_repository_llm_null_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {
+                "planner": {"prompt": "Plan.", "llm": {"model": "user/planner"}},
+                "implementer": {"prompt": "Implement.", "llm": {"model": "user/implementer"}},
+                "verifier": {"prompt": "Verify.", "llm": {"model": "user/verifier"}},
+            }
+        },
+    )
+    write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "agents": {"planner": {"llm": None}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    loaded = load_coding_config(repository=repo, home=home, env={})
+
+    assert loaded.resolved_models == {
+        "planner": "user/planner",
+        "implementer": "user/implementer",
+        "verifier": "user/verifier",
+    }
+    assert loaded.merged_document["agents"]["planner"]["llm"]["model"] == "user/planner"
+    facade = OrchidCodingAgent.from_config_path(
+        None,
+        repository=repo,
+        home=home,
+        store=OrchidSQLiteCodingStore(tmp_path / "coding.db"),
+    )
+    try:
+        assert facade.roles.planner.model == "user/planner"
+        assert facade.roles.implementer.model == "user/implementer"
+        assert facade.roles.verifier.model == "user/verifier"
+        assert facade.roles.planner.model != "gemini/gemini-2.5-flash"
+    finally:
+        await facade.close()
+
+
+def test_repository_null_agent_entry_is_rejected_strictly(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {
+                "planner": {"prompt": "Plan.", "llm": {"model": "user/planner"}},
+                "implementer": {"prompt": "Implement.", "llm": {"model": "user/implementer"}},
+                "verifier": {"prompt": "Verify.", "llm": {"model": "user/verifier"}},
+            }
+        },
+    )
+    write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "agents": {"planner": None},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(repository=repo, home=home, env={})
+
+    assert caught.value.code == "config_invalid"
+    assert "agents.planner" in str(caught.value)
+
+
+def test_overridden_unset_env_placeholder_in_lower_layer_is_not_interpolated(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    write_yaml(
+        home / ".orchid/coding/agents.yaml",
+        {
+            "agents": {
+                "planner": {"prompt": "Plan.", "llm": {"model": "${UNSET_LOWER_MODEL}"}},
+                "implementer": {"prompt": "Implement.", "llm": {"model": "user/implementer"}},
+                "verifier": {"prompt": "Verify.", "llm": {"model": "user/verifier"}},
+            }
+        },
+    )
+    write_yaml(
+        repo / ".orchid-coding.yaml",
+        {
+            "agents": {"planner": {"prompt": "Plan.", "llm": {"model": "repo/planner"}}},
+            "coding": {"workspace": {"repository": str(repo)}},
+        },
+    )
+
+    loaded = load_coding_config(repository=repo, home=home, env={})
+
+    assert loaded.resolved_models["planner"] == "repo/planner"
+    assert loaded.resolved_models["implementer"] == "user/implementer"
+
+
 def test_repository_agent_without_model_falls_through_to_user_agent_model(
     tmp_path: Path,
 ) -> None:
