@@ -526,6 +526,20 @@ def test_abort_keeps_the_command_successful(runner: CliRunner, cli_app: Any, fak
     assert fake_facade.calls == ["abort"]
 
 
+def test_watch_command_falls_back_to_status_when_facade_has_no_event_stream(
+    runner: CliRunner, cli_app: Any, fake_facade: FakeFacade
+) -> None:
+    result = runner.invoke(cli_app, ["watch", "run-1", "--json"])
+    assert result.exit_code == 0
+    line = result.output.strip()
+    parsed = json.loads(line)
+    assert parsed["type"] == "run.status"
+    assert parsed["seq"] == 0
+    assert parsed["payload"]["status"] == "completed"
+    assert parsed["payload"]["events"] == []
+    assert fake_facade.calls == ["status"]
+
+
 def test_internal_error_exits_one(runner: CliRunner, cli_app: Any, fake_facade: FakeFacade) -> None:
     fake_facade.run_error = RuntimeError("unexpected boom")
 
