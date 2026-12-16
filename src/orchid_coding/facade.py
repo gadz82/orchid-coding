@@ -41,7 +41,7 @@ from .compat.context_write import (
 from .compat.context_write import (
     plan_context_write as _plan_context_write,
 )
-from .config.loader import load_coding_config
+from .config.loader import CodingConfigError, load_coding_config
 from .config.schema import CodingConfig, PromotionConfig
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
@@ -147,6 +147,7 @@ EXIT_CODES: dict[str, int] = {
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
+    "model_not_configured": 2,
     "reviewer_not_independent": 2,
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
@@ -387,6 +388,13 @@ class OrchidCodingAgent:
                     "config_invalid",
                     "coding.enabled is false; enable the coding block before starting a run",
                 )
+            if loaded.missing_models:
+                missing = ", ".join(loaded.missing_models)
+                raise CodingFacadeError(
+                    "model_not_configured",
+                    f"no model configured for coding role(s): {missing}; set "
+                    "agents.<role>.llm.model (or defaults.llm.model) or ORCHID_CODING_MODEL",
+                )
             agents = OrchidAgentsConfig.model_validate(dict(loaded.merged_document))
             roles = resolve_roles(loaded.config, agents.agents)
             policy = None
@@ -400,6 +408,8 @@ class OrchidCodingAgent:
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
         except CodingFacadeError:
             raise
+        except CodingConfigError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except ReviewerIndependenceError as exc:
             raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:

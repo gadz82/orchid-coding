@@ -71,6 +71,26 @@ pip install -e ".[docker,dev]"
 
 ## Quick start
 
+### Zero-config preset and explicit model selection
+
+`orchid coding run` and `orchid coding interactive` no longer require a full YAML file. The
+versioned built-in preset (`v2`) supplies planner/implementer/verifier prompts and role bindings;
+a repository or user file only needs to override the fields it cares about. Model selection is
+always explicit and fails closed with `model_not_configured` (exit 2) before a worktree or model
+call when nothing selects one:
+
+```bash
+ORCHID_CODING_MODEL=ollama_chat/qwen2.5-coder:7b orchid coding run --goal "Fix the parser." --accept "pytest -q"
+```
+
+Model precedence: selected config layer `agents.<role>.llm.model` / `defaults.llm.model`, then
+user layer, then `ORCHID_CODING_MODEL`; the framework default hosted model is never chosen
+implicitly. The deterministic ask lane in `orchid coding interactive` loads and answers without a
+model; its task lane prints a clear `model_not_configured` hint until one is configured.
+`orchid coding interactive --config agents.yaml` (and the no-subcommand form) accepts an explicit
+authoritative config file too. See [`docs/configuration.md`](docs/configuration.md) for the preset
+templates, version, partial per-key merge, migration notes and interactive `--config` behavior.
+
 ### 1. Configure the roles and the coding block
 
 ```yaml

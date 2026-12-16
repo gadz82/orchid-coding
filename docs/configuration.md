@@ -7,22 +7,61 @@ the rejected key and the accepted shape. v1 adds the optional `review`, `compat`
 off/absent by default. A top-level `decisions:` block is rejected by the loader with
 `config_invalid` (as in v0) and is not part of the `coding:` schema.
 
+v2 adds the versioned built-in agent preset (`v2`: planner/implementer/verifier prompt templates
+and default role bindings; the reviewer stays optional). A repository with no config files, or a
+config that omits role bindings or agent prompts, inherits the preset; explicit values win per
+key. The preset never supplies a model: model selection is explicit and fails closed with
+`model_not_configured` (exit 2) before worktree creation or any model call.
+
 ## Resolution order
 
-The loader searches, nearest-first:
+With an explicit `--config PATH` (or `load_coding_config(path=...)`), that file is the only config
+source (no repository/user discovery), merged per key over the built-in preset; explicit values
+win over the environment. Without a path the loader resolves, lowest to highest precedence:
 
-1. the repository file: `.orchid-coding.yaml` or `.orchid-coding.yml` in the target repository;
+1. built-in preset (`v2`) for omitted agent prompts, agent fields and role bindings;
 2. the user file: `~/.orchid/coding/agents.yaml` or `~/.orchid/coding/agents.yml`;
-3. built-in defaults for omitted keys.
+3. the repository file: `.orchid-coding.yaml` or `.orchid-coding.yml` in the target repository.
 
-A repository layer overrides the user layer. Relative paths are resolved against the file that
-declared them before the layers merge, so a user-layer path never inherits the repository
-directory. `~` is expanded. Environment interpolation runs on the non-`coding` sections of the
-document; the `coding:` block stays literal so `host_tools[].argv_prefix` keeps `${VAR}` syntax.
-`coding.enabled: false` validates the structure only and refuses to start a run.
+A repository layer overrides the user layer per key; if both layers are absent the preset alone is
+used (zero-config run). Relative paths are resolved against the file that declared them before
+the layers merge, so a user-layer path never inherits the repository directory. `~` is expanded.
+Environment interpolation runs on the non-`coding` sections of the document; the `coding:` block
+stays literal so `host_tools[].argv_prefix` keeps `${VAR}` syntax. `coding.enabled: false`
+validates the structure only and refuses to start a run.
 
-The interactive startup prints the effective source, the repository and user candidates, and the
-effective values so the operator can see which layer supplied what.
+Model resolution for each role agent is:
+
+1. `agents.<role>.llm.model` (or `defaults.llm.model`) from the selected config layer(s);
+2. the user layer (when the repository layer did not set that model);
+3. `ORCHID_CODING_MODEL` as the last resort;
+4. fail closed with `model_not_configured` naming the missing role(s) and selectors.
+
+The framework default model is never chosen implicitly for a run. `load_coding_config` may still
+return a config with `missing_models` diagnostics so the deterministic ask lane can start without a
+model; `from_config_path`, `run`, `submit`, `resume` and any task path fail before a worktree or
+model call. The interactive startup prints the effective source, candidates, effective values and
+role models/missing-model note so the operator can see which layer supplied what.
+
+### Built-in preset templates (`v2`) and migration notes
+
+Preset version `v2` ships these default prompts (`agents.<name>.prompt`, overridable per field)
+and role bindings (`coding.roles.<role>.agent`):
+
+| Role/agent | Default binding | Prompt template purpose |
+|---|---|---|
+| `planner` | `planner` | Decompose the operator goal into the smallest ordered task list with an executable acceptance command per task. |
+| `implementer` | `implementer` | Emit the smallest set of symbol-anchored edits that completes the current task. |
+| `verifier` | `verifier` | Check the current task against its acceptance command and report a precise verdict. |
+
+Reviewer remains optional and has no preset binding. Templates are versioned by `PRESET_VERSION`
+in `orchid_coding.config.preset` and documented here; overriding a model, prompt, temperature or
+limit keeps the other preset fields. Migration notes: existing v0/v1 YAML remains valid and
+explicit values are unchanged, but a config/agent that previously relied on the framework default
+model now fails closed with `model_not_configured`; add `agents.<role>.llm.model` (or
+`defaults.llm.model`) or set `ORCHID_CODING_MODEL` before starting a task. `--config PATH` works on
+`run`, `interactive`, and all read-only commands that load configuration; when passed it disables
+repository/user discovery and wins over the environment.
 
 ## Top level
 
@@ -31,7 +70,7 @@ effective values so the operator can see which layer supplied what.
 | `enabled` | bool | `true` | `false` validates only; a run is refused. |
 | `workspace` | object | — | Where the code lives and where the worktree is created. |
 | `target` | object | — | The edit scope. |
-| `roles` | object | required when enabled | Planner, implementer and verifier agent bindings; the reviewer is optional. |
+| `roles` | object | optional with preset | Planner, implementer and verifier agent bindings default from preset `v2`; explicit/partial bindings override per role; reviewer is optional. |
 | `review` | object | — | Independent reviewer cost policy (`mode`). |
 | `limits` | object | — | Per-run and per-task ceilings. |
 | `sandbox` | object | — | Docker policy. |
@@ -71,15 +110,19 @@ file stays in scope.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `roles.planner.agent` | string | required | An agent declared in the `agents:` section. |
-| `roles.implementer.agent` | string | required | The agent that emits edits. |
-| `roles.verifier.agent` | string | required | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
-| `roles.reviewer.agent` | string | optional | Independent reviewer agent; must resolve to a primary/fallback model distinct from every implementer model. |
+| `roles.planner.agent` | string | preset `planner` | An agent declared in the `agents:` section; defaults from preset `v2` when omitted. |
+| `roles.implementer.agent` | string | preset `implementer` | The agent that emits edits; overridable per role. |
+| `roles.verifier.agent` | string | preset `verifier` | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
+| `roles.reviewer.agent` | string | `null` (absent) | Optional independent reviewer agent; must resolve to a primary/fallback model distinct from every implementer model. |
 
-The agent supplies its prompt, model, fallback model, temperature and retry policy. A missing
-agent, an empty prompt or an unresolved model fails at load time. The quota matrix must contain
-every resolved primary and fallback model. Binding a reviewer to the implementer's model fails at
-load with `reviewer_not_independent` (exit 2).
+The agent supplies its prompt, model, fallback model, temperature and retry policy. Built-in
+prompts for `planner`, `implementer` and `verifier` come from preset `v2`; overriding only a model
+or only a prompt keeps the other preset fields. A missing agent, an empty prompt, an invalid model
+string, an unresolved model (`model_not_configured`) or a quota mismatch fails before worktree
+creation/model calls. The quota matrix must contain every resolved primary and fallback model, and
+quota validation runs against preset-resolved agents too. Binding a reviewer to the implementer's
+model fails at load with `reviewer_not_independent` (exit 2). The deterministic ask lane remains
+usable without a model selection.
 
 ## `review`
 

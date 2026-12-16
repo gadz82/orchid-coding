@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from .globs import GlobPatternError, compile_pattern, has_glob_magic, matches
 from .loader import (
+    PRESET_VERSION,
     CodingConfigError,
     ConfigLayer,
     LoadedCodingConfig,
     load_coding_config,
+)
+from .preset import (
+    BUILTIN_AGENT_NAMES,
+    BUILTIN_PROMPTS,
+    preset_agent_template,
+    preset_document,
 )
 from .schema import (
     CodingConfig,
@@ -34,6 +41,9 @@ from .schema import (
 )
 
 __all__ = [
+    "BUILTIN_AGENT_NAMES",
+    "BUILTIN_PROMPTS",
+    "PRESET_VERSION",
     "CodingConfig",
     "CodingConfigError",
     "CompatConfig",
@@ -63,4 +73,6 @@ __all__ = [
     "has_glob_magic",
     "load_coding_config",
     "matches",
+    "preset_agent_template",
+    "preset_document",
 ]

@@ -337,6 +337,105 @@ def test_repository_config_overrides_the_user_layer_and_the_resolution_is_printe
     assert "(applied)" in harness.io.text
 
 
+def test_interactive_explicit_config_is_authoritative_in_repl(tmp_path: Path) -> None:
+    repository = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".orchid" / "coding").mkdir(parents=True, exist_ok=True)
+    (home / ".orchid" / "coding" / "agents.yaml").write_text(
+        "coding:\n  interactive:\n    editor: user-editor\n",
+        encoding="utf-8",
+    )
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(
+        "\n".join(
+            [
+                "coding:",
+                "  interactive:",
+                "    editor: explicit-editor",
+                "  workspace:",
+                f"    repository: {repository}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    harness = _harness(
+        tmp_path,
+        ["/quit", "k"],
+        repository=repository,
+        home=home,
+        config_path=explicit,
+    )
+
+    assert harness.run() == 0
+    assert harness.repl.config is not None
+    assert harness.repl.config.interactive.editor == "explicit-editor"
+    assert "editor=explicit-editor" in harness.io.text
+    assert "user-editor" not in harness.io.text
+
+
+def test_repl_forwards_explicit_config_path_to_facade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import orchid_coding.cli.repl as repl_module
+
+    repository = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(
+        f"coding:\n  workspace:\n    repository: {repository}\n",
+        encoding="utf-8",
+    )
+    seen: list[tuple[Path, Path | None, Path | None]] = []
+    facade = FakeFacade()
+
+    def capture(cls: Any, path: Any, *, repository: Any = None, home: Any = None) -> FakeFacade:
+        seen.append((Path(path), repository, home))
+        return facade
+
+    monkeypatch.setattr(repl_module.OrchidCodingAgent, "from_config_path", classmethod(capture))
+    io = Scripted(["/quit", "k"])
+    store = FakeStore()
+    repl = CodingRepl(
+        repository,
+        home=home,
+        config_path=explicit,
+        repository_resolver=lambda _path: repository,
+        store=store,
+        ask_responder=FakeAsk(),
+        input_func=io.input,
+        output=io.output,
+    )
+
+    assert repl.run() == 0
+    assert seen == [(explicit, repository, home)]
+    assert facade.entered == 1
+
+
+def test_ask_lane_stays_available_when_no_model_is_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
+    io = Scripted(["where is main?", "/quit", "k"])
+    store = FakeStore()
+    ask = FakeAsk("deterministic answer")
+    repl = CodingRepl(
+        repository,
+        home=home,
+        repository_resolver=lambda _path: repository,
+        store=store,
+        ask_responder=ask,
+        input_func=io.input,
+        output=io.output,
+    )
+
+    assert repl.run() == 0
+    assert "deterministic answer" in io.text
+    assert "task lane unavailable (model_not_configured)" in io.text
+    assert ask.questions == ["where is main?"]
+
+
 def test_a_non_git_directory_is_refused_before_any_store_or_facade(tmp_path: Path) -> None:
     launch = tmp_path / "not-a-repository"
     launch.mkdir()
