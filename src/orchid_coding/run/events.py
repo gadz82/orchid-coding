@@ -27,6 +27,10 @@ from ..store.base import CodingRunEvent, OrchidCodingStore
 __all__ = [
     "APPROVAL_DECIDED",
     "APPROVAL_PENDING",
+    "COUNCIL_DECISION",
+    "COUNCIL_FALLBACK",
+    "COUNCIL_PROPOSAL",
+    "COUNCIL_STARTED",
     "DEFAULT_EVENT_RETENTION",
     "EDIT_APPLIED",
     "EDIT_FAILED",
@@ -58,6 +62,10 @@ __all__ = [
     "SystemEventClock",
     "approval_event_payload",
     "clip_event_text",
+    "council_decision_payload",
+    "council_fallback_payload",
+    "council_proposal_payload",
+    "council_started_payload",
     "edit_event_payload",
     "event_json",
     "review_event_payload",
@@ -93,6 +101,10 @@ VERIFICATION_RESULT: Final[str] = "verification.result"
 REVIEW_OUTCOME: Final[str] = "review.outcome"
 APPROVAL_PENDING: Final[str] = "approval.pending"
 APPROVAL_DECIDED: Final[str] = "approval.decided"
+COUNCIL_STARTED: Final[str] = "council.started"
+COUNCIL_PROPOSAL: Final[str] = "council.proposal"
+COUNCIL_DECISION: Final[str] = "council.decision"
+COUNCIL_FALLBACK: Final[str] = "council.fallback"
 
 EVENT_TYPES: Final[frozenset[str]] = frozenset(
     {
@@ -117,6 +129,10 @@ EVENT_TYPES: Final[frozenset[str]] = frozenset(
         REVIEW_OUTCOME,
         APPROVAL_PENDING,
         APPROVAL_DECIDED,
+        COUNCIL_STARTED,
+        COUNCIL_PROPOSAL,
+        COUNCIL_DECISION,
+        COUNCIL_FALLBACK,
     }
 )
 TERMINAL_EVENT_TYPES: Final[frozenset[str]] = frozenset(
@@ -375,6 +391,82 @@ def approval_event_payload(
             "risk": risk,
             "decision": decision,
             "remember": remember,
+        }
+    )
+
+
+def council_started_payload(
+    pipeline: str,
+    proposers: Sequence[Mapping[str, Any]],
+    judge: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build compact council-start metadata (no prompts or credentials)."""
+
+    return _compact(
+        {
+            "pipeline": pipeline,
+            "proposers": [
+                {
+                    "agent": clip_event_text(item.get("agent", ""), 120),
+                    "model": clip_event_text(item.get("model", ""), 120),
+                }
+                for item in proposers[:8]
+                if isinstance(item, Mapping)
+            ],
+            "judge": {
+                "agent": clip_event_text(judge.get("agent", ""), 120),
+                "model": clip_event_text(judge.get("model", ""), 120),
+            },
+        }
+    )
+
+
+def council_proposal_payload(
+    index: int,
+    agent: str,
+    model: str,
+    summary: str,
+) -> dict[str, Any]:
+    """Build one bounded proposal event payload (summary only, never raw output)."""
+
+    return _compact(
+        {
+            "index": index,
+            "agent": clip_event_text(agent, 120),
+            "model": clip_event_text(model, 120),
+            "summary": clip_event_text(summary, 300),
+        }
+    )
+
+
+def council_decision_payload(
+    label: str,
+    confidence: float | None,
+    rationale: str | None,
+    model: str,
+    *,
+    fallback: bool = False,
+) -> dict[str, Any]:
+    """Build compact judge/selection decision metadata."""
+
+    return _compact(
+        {
+            "label": clip_event_text(label, 120),
+            "confidence": confidence,
+            "rationale": clip_event_text(rationale, 300) if rationale is not None else None,
+            "model": clip_event_text(model, 120),
+            "fallback": bool(fallback),
+        }
+    )
+
+
+def council_fallback_payload(reason: str, detail: str | None = None) -> dict[str, Any]:
+    """Build compact fallback metadata (reason and bounded detail)."""
+
+    return _compact(
+        {
+            "reason": clip_event_text(reason, 120),
+            "detail": clip_event_text(detail, 300) if detail else None,
         }
     )
 

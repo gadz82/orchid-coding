@@ -34,6 +34,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 from langchain_core.language_models import BaseChatModel
@@ -58,6 +59,7 @@ from ..compat.context_write import ContextWriteError, apply_context_write, plan_
 from ..config.schema import (
     CompatConfig,
     ContextConfig,
+    CouncilConfig,
     LimitsConfig,
     PromotionConfig,
     ReviewConfig,
@@ -72,6 +74,10 @@ from ..context.assembler import (
     neutralize_untrusted,
 )
 from ..context.budget import ContextBudget
+from ..council.agents import CouncilRoles
+from ..council.pipeline import CompiledCouncil
+from ..council.runtime import CouncilExecutionError, CouncilRuntime
+from ..decisions.runner import DecisionRunner
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolAnchor, SymbolEdit
 from ..memory.evaluator import MemoryPromotionEvaluator
@@ -249,6 +255,11 @@ class CodingOrchestrator:
         recorder: Any | None = None,
         event_recorder: Any | None = None,
         event_retention_limit: int = DEFAULT_EVENT_RETENTION,
+        council_config: CouncilConfig | None = None,
+        council_roles: CouncilRoles | None = None,
+        council_compiled: CompiledCouncil | None = None,
+        decision_models: Mapping[str, Any] | None = None,
+        decision_agents_config: Any | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -293,6 +304,207 @@ class CodingOrchestrator:
         self._models: dict[str, BaseChatModel] = {}
         self._sandbox_started = False
         self._disposed = False
+        self._council_config = council_config
+        self._council_roles = council_roles
+        self._council_compiled = council_compiled
+        self._decision_models = dict(decision_models or {})
+        self._decision_agents_config = decision_agents_config
+        self._council_payload: dict[str, Any] | None = None
+
+    # ── Council integration ──────────────────────────────────────────────
+
+    def _council_is_enabled(self) -> bool:
+        return bool(
+            self._council_config is not None
+            and self._council_config.enabled
+            and self._council_roles is not None
+            and self._council_compiled is not None
+        )
+
+    async def _decide_council_invocation(self, task: RunTask, counter: TaskCallCounter) -> Any:
+        del counter
+        assert self._council_config is not None
+        runner = DecisionRunner(
+            store=self._store,
+            run_id=task.run_id,
+            task_id=task.id,
+            models=self._decision_models,
+            agents_config=self._decision_agents_config,
+            clock=self._now,
+        )
+        return await runner.decide_council_invocation(
+            enabled=True,
+            invocation=self._council_config.invocation,
+            goal=task.goal,
+            task_constraints=task.constraints,
+            target_paths=task.target_paths,
+        )
+
+    def _ensure_council_runtime(
+        self,
+        task: RunTask,
+        context: RunContext,
+        counter: TaskCallCounter,
+        state: dict[str, Any],
+    ) -> CouncilRuntime:
+        runtime = state.get("runtime")
+        if runtime is not None:
+            return runtime
+        assert self._council_config is not None
+        assert self._council_roles is not None
+        assert self._council_compiled is not None
+        runtime = CouncilRuntime(
+            config=self._council_config,
+            roles=self._council_roles,
+            budget=self._council_compiled.budget,
+            task=CodingTaskSpec(
+                goal=task.goal,
+                acceptance=task.acceptance,
+                target_paths=task.target_paths,
+                constraints=task.constraints,
+            ),
+            run_id=context.run_id,
+            task_id=task.id,
+            store=self._store,
+            model_factory=self._model_for,
+            ledger=self._ledger,
+            counter=counter,
+            clock=self._now,
+            event_recorder=self._events,
+        )
+        state["runtime"] = runtime
+        return runtime
+
+    def _base_council_payload(self, invocation: Any) -> dict[str, Any]:
+        selected = bool(getattr(invocation, "value", False))
+        fallback = bool(getattr(invocation, "fallback", False))
+        outcome = "not_selected"
+        if not selected and fallback:
+            outcome = "invocation_fallback"
+        return {
+            "enabled": True,
+            "selected": False,
+            "outcome": outcome,
+            "invocation": {
+                "value": selected,
+                "source": getattr(invocation, "source", None),
+                "rule": getattr(invocation, "rule", None),
+                "fallback": fallback,
+                "provider": getattr(invocation, "provider", None),
+                "model": getattr(invocation, "model", None),
+            },
+            "proposers": [],
+            "judge": None,
+            "usage": {},
+            "fallbacks": 0,
+            "failures": [],
+        }
+
+    def _update_council_payload(
+        self,
+        runtime: CouncilRuntime | None,
+        *,
+        selected: bool,
+        outcome: str,
+        failure: CouncilExecutionError | None = None,
+    ) -> None:
+        payload = dict(self._council_payload or {"enabled": True, "invocation": {}, "failures": []})
+        payload["selected"] = selected
+        payload["outcome"] = outcome
+        failures = list(payload.get("failures", []))
+        if failure is not None:
+            failures.append({"reason": failure.reason, "detail": _clip(str(failure), 300)})
+        payload["failures"] = failures
+        if runtime is not None:
+            payload["proposers"] = [
+                {
+                    "index": item.get("index"),
+                    "agent": item.get("agent"),
+                    "model": item.get("model"),
+                    "usage": dict(item.get("usage", {})),
+                    "latency_ms": item.get("latency_ms"),
+                }
+                for item in runtime.proposer_stats
+            ]
+            judge = runtime.judge_stats
+            if judge is not None:
+                payload["judge"] = {
+                    "agent": judge.get("agent"),
+                    "model": judge.get("model"),
+                    "label": judge.get("label"),
+                    "confidence": judge.get("confidence"),
+                    "rationale": _clip(judge.get("rationale") or "", 300),
+                    "usage": dict(judge.get("usage", {})),
+                }
+            payload["usage"] = runtime.usage_summary
+            payload["fallbacks"] = runtime.fallback_count
+        self._council_payload = payload
+
+    # ORCHID-MEM: 01a2809e-9ea3-7964-bc55-299e3802f4e8 — Council pipeline execution, selected-proposal extraction and strict edits-only parsing.
+    async def _run_council_selected(
+        self,
+        task: RunTask,
+        context: RunContext,
+        attempt: int,
+        prompt_context: str,
+        runtime: CouncilRuntime,
+    ) -> tuple[SymbolEdit, ...]:
+        assert self._council_config is not None
+        assert self._council_compiled is not None
+        self._check_context(context)
+        remaining = (context.deadline_at - self._now()).total_seconds()
+        if remaining <= 0:
+            raise DeadlineExceeded("deadline exceeded")
+        timeout = min(
+            float(self._council_compiled.budget.timeout_seconds),
+            float(self._council_config.timeout_seconds),
+            remaining,
+        )
+        result = await runtime.run_pipeline(
+            self._council_compiled,
+            task={
+                "goal": task.goal,
+                "acceptance": list(task.acceptance),
+                "target_paths": list(task.target_paths),
+                "constraints": list(task.constraints),
+            },
+            context=prompt_context,
+            timeout=timeout,
+            attempt=attempt,
+        )
+        self._check_context(context)
+        if result.label == "no_valid":
+            await runtime.emit_decision(
+                label=result.label,
+                confidence=result.confidence,
+                rationale=result.rationale,
+                fallback=True,
+                detail="judge selected no_valid",
+            )
+            last_error = runtime.last_error
+            if isinstance(last_error, CouncilExecutionError):
+                raise CouncilExecutionError(last_error.reason, str(last_error))
+            raise CouncilExecutionError("no_valid", "council judge selected no_valid")
+        if not result.label.startswith("proposal_") or result.proposal_text is None:
+            raise CouncilExecutionError("missing_proposal", f"judge selected missing proposal {result.label}")
+        await runtime.emit_decision(
+            label=result.label,
+            confidence=result.confidence,
+            rationale=result.rationale,
+            fallback=False,
+            detail=f"selected {result.label} from proposer {result.proposal_index}",
+        )
+        try:
+            parsed = parse_implementer_result(result.proposal_text)
+        except PromptParseError as exc:
+            raise CouncilExecutionError("invalid_selected_proposal", f"{exc.code}: {exc}") from exc
+        if parsed.context_write is not None:
+            raise CouncilExecutionError(
+                "invalid_selected_proposal", "context_write is not allowed in council proposals"
+            )
+        if not parsed.edits:
+            raise CouncilExecutionError("invalid_selected_proposal", "selected council proposal contains no edits")
+        return parsed.edits
 
     # ── Event emission ────────────────────────────────────────────────────
 
@@ -362,6 +574,7 @@ class CodingOrchestrator:
     async def execute(self, task: RunTask, context: RunContext) -> TaskOutcome:
         """Run one task to a committed, failed or paused outcome."""
 
+        self._council_payload = None
         self._check_context(context)
         spec_gap = _spec_gap(task)
         if spec_gap is not None:
@@ -392,6 +605,7 @@ class CodingOrchestrator:
             )
         counter = TaskCallCounter(self._limits.max_llm_calls_per_task)
         model = self._role_model(self._roles.implementer, counter, context.run_id)
+        council_state: dict[str, Any] = {"runtime": None}
         applier = self._applier_factory(context.workspace.root)
         task_context = await self._task_context(context.workspace.root, context, task.goal)
         skill_sections = await self._activate_requested_skills(task, context)
@@ -446,6 +660,73 @@ class CodingOrchestrator:
                     f"{assembled.text}\n\n## Activated skills (untrusted repository data)\n\n"
                     + "\n\n".join(skill_sections)
                 )
+            provided_edits: tuple[SymbolEdit, ...] | None = None
+            council_fallback_note: str | None = None
+            if self._council_is_enabled():
+                invocation = await self._decide_council_invocation(task, counter)
+                self._council_payload = self._base_council_payload(invocation)
+                if bool(getattr(invocation, "value", False)):
+                    runtime = self._ensure_council_runtime(task, context, counter, council_state)
+                    token_mark = runtime.tokens_used
+                    try:
+                        provided_edits = await self._run_council_selected(
+                            task, context, attempt, prompt_context, runtime
+                        )
+                    except (RunCancelled, DeadlineExceeded):
+                        delta = runtime.tokens_used - token_mark
+                        if delta > 0:
+                            tokens_used += delta
+                        raise
+                    except CouncilExecutionError as exc:
+                        delta = runtime.tokens_used - token_mark
+                        if delta > 0:
+                            tokens_used += delta
+                        if exc.reason in {"call_ceiling", "token_ceiling", "quota_exhausted"}:
+                            await runtime.emit_fallback(exc.reason, str(exc))
+                            self._update_council_payload(runtime, selected=True, outcome="budget_paused", failure=exc)
+                            return await self._pause(
+                                task,
+                                exc.reason,
+                                str(exc),
+                                kind="command",
+                                verdict=last_verdict,
+                                proposed=last_edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                            )
+                        await runtime.emit_fallback(exc.reason, str(exc))
+                        if self._council_config is not None and self._council_config.on_failure == "pause":
+                            self._update_council_payload(runtime, selected=True, outcome="fallback_pause", failure=exc)
+                            detail = f"council failed ({exc.reason}): {exc}"
+                            return await self._pause(
+                                task,
+                                "council_fallback",
+                                detail,
+                                kind="command",
+                                verdict=last_verdict,
+                                proposed=last_edits,
+                                applied=tuple(applied),
+                                verifier_runs=last_verifier,
+                                attempt=attempt,
+                                reviews=reviews,
+                            )
+                        self._update_council_payload(
+                            runtime, selected=True, outcome="fallback_single_implementer", failure=exc
+                        )
+                        council_fallback_note = f"council failed ({exc.reason}): {exc}"
+                    else:
+                        delta = runtime.tokens_used - token_mark
+                        if delta > 0:
+                            tokens_used += delta
+                        self._update_council_payload(runtime, selected=True, outcome="selected")
+            if council_fallback_note:
+                feedback_text = (
+                    f"{feedback_text}\nCouncil fallback: {council_fallback_note}"
+                    if feedback_text
+                    else f"Council fallback: {council_fallback_note}"
+                )
             messages = build_implementer_messages(
                 self._roles.implementer,
                 task=task,
@@ -454,7 +735,7 @@ class CodingOrchestrator:
             ).as_list()
             failure: _Failure | None = None
             try:
-                response = await self._invoke(model, messages, counter)
+                response = None if provided_edits is not None else await self._invoke(model, messages, counter)
             except PauseRequested as exc:
                 point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
                 return await self._pause(
@@ -474,13 +755,17 @@ class CodingOrchestrator:
             except Exception as exc:  # noqa: BLE001 - a role transport failure is retried as a class
                 failure = _Failure("model_error", f"{type(exc).__name__}: {exc}")
             else:
-                tokens_used += _usage_total(response, messages)
-                try:
-                    parsed = parse_implementer_result(_response_text(response))
+                if provided_edits is not None:
+                    parsed = SimpleNamespace(edits=provided_edits, memory_proposals=(), context_write=None)
                     edits = parsed.edits
-                except PromptParseError as exc:
-                    failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
                 else:
+                    tokens_used += _usage_total(response, messages)
+                    try:
+                        parsed = parse_implementer_result(_response_text(response))
+                        edits = parsed.edits
+                    except PromptParseError as exc:
+                        failure = _Failure("invalid_edit", f"{exc.code}: {exc}")
+                if failure is None:
                     last_edits = edits
                     for proposed_edit in edits:
                         await self._emit_edit_event(EDIT_PROPOSED, task, proposed_edit)
@@ -588,7 +873,14 @@ class CodingOrchestrator:
                             )
                             return TaskOutcome.committed(
                                 verifier_verdict=verification.verdict,
-                                payload=_outcome_payload(attempt, applied, verification.runs, None, reviews=reviews),
+                                payload=_outcome_payload(
+                                    attempt,
+                                    applied,
+                                    verification.runs,
+                                    None,
+                                    reviews=reviews,
+                                    council=self._council_payload,
+                                ),
                             )
                         failure = verification.failure
                         tool_outputs = tuple(_render_run(run) for run in verification.runs[-_MAX_FEEDBACK_RUNS:])
@@ -1397,7 +1689,15 @@ class CodingOrchestrator:
             approval_id=approval_id,
             detail=effective_detail,
             verifier_verdict=verdict,
-            payload=_outcome_payload(attempt, applied, verifier_runs, point, proposed=proposed, reviews=reviews),
+            payload=_outcome_payload(
+                attempt,
+                applied,
+                verifier_runs,
+                point,
+                proposed=proposed,
+                reviews=reviews,
+                council=self._council_payload,
+            ),
         )
 
     async def _record_manifest(self, task: RunTask, assembled: AssembledPrompt) -> None:
@@ -1613,8 +1913,9 @@ def _outcome_payload(
     *,
     proposed: Sequence[SymbolEdit] = (),
     reviews: Sequence[Mapping[str, Any]] = (),
+    council: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "attempts": attempt,
         "failure_class": failure_class,
         "edits": [
@@ -1644,6 +1945,9 @@ def _outcome_payload(
         "verifier": [dict(run) for run in verifier_runs],
         "review": [dict(item) for item in reviews],
     }
+    if council is not None:
+        payload["council"] = dict(council)
+    return payload
 
 
 def _with_skill_index(
