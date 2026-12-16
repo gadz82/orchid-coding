@@ -783,3 +783,20 @@ def test_closed_facade_returns_503_on_all_coding_endpoints() -> None:
     assert client.get("/coding/runs/run-1/diff").status_code == 503
     assert client.post("/coding/runs/run-1/approve", json={"decision": "approve"}).status_code == 503
     assert client.post("/coding/runs/run-1/abort").status_code == 503
+
+
+def test_events_route_is_additive_and_unknown_run_is_404_without_changing_existing_routes() -> None:
+    store = FakeStore([_run("run-1")], [_approval()])
+    client, facade = _client(store, tenants={"run-1": "t1"})
+
+    unknown = client.get("/coding/runs/missing/events")
+    no_tenant_client, _ = _client(store, auth=lambda: None)
+    no_auth = no_tenant_client.get("/coding/runs/run-1/events")
+    status = client.get("/coding/runs/run-1")
+    diff = client.get("/coding/runs/run-1/diff")
+
+    assert unknown.status_code == 404
+    assert no_auth.status_code == 401
+    assert status.status_code == 200
+    assert diff.status_code == 200
+    assert facade.resumed == []

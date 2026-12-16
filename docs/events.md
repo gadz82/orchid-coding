@@ -106,6 +106,66 @@ replays exactly the missed events; a malformed or negative cursor is a validatio
 storage is bounded per run, backpressure is a single row cap plus sequential append/prune rather
 than unbounded buffering.
 
+## Facade read/watch API
+
+`OrchidCodingAgent.run_events(run_id, *, after=0, limit=None)` returns event envelopes
+`{run_id, seq, type, timestamp, payload}` for an existing durable or queued run, in ascending
+sequence order with `seq > after`. An absent run is a typed `run_not_found` error; a pre-v2 run
+with no rows returns `[]` (no fabricated history). Payloads are already compacted/redacted.
+
+`OrchidCodingAgent.watch_events(run_id, *, after=0, poll_interval=0.25, heartbeat_seconds=None,
+sleep=None, event_source=None)` is an async iterator over the same envelopes. It validates the
+cursor, yields missed/new events once and stops after a terminal lifecycle event; pre-v2 runs yield
+nothing and unknown runs raise `run_not_found`. `sleep` and `event_source` are optional injection
+seams for deterministic tests; unknown runs and polling failures surface typed facade errors.
+
+## SSE endpoint
+
+The optional HTTP router exposes the durable history at:
+
+```text
+GET /coding/runs/{run_id}/events
+```
+
+- **Auth and tenant visibility:** the same injected auth dependency as the other routes applies
+  (`401` without auth or tenant). Unknown or foreign runs return `404`, never `403`. A queued
+  in-memory submission for the authenticated tenant returns a `run.queued` event and continues
+  streaming until the durable run reaches a terminal event. A closed facade maps to `503`.
+- **Pre-v2 fallback:** a durable run with no event rows returns HTTP `200` with
+  `text/event-stream` and an empty stream that closes cleanly; no synthetic history is fabricated.
+  Callers use the durable run status as the fallback.
+- **Cursor:** use the `after` query parameter or the `Last-Event-ID` header with a non-negative
+  ASCII integer. If both are present the header wins (and the query value is ignored). Malformed,
+  signed or negative values return `422`. Replay yields only `seq > cursor`, exactly once, in
+  ascending order.
+- **Retention expiry:** when rows have been pruned (`min_seq > 1`) and the cursor is older than
+  `min_seq - 1`, the route returns `410 Gone` with
+  `detail: {"code": "cursor_expired", "cursor": <n>, "min_seq": <n>, "max_seq": <n>}`. A cursor at
+  `min_seq - 1` is still within retention and replays the retained rows. Cursors with no pruning
+  (or cursor `0` before any prune) are accepted.
+- **Frames:** each event is a standard SSE frame:
+
+  ```text
+  id: <seq>
+  event: <type>
+  data: <canonical compact envelope JSON>
+  ```
+
+  with a blank line after each frame. The envelope carries `run_id`, `seq`, `type`, `timestamp`
+  and `payload`.
+- **Heartbeats and polling:** while waiting between events the stream emits `: keepalive\n\n`
+  every `coding.events.heartbeat_seconds` (default `15.0`). The server polls the configured event
+  source/store at a bounded interval; tests can inject an event source, sleep function and clock
+  through the router config. No model, Docker or network call is made by the event route.
+- **Terminal closure:** `run.completed`, `run.partial`, `run.failed`, `run.aborted` and
+  `run.cancelled` close the stream after the terminal frame is flushed. If the run is already
+  terminal and the cursor covers all retained events, the stream closes cleanly with no duplicate
+  frames. Paused runs remain open/reattachable until a later terminal event.
+- **Disconnect and backpressure:** disconnecting cancels the stream generator and polling task.
+  History is bounded per run by `coding.events.retention_events`; the route reads bounded pages
+  from the store event source without unbounded buffering, and the event payload is already
+  redacted/bounded by the recorder/store boundary.
+
 ## Configuration
 
 Additive `coding.events` block (old configs validate unchanged):
