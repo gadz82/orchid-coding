@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
+import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +59,7 @@ from .report import ReportBuilder, RunReport
 from .run.events import (
     RUN_FAILED,
     RUN_QUEUED,
+    TERMINAL_EVENT_TYPES,
     RunEventRecorder,
     run_event_payload,
 )
@@ -1096,6 +1099,119 @@ class OrchidCodingAgent:
             except Exception as exc:
                 raise _facade_error(exc) from exc
 
+    async def run_events(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return durable event envelopes after ``after`` for an existing/queued run."""
+
+        await self._ensure_open()
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise CodingFacadeError("config_invalid", "limit must be positive")
+        try:
+            run = await self._store.get_run(run_id)
+            events = await self._store.list_run_events(run_id, after_seq=after, limit=limit)
+            if run is None and not events:
+                existing = await self._store.list_run_events(run_id, after_seq=0, limit=1)
+                if not existing:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+        except CodingFacadeError:
+            raise
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        return [_event_envelope(event) for event in events]
+
+    # ORCHID-MEM: 01a27fe1-d731-74a4-b861-434ae9adb79f — Facade run-event read/watch API: cursor replay, pre-v2 fallback, terminal stop and injectable polling seam.
+    async def watch_events(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        poll_interval: float = 0.25,
+        heartbeat_seconds: float | None = None,
+        sleep: Callable[[float], Any] | None = None,
+        event_source: Callable[..., Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield new durable event envelopes until a terminal event or run end.
+
+        Pre-v2 runs with no event rows yield nothing (callers use the run status as
+        the explicit fallback). Unknown runs raise ``CodingFacadeError('run_not_found')``.
+        """
+
+        await self._ensure_open()
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
+        if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)):
+            raise CodingFacadeError("config_invalid", "poll_interval must be a positive number")
+        poll_interval = float(poll_interval)
+        if not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise CodingFacadeError("config_invalid", "poll_interval must be a positive finite number")
+        if heartbeat_seconds is not None:
+            if isinstance(heartbeat_seconds, bool) or not isinstance(heartbeat_seconds, (int, float)):
+                raise CodingFacadeError("config_invalid", "heartbeat_seconds must be positive")
+            heartbeat_seconds = float(heartbeat_seconds)
+            if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
+                raise CodingFacadeError("config_invalid", "heartbeat_seconds must be a positive finite number")
+        sleep_fn = sleep or asyncio.sleep
+        effective_poll = poll_interval if heartbeat_seconds is None else min(poll_interval, heartbeat_seconds)
+        cursor = after
+        try:
+            run = await self._store.get_run(run_id)
+            existing = await self._store.list_run_events(run_id, after_seq=0, limit=1)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        if run is None and not existing:
+            raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+        if event_source is None and run is not None and not existing:
+            return
+        queued_only = run is None and bool(existing)
+
+        async def fetch(after_seq: int) -> list[dict[str, Any]]:
+            if event_source is not None:
+                try:
+                    raw = await _call_event_source(event_source, run_id, after_seq)
+                except Exception as exc:
+                    raise _facade_error(exc) from exc
+                return [_event_envelope(item) for item in raw]
+            try:
+                events = await self._store.list_run_events(run_id, after_seq=after_seq)
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+            return [_event_envelope(item) for item in events]
+
+        while True:
+            batch = await fetch(cursor)
+            for envelope in batch:
+                seq = _envelope_seq(envelope)
+                if seq is None or seq <= cursor:
+                    continue
+                cursor = seq
+                yield envelope
+                if envelope.get("type") in TERMINAL_EVENT_TYPES:
+                    return
+            try:
+                current = await self._store.get_run(run_id)
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+            if event_source is None:
+                if current is None:
+                    if not queued_only and not batch:
+                        return
+                else:
+                    queued_only = False
+                    if getattr(current, "status", None) in _TERMINAL_RUN_STATUSES:
+                        return
+            elif current is not None and getattr(current, "status", None) in _TERMINAL_RUN_STATUSES and not batch:
+                return
+            result = sleep_fn(effective_poll)
+            if inspect.isawaitable(result):
+                await result
+
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
 
@@ -1375,6 +1491,65 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
         self._opened = True
+
+
+_TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
+_MAX_CURSOR = 2**63 - 1
+
+
+def _event_envelope(event: Any) -> dict[str, Any]:
+    if isinstance(event, Mapping):
+        payload = event.get("payload", {})
+        return {
+            "run_id": event.get("run_id"),
+            "seq": int(event.get("seq", 0)) if str(event.get("seq", "")).lstrip("-").isdigit() else event.get("seq"),
+            "type": event.get("type", event.get("event_type")),
+            "timestamp": event.get("timestamp", event.get("created_at")),
+            "payload": dict(payload) if isinstance(payload, Mapping) else {},
+        }
+    payload = getattr(event, "payload", {}) or {}
+    if not isinstance(payload, Mapping):
+        payload = {}
+    return {
+        "run_id": getattr(event, "run_id", None),
+        "seq": int(getattr(event, "seq", 0)),
+        "type": getattr(event, "event_type", getattr(event, "type", None)),
+        "timestamp": getattr(event, "created_at", getattr(event, "timestamp", None)),
+        "payload": dict(payload),
+    }
+
+
+def _envelope_seq(envelope: Mapping[str, Any]) -> int | None:
+    value = envelope.get("seq")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+async def _call_event_source(source: Callable[..., Any], run_id: str, after_seq: int) -> Sequence[Any]:
+    try:
+        parameters = [
+            parameter
+            for parameter in inspect.signature(source).parameters.values()
+            if parameter.kind in {parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD}
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+    if len(parameters) >= 3:
+        result = source(run_id, after_seq, None)
+    elif len(parameters) == 2:
+        result = source(run_id, after_seq)
+    elif len(parameters) == 1:
+        result = source(run_id)
+    else:
+        result = source()
+    if inspect.isawaitable(result):
+        result = await result
+    if result is None:
+        return ()
+    if isinstance(result, Mapping):
+        return (result,)
+    return tuple(result)
 
 
 def _require_spec(spec: CodingTaskSpec) -> None:
