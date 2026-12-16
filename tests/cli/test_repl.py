@@ -13,6 +13,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1330,3 +1331,64 @@ def test_task_lane_broken_async_drain_does_not_change_session_outcome(tmp_path: 
     )
     assert harness.run() == 0
     assert "run run-1: completed" in harness.io.text
+
+
+class SlowPromptScripted(Scripted):
+    def __init__(self, inputs: list[str], delays: dict[int, float]) -> None:
+        super().__init__(inputs)
+        self.delays = delays
+        self.call_index = 0
+
+    def input(self, prompt: str) -> str:
+        index = self.call_index
+        self.call_index += 1
+        delay = self.delays.get(index)
+        if delay:
+            time.sleep(delay)
+        return super().input(prompt)
+
+
+class SlowPromptLiveFacade(LiveProgressFacade):
+    def start_run_task(self, spec: CodingTaskSpec) -> tuple[str, asyncio.Task[CodingRunResult]]:
+        self.calls.append("start_run_task")
+        self.specs.append(spec)
+
+        async def work() -> CodingRunResult:
+            await asyncio.sleep(0.01)
+            return self.first_result
+
+        return "run-1", asyncio.create_task(work())
+
+    async def watch_events(self, run_id: str, *, after: int = 0, poll_interval: float = 0.25, sleep: Any = None) -> Any:
+        del poll_interval, sleep
+        await asyncio.sleep(0.002)
+        self.watch_afters.append(after)
+        for item in self._phase_events():
+            if item["seq"] > after:
+                yield item
+
+
+def test_task_lane_flushes_buffered_progress_when_task_finishes_before_prompt(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    io = SlowPromptScripted(["/task Fix", "y", "/quit", "k"], {2: 0.08})
+    store = FakeStore()
+    facade = SlowPromptLiveFacade()
+    repl = CodingRepl(
+        repo,
+        home=home,
+        repository_resolver=lambda _path: repo,
+        store=store,
+        facade=facade,
+        ask_responder=FakeAsk(),
+        input_func=io.input,
+        output=io.output,
+    )
+    assert repl.run() == 0
+    text = io.text
+    assert "run.started" in text
+    assert "task.started" in text
+    assert "run.completed" in text
+    assert "run run-1: completed" in text
+    assert text.index("run.started") < text.index("run run-1: completed")

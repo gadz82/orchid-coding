@@ -113,12 +113,14 @@ _EVENT_FIELDS: dict[str, tuple[str, ...]] = {
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _WHITESPACE = re.compile(r"\s+")
-_SPACED_POSIX_PATH = re.compile(r"(?<![\w./-])/(?:[^/\n\"'<>|;,]+/)+[^/\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b")
-_POSIX_PATH = re.compile(r"(?<![\w./-])/(?:[^\s\"'<>|;,]+)")
+_SPACED_POSIX_PATH = re.compile(r"(?<![\w./:-])/(?:[^/\n\"'<>|;,]+/)+[^/\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b")
+_SPACED_POSIX_PATH_NO_EXT = re.compile(r"(?<![\w./:-])/(?:[^/\n\"'<>|;,]+/){2,}[^/\n\"'<>|;,]+")
+_POSIX_PATH = re.compile(r"(?<![\w./:-])/(?:[^\s\"'<>|;,]+)")
 _SPACED_WINDOWS_PATH = re.compile(
-    r"(?:(?:[A-Za-z]:\\|\\\\)(?:[^\\\n\"'<>|;,]+\\+)*[^\\\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b)"
+    r"(?:(?:[A-Za-z]:\\+|\\+)(?:[^\\\n\"'<>|;,]+\\+)*[^\\\n\"'<>|;,]*\.[A-Za-z0-9]{1,12}\b)"
 )
-_WINDOWS_PATH = re.compile(r"(?:(?:[A-Za-z]:\\|\\\\)[^\s\"'<>|;,]+)")
+_SPACED_WINDOWS_PATH_NO_EXT = re.compile(r"(?:(?:[A-Za-z]:\\+|\\+)(?:[^\\\n\"'<>|;,]+\\+)+[^\s\\\"'<>|;,]+)")
+_WINDOWS_PATH = re.compile(r"(?:(?:[A-Za-z]:\\+|\\+)[^\s\"'<>|;,]+)")
 _OMIT_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
         "content",
@@ -128,12 +130,21 @@ _OMIT_PAYLOAD_KEYS: frozenset[str] = frozenset(
         "model_output",
         "new_text",
         "output",
+        "output_excerpt",
         "prompt",
         "raw_model_output",
         "raw_output",
         "source",
+        "stderr",
+        "stdout",
+        "workspace_path",
+        "worktree",
+        "worktree_path",
         "before_text",
         "after_text",
+        "body",
+        "patch",
+        "raw_diff",
     }
 )
 
@@ -149,10 +160,17 @@ def _basename(path: str) -> str:
 
 
 def _scrub_paths(text: str) -> str:
-    text = _SPACED_WINDOWS_PATH.sub(lambda match: _basename(match.group(0)), text)
-    text = _WINDOWS_PATH.sub(lambda match: _basename(match.group(0)), text)
-    text = _SPACED_POSIX_PATH.sub(lambda match: _basename(match.group(0)), text)
-    text = _POSIX_PATH.sub(lambda match: _basename(match.group(0)), text)
+    # Windows paths (including JSON-escaped double backslashes) and spaced
+    # POSIX paths are scrubbed before the generic single-segment fallback.
+    for pattern in (
+        _SPACED_WINDOWS_PATH,
+        _SPACED_WINDOWS_PATH_NO_EXT,
+        _WINDOWS_PATH,
+        _SPACED_POSIX_PATH,
+        _SPACED_POSIX_PATH_NO_EXT,
+        _POSIX_PATH,
+    ):
+        text = pattern.sub(lambda match: _basename(match.group(0)), text)
     return text
 
 
@@ -211,7 +229,9 @@ def _event_seq(envelope: Any) -> int | None:
 
 
 def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if isinstance(value, str):
+        return _scrub_paths(value)
+    if value is None or isinstance(value, (bool, int, float)):
         if isinstance(value, float) and not math.isfinite(value):
             return None
         return value
@@ -601,6 +621,7 @@ async def iter_run_events(
                 continue
             if status_value is None:
                 return
+            attempts = 0
             if str(status_value) in _TERMINAL_STATUSES or str(status_value) == "paused":
                 return
             await _call_sleep(sleep_fn, poll_interval)
@@ -697,34 +718,77 @@ def _result_field(result: Any, name: str) -> Any:
 
 
 # ORCHID-MEM: 01a28056-e7db-761c-b93e-9e4ec8761148 — Event follow loop and watch command core: cursor replay, reconnect, JSON-lines, pre-v2 fallback and exit mapping.
+async def _history_probe_result(result: Any) -> bool:
+    if result is None:
+        return False
+    if hasattr(result, "__aiter__"):
+        try:
+            async with asyncio.timeout(0.1):
+                item = await anext(result)
+        except (StopAsyncIteration, TimeoutError):
+            return False
+        finally:
+            close = getattr(result, "aclose", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001, S110 - history probe is best effort
+                    pass
+        return item is not None
+    if isinstance(result, (str, bytes, bytearray)):
+        return False
+    return bool(list(result))
+
+
 async def _history_exists(coder: Any, run_id: str, event_source: Any | None) -> bool:
+    """Detect prior event history even when only watch_events/callable exists."""
+
     for source in (event_source, coder):
         if source is None:
             continue
         method = getattr(source, "run_events", None)
-        if not callable(method):
-            continue
-        try:
-            kwargs: dict[str, Any] = {}
-            if _accepts_keyword(method, "after"):
-                kwargs["after"] = 0
-            if _accepts_keyword(method, "limit"):
-                kwargs["limit"] = 1
-            result = method(run_id, **kwargs) if kwargs else method(run_id)
-            result = await _maybe_await(result)
-            if result is None:
-                return False
-            if hasattr(result, "__aiter__"):
-                async for item in result:
-                    return item is not None
-                return False
-            if isinstance(result, (str, bytes, bytearray)):
-                return False
-            return bool(list(result))
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - history probe is best effort
-            return False
+        if callable(method):
+            try:
+                kwargs: dict[str, Any] = {}
+                if _accepts_keyword(method, "after"):
+                    kwargs["after"] = 0
+                if _accepts_keyword(method, "limit"):
+                    kwargs["limit"] = 1
+                result = method(run_id, **kwargs) if kwargs else method(run_id)
+                node = await _maybe_await(result)
+                if await _history_probe_result(node):
+                    return True
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S110 - history probe is best effort
+                pass
+        watch = getattr(source, "watch_events", None)
+        if callable(watch):
+            try:
+                kwargs = {}
+                if _accepts_keyword(watch, "after"):
+                    kwargs["after"] = 0
+                node = await _maybe_await(watch(run_id, **kwargs) if kwargs else watch(run_id))
+                if await _history_probe_result(node):
+                    return True
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S110 - history probe is best effort
+                pass
+        if event_source is not None and source is event_source and callable(source):
+            try:
+                if _accepts_keyword(source, "after"):
+                    node = await _maybe_await(source(run_id, after=0))
+                else:
+                    node = await _maybe_await(source(run_id, 0))
+                if await _history_probe_result(node):
+                    return True
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001, S110 - history probe is best effort
+                pass
     return False
 
 

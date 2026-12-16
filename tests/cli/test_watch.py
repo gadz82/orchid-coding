@@ -583,3 +583,53 @@ def test_watch_cli_real_sigint_exits_zero_without_aborting_run(tmp_path: Path) -
             process.communicate()
     assert process.returncode == 0, (stdout, stderr)
     assert "Traceback" not in stderr
+
+
+class WatchOnlyFacade(WatchFacade):
+    run_events = None  # type: ignore[assignment]
+
+
+@pytest.mark.asyncio
+async def test_watch_after_past_latest_detects_history_with_watch_events_only_facade() -> None:
+    facade = WatchOnlyFacade(
+        events=[
+            envelope(1, RUN_STARTED, {"status": "running"}),
+            envelope(2, RUN_COMPLETED, {"status": "completed", "report_path": "r.md"}),
+        ],
+        result=make_result(report_path=Path("r.md")),
+    )
+    lines: list[str] = []
+    code = await watch_run(facade, "run-1", after=5, emit=lines.append)
+    text = "\n".join(lines)
+    assert code == 0
+    assert "no events recorded" not in text
+    assert "status: completed" in text
+    assert "report_path: r.md" in text
+
+    json_lines: list[str] = []
+    code = await watch_run(facade, "run-1", after=5, json_output=True, emit=json_lines.append)
+    assert code == 0
+    assert json_lines == []
+
+
+@pytest.mark.asyncio
+async def test_watch_after_past_latest_detects_history_with_callable_event_source() -> None:
+    events = [
+        envelope(1, RUN_STARTED, {"status": "running"}),
+        envelope(2, RUN_COMPLETED, {"status": "completed", "report_path": "r.md"}),
+    ]
+
+    async def source(run_id: str, after: int = 0) -> list[dict[str, Any]]:
+        del run_id
+        if after == 0:
+            return list(events)
+        return []
+
+    facade = WatchFacade(has_stream=False, result=make_result(report_path=Path("r.md")))
+    lines: list[str] = []
+    code = await watch_run(facade, "run-1", after=5, emit=lines.append, event_source=source)
+    text = "\n".join(lines)
+    assert code == 0
+    assert "no events recorded" not in text
+    assert "status: completed" in text
+    assert "report_path: r.md" in text

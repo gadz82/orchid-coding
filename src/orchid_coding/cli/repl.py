@@ -693,6 +693,10 @@ class CodingRepl:
 
     async def _shutdown(self) -> None:
         await self._stop_progress()
+        try:
+            self._flush_progress_buffer()
+        except Exception:  # noqa: BLE001 - shutdown must not hide the session outcome
+            self._progress_buffer.clear()
         self._progress_buffer.clear()
         if self._run_task is not None:
             task, self._run_task = self._run_task, None
@@ -877,7 +881,10 @@ class CodingRepl:
             return self._buffered_inputs.pop(0)
         if self._pending_input is not None:
             task, self._pending_input = self._pending_input, None
-            return await task
+            try:
+                return await task
+            finally:
+                self._flush_progress_buffer()
         return await asyncio.to_thread(self._input, prompt)
 
     def _prompt_text(self, prompt: str) -> str:
@@ -1323,10 +1330,12 @@ class CodingRepl:
             result = await task
         except asyncio.CancelledError:
             self._active_run_id = None
+            self._flush_progress_buffer()
             raise
         except Exception as exc:  # noqa: BLE001 - a run failure returns to the ask lane
             if run_id_hint is not None:
                 await self._drain_progress(run_id_hint)
+            self._flush_progress_buffer()
             code = getattr(exc, "code", None) or "internal_error"
             if resuming_run_id is not None:
                 self._current_run_id = resuming_run_id
@@ -1347,8 +1356,7 @@ class CodingRepl:
             return
         if result.run_id:
             await self._drain_progress(result.run_id)
-        if self._pending_input is None:
-            self._flush_progress_buffer()
+        self._flush_progress_buffer()
         await self._apply_run_result(result)
         if result.status == "paused":
             await self._handle_pending(result.run_id)
@@ -1697,8 +1705,7 @@ class CodingRepl:
             return
         if result.run_id:
             await self._drain_progress(result.run_id)
-        if self._pending_input is None:
-            self._flush_progress_buffer()
+        self._flush_progress_buffer()
         await self._apply_run_result(result)
         if result.status == "paused":
             self._output(

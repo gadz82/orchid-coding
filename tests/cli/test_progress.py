@@ -744,3 +744,85 @@ def test_progress_colour_respects_no_color_and_tty_auto() -> None:
     colored = CliRunner().invoke(auto_color_app, ["run", "--goal", "Fix"], color=True)
     assert plain.exit_code == 0 and "\x1b[" not in plain.output
     assert colored.exit_code == 0 and "\x1b[" in colored.output
+
+
+def test_renderer_omits_body_keys_and_scrubs_extensionless_paths_preserving_urls() -> None:
+    event = envelope(
+        2,
+        "custom.event",
+        {
+            "stdout": "RAW_STDOUT",
+            "stderr": "RAW_STDERR",
+            "output_excerpt": "RAW_EXCERPT",
+            "workspace_path": "/Users/me/My Project/bin/tool",
+            "worktree": "/Users/me/My Project/repo",
+            "worktree_path": r"C:\Users\me\My Project\bin\tool",
+            "url": "see https://example.com/a/b.py",
+            "posix": "/Users/me/My Project/bin/tool",
+            "win": r"C:\Users\me\My Project\bin\tool",
+            "safe": "ok",
+        },
+    )
+    line = render_progress_event(event)
+    for forbidden in (
+        "RAW_STDOUT",
+        "RAW_STDERR",
+        "RAW_EXCERPT",
+        "stdout=",
+        "stderr=",
+        "output_excerpt=",
+        "workspace_path=",
+        "worktree=",
+        "worktree_path=",
+        "Users/me",
+        "My Project",
+    ):
+        assert forbidden not in line
+    assert "https://example.com/a/b.py" in line
+    assert "tool" in line
+    assert "safe=ok" in line
+    machine = event_json_line(event)
+    assert "Users/me" not in machine
+    assert "https://example.com/a/b.py" in machine
+    assert json.loads(machine)["payload"]["win"] == "tool"
+    assert json.loads(machine)["payload"]["posix"] == "tool"
+    assert json.loads(machine)["payload"]["worktree"] == "repo"
+
+
+class SeparatedStatusFailureSource(PollSource):
+    def __init__(self) -> None:
+        super().__init__()
+        self.status_calls = 0
+        self.actions = ["fail", "running", "fail", "completed"]
+
+    async def status(self, run_id: str) -> Any:
+        action = self.actions[self.status_calls]
+        self.status_calls += 1
+        if action == "fail":
+            raise RuntimeError("transient status read")
+        return SimpleNamespace(status=action)
+
+
+@pytest.mark.asyncio
+async def test_iter_run_events_resets_status_retry_counter_after_success() -> None:
+    source = SeparatedStatusFailureSource()
+    statuses = source
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    items = [
+        item
+        async for item in iter_run_events(
+            source,
+            "run-1",
+            poll_interval=0.1,
+            sleep=fake_sleep,
+            max_reconnects=1,
+            status_getter=lambda: statuses.status("run-1"),
+        )
+    ]
+    assert [item["seq"] for item in items] == [1]
+    assert statuses.status_calls == 4
+    assert delays == [0.1, 0.1, 0.1]
