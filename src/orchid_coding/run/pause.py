@@ -29,6 +29,13 @@ from typing import Any, Literal, Protocol
 
 from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..store.base import CodingApproval, CodingRun, OrchidCodingStore
+from .events import (
+    APPROVAL_DECIDED,
+    APPROVAL_PENDING,
+    DEFAULT_EVENT_RETENTION,
+    RunEventRecorder,
+    approval_event_payload,
+)
 from .session import Clock, CodingRunResult, PauseRequested, SystemClock
 
 __all__ = [
@@ -211,11 +218,26 @@ class PauseManager:
         clock: Clock | None = None,
         resumer_factory: ResumerFactory | None = None,
         resolver: EditResolver | None = None,
+        recorder: Any | None = None,
+        event_recorder: Any | None = None,
+        event_retention_limit: int = DEFAULT_EVENT_RETENTION,
     ) -> None:
         self._store = store
         self._clock = clock or SystemClock()
         self._resumer_factory = resumer_factory
         self._resolver = resolver or IdentityEditResolver()
+        chosen_recorder = event_recorder if event_recorder is not None else recorder
+        self._events = (
+            chosen_recorder
+            if chosen_recorder is not None
+            else RunEventRecorder(store, retention_limit=event_retention_limit, clock=self._clock)
+        )
+
+    async def _emit_event(self, run_id: str, event_type: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._events.emit(run_id, event_type, payload)
+        except Exception:  # noqa: BLE001 - observability never changes the approval outcome
+            return
 
     def _now(self) -> datetime:
         return self._clock.now().astimezone(UTC)
@@ -264,6 +286,17 @@ class PauseManager:
             created_at=self._iso(self._now()),
         )
         created = await self._store.create_approval(approval)
+        await self._emit_event(
+            run.id,
+            APPROVAL_PENDING,
+            approval_event_payload(
+                created.id,
+                created.kind,
+                task_id=created.task_id,
+                summary=request.summary,
+                risk=request.risk,
+            ),
+        )
         return PauseOutcome(required=True, approval=created, request=request)
 
     async def pending(self, run_id: str) -> CodingApprovalRequest | None:
@@ -307,6 +340,19 @@ class PauseManager:
             raise ApprovalNotFoundError(f"approval {approval_id!r} disappeared after the CAS")
         if outcome == "already_decided":
             return self._idempotent_or_conflict(decided, decision)
+        request_risk = decided.request.get("risk") if isinstance(decided.request, Mapping) else None
+        await self._emit_event(
+            run_id,
+            APPROVAL_DECIDED,
+            approval_event_payload(
+                decided.id,
+                decided.kind,
+                task_id=decided.task_id,
+                risk=request_risk if isinstance(request_risk, str) else None,
+                decision=decided.decision or decision.decision,
+                remember=decided.remember,
+            ),
+        )
         result = DecisionOutcome(
             status="decided",
             approval=decided,

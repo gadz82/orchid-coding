@@ -93,6 +93,9 @@ def test_minimal_config_uses_documented_defaults() -> None:
         "tool_output": 0.10,
     }
 
+    assert config.events.retention_events == 5000
+    assert config.events.heartbeat_seconds == 15.0
+
     assert config.store.path == Path("~/.orchid/coding/coding.db")
     assert config.runtime.mode == "auto"
     assert config.runtime.sync_threshold_minutes == 10
@@ -187,6 +190,26 @@ def test_compat_validates_and_carries_a_v1_marker() -> None:
     described = config.compat.describe()
     assert described["v1_marker"] == "v1"
     assert described["agents_md_max_bytes"] == 1024
+
+
+def test_events_block_is_additive_strict_and_bounded() -> None:
+    config = CodingConfig.model_validate(coding(events={"retention_events": 40, "heartbeat_seconds": 2.5}))
+
+    assert config.events.retention_events == 40
+    assert config.events.heartbeat_seconds == 2.5
+
+    for invalid in (
+        {"retention_events": 0},
+        {"retention_events": 100_001},
+        {"retention_events": 1.5},
+        {"heartbeat_seconds": 0},
+        {"heartbeat_seconds": -1},
+        {"heartbeat_seconds": float("inf")},
+        {"heartbeat_seconds": float("nan")},
+        {"bogus": True},
+    ):
+        with pytest.raises(ValidationError):
+            CodingConfig.model_validate(coding(events=invalid))
 
 
 def test_limits_must_be_positive() -> None:
