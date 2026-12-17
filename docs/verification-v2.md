@@ -14,7 +14,7 @@ cd workspace-py/orchid-coding
 PYTHONPATH=src .venv/bin/python -m pytest tests -q --no-cov
 ```
 
-Observed: **1914 passed, 1 skipped in 150.23s**.
+Observed: **1914 passed, 1 skipped in 156.81s**.
 
 ### 2. Ruff
 
@@ -33,7 +33,7 @@ cd workspace-py/orchid-coding
 PYTHONPATH=src .venv/bin/python -m pytest tests/test_boundaries.py tests/test_v1_compatibility.py tests/test_v2_contracts.py -q --no-cov
 ```
 
-Observed: **28 passed in 4.00s**. These cover static package/provider/FastAPI/Docker/dependency boundaries, v0/v1 compatibility defaults, preset/model fail-closed composition (`model_not_configured` exit 2 and no worktree), decision-point validation, CLI JSON/exit-code/additive command matrix, v001–v006 ordered/idempotent migrations with legacy rows and redacted additive store methods, router event/report registration/tenant contract, opt-out paths (council absent, review off and single-reviewer `pool=None`, incremental cache corrupt-row fallback, promotion gate/defaults) and unsigned report digest verification.
+Observed: **28 passed in 4.56s**. These cover static package/provider/FastAPI/Docker/dependency boundaries (including absolute/relative alias and dynamic import forms), v0/v1 compatibility defaults, preset/model fail-closed composition (`model_not_configured` exit 2 and no worktree), decision-point validation, CLI JSON/exit-code/additive command matrix, v001–v006 ordered/idempotent migrations with legacy rows and redacted additive store methods, router event/report registration/tenant contract, opt-out paths (council absent, review off and single reviewer `pool=None`, incremental cache corrupt-row fallback, promotion gate/defaults) and unsigned report digest verification.
 
 ### 4. Recorded benchmark gate
 
