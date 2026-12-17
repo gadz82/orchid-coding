@@ -54,7 +54,7 @@ from .memory.evaluator import MemoryPromotionEvaluator
 from .memory.gates import MemoryGate
 from .memory.proposal import PromotionProposal
 from .memory.service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
-from .quota.ledger import QuotaLedger
+from .quota.ledger import QuotaLedger, QuotaRoute
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
 from .report import ReportBuilder, RunReport
@@ -473,6 +473,19 @@ class OrchidCodingAgent:
                 )
             elif roles.reviewer is not None and council_roles is not None:
                 assert_reviewer_independence(roles.reviewer, roles.implementer, council_roles=council_roles)
+            if policy is not None and reviewer_pool is not None:
+                routes = dict(policy.routes)
+                for route in reviewer_pool.routes():
+                    fallback_model = (
+                        route.fallback.model if route.fallback is not None else route.primary.fallback_model
+                    )
+                    route_name = f"reviewer_{route.risk}"
+                    routes[route_name] = QuotaRoute(
+                        role=route_name,
+                        primary=route.primary.model,
+                        fallback=fallback_model,
+                    )
+                policy = replace(policy, routes=routes)
             decision_models: dict[str, Any] = {}
             decision_bindings = [agents.decisions.resolve(point) for point in ("council_invocation", "diff_risk")]
             if any(binding is not None and binding.model for binding in decision_bindings):

@@ -10,22 +10,36 @@ without `pool` the v1 single-reviewer heuristic and behavior are unchanged.
 
 ```yaml
 agents:
-  planner: {llm: {model: openai/gpt-4o-mini}}
-  implementer: {llm: {model: openai/gpt-4o-mini}}
-  verifier: {llm: {model: openai/gpt-4o-mini}}
-  reviewer_low:
-    prompt: Review small docs and test changes.
+  planner:
+    description: Plan coding tasks.
+    prompt: Decompose the goal into minimal ordered tasks.
     llm: {model: openai/gpt-4o-mini}
-  reviewer_low_fallback:
-    prompt: Backup low-risk reviewer.
+  implementer:
+    description: Implement coding tasks.
+    prompt: Emit minimal symbol-anchored edits.
+    llm: {model: openai/gpt-4o-mini}
+  verifier:
+    description: Verify coding tasks.
+    prompt: Verify acceptance criteria.
+    llm: {model: openai/gpt-4o-mini}
+  reviewer_low:
+    description: Low-risk reviewer.
+    prompt: Review small docs and test changes.
     llm: {model: anthropic/claude-haiku}
+  reviewer_low_fallback:
+    description: Backup low-risk reviewer.
+    prompt: Backup low-risk reviewer.
+    llm: {model: openai/gpt-4.1-mini}
   reviewer_medium:
+    description: Medium-risk reviewer.
     prompt: Review normal code changes.
     llm: {model: anthropic/claude-sonnet}
   reviewer_high:
+    description: High-risk reviewer.
     prompt: Review security-sensitive and high-risk changes.
     llm: {model: anthropic/claude-opus}
   reviewer_high_fallback:
+    description: Backup high-risk reviewer.
     prompt: Backup high-risk reviewer.
     llm: {model: google/gemini-2.5-pro}
 
@@ -102,7 +116,7 @@ usage, and one quota/run usage row with role `diff_risk` is recorded (or a run u
 decision model id is outside the coding quota matrix). No hidden retries occur. The decision
 runner records one `CodingDecision` row with point `diff_risk` (provider/model/latency/
 confidence/fallback/value/usage) and the orchestrator emits a compact `diff_risk.decided` event
-(`task_id`, `attempt`, `risk`, `source`, `rule`, `fallback`, `provider`, `model`, `confidence`).
+(`task_id`, `attempt`, `risk`, `risk_source`, `rule`, `fallback`, `provider`, `model`, `confidence`).
 
 ## Mode semantics
 
@@ -131,7 +145,10 @@ tier primary, the orchestrator tries the tier's declared fallback only after rev
 independence; if the fallback succeeds the review entry records `fallback: true`. If no fallback
 exists, or the fallback also exhausts quota, the existing pause path pauses at
 `quota_exhausted` (approval kind `command`, applied edits preserved). A call/token ceiling during
-risk/review pauses at the existing `call_ceiling`/`token_ceiling` path. Parse errors keep the
+risk/review pauses at the existing `call_ceiling`/`token_ceiling` path; diff-risk decision tokens
+are checked before any reviewer call starts, and pool reviewer tokens are gated before applying
+the review outcome. When a quota policy exists, pool reviewer primary/tier-fallback routes are
+added to the quota policy so run budget snapshots see exhausted pool models. Parse errors keep the
 existing `review_invalid` retry behavior; request-changes feedback and retry ceilings are
 unchanged.
 

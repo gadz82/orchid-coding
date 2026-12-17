@@ -471,9 +471,12 @@ async def test_pool_always_routes_by_diff_risk_and_audits_fields(tmp_path: Path)
     assert json.loads(risk_row.outcome)["value"] == "medium"
     event_types = [event["type"] for event in recorder.events]
     assert "diff_risk.decided" in event_types
+    from orchid_coding.run.events import sanitize_event_payload
+
     risk_event = next(event for event in recorder.events if event["type"] == "diff_risk.decided")
+    sanitized_risk = sanitize_event_payload(risk_event["payload"])
     assert risk_event["payload"]["risk"] == "medium"
-    assert risk_event["payload"]["source"] == "model"
+    assert sanitized_risk["risk_source"] == "model"
     review_event = [event for event in recorder.events if event["type"] == "review.outcome"][-1]
     assert review_event["payload"]["risk"] == "medium"
     assert review_event["payload"]["decision"] == "approve"
@@ -963,6 +966,19 @@ async def test_facade_wires_reviewer_pool_and_diff_risk_decision_models(tmp_path
                 "implementer": {"agent": "implementer"},
                 "verifier": {"agent": "verifier"},
             },
+            "quota": {
+                "models": {
+                    model: {"role": "review", "limits": {"month": 1}}
+                    for model in (
+                        "planner-model",
+                        "implementer-model",
+                        "verifier-model",
+                        "reviewer-low-model",
+                        "reviewer-medium-model",
+                        "reviewer-high-model",
+                    )
+                }
+            },
             "review": {
                 "mode": "risky",
                 "risky_min_risk": "medium",
@@ -978,10 +994,45 @@ async def test_facade_wires_reviewer_pool_and_diff_risk_decision_models(tmp_path
     config_path.write_text(yaml.safe_dump(document), encoding="utf-8")
     store = OrchidSQLiteCodingStore(tmp_path / "coding.db")
     agent = OrchidCodingAgent.from_config_path(config_path, repository=repo, store=store)
+    await agent.__aenter__()
     try:
         assert agent._reviewer_pool is not None
         assert [route.risk for route in agent._reviewer_pool.routes()] == ["low", "medium", "high"]
         assert "risk_stub" in agent._decision_models
+        assert agent._quota_policy is not None
+        assert [route.primary for route in agent._quota_policy.routes.values()] == [
+            "planner-model",
+            "implementer-model",
+            "verifier-model",
+            "reviewer-low-model",
+            "reviewer-medium-model",
+            "reviewer-high-model",
+        ]
+        assert agent._ledger is not None
+        from orchid_coding.store.base import CodingRun
+
+        budget_run = "budget-run"
+        await agent._store.create_run(
+            CodingRun(
+                id=budget_run,
+                goal="budget check",
+                status="running",
+                workspace_path=str(repo),
+                created_at="2026-12-17T00:00:00+00:00",
+                updated_at="2026-12-17T00:00:00+00:00",
+            )
+        )
+        budget = agent._budget_for(budget_run)
+        assert (await budget.snapshot()).exhausted is False
+        await agent._ledger.record(
+            run_id=budget_run,
+            agent="reviewer_medium",
+            role="reviewer",
+            model="reviewer-medium-model",
+            prompt_tokens=1,
+            completion_tokens=1,
+        )
+        assert (await budget.snapshot()).exhausted is True
         orchestrator = agent._build_orchestrator(FakeSandbox())
         assert orchestrator._reviewer_pool is agent._reviewer_pool
         assert orchestrator._decision_models == agent._decision_models
@@ -1009,3 +1060,120 @@ def test_single_reviewer_independence_includes_council_at_orchestrator_construct
         judge=CouncilRole(name="judge", agent="council_judge", model="c-j", prompt="j"),
     )
     assert_reviewer_independence(reviewer, implementer, council_roles=council)
+
+
+@pytest.mark.asyncio
+async def test_diff_risk_token_spend_pauses_before_reviewer_call(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+    implementer_message = AIMessage(
+        content=_implementer_json(new_text="def build():\n    return 1\n"),
+        usage_metadata={"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    )
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [implementer_message],
+            MEDIUM_MODEL: [AIMessage(content=_review_json("approve", "should not be called"))],
+        }
+    )
+    risk_model = ChoiceRiskDecisionModel(
+        value="medium",
+        usage={"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+    )
+    store = FakeStore()
+    orchestrator = _pool_orchestrator(
+        store,
+        factory,
+        FakeSandbox([_ok()]),
+        limits=LimitsConfig(max_tokens_per_task=10),
+        decision_models={"risk_provider": risk_model},
+        agents_config=_risk_agents_config(),
+        pause_manager=FakePauseManager(),
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "paused"
+    assert "token ceiling" in (outcome.detail or "")
+    assert len(risk_model.calls) == 1
+    assert factory.calls(MEDIUM_MODEL) == []
+    assert outcome.payload["edits"]
+    assert "token_ceiling" in [decision.point for decision in store.decisions]
+
+
+@pytest.mark.asyncio
+async def test_pool_primary_construction_failure_falls_back_to_independent_fallback(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+
+    class PrimaryUnavailableFactory:
+        def __init__(self) -> None:
+            self.inner = FakeModelFactory(
+                {
+                    IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json(new_text="def build():\n    return 1\n"))],
+                    HIGH_FALLBACK_MODEL: [AIMessage(content=_review_json("approve", "fallback ok"))],
+                }
+            )
+            self.created: list[str] = []
+
+        def __call__(self, model_id: str) -> Any:
+            self.created.append(model_id)
+            if model_id == HIGH_MODEL:
+                raise RuntimeError("primary reviewer unavailable")
+            return self.inner(model_id)
+
+        def calls(self, model_id: str) -> list[Any]:
+            return self.inner.calls(model_id)
+
+    factory = PrimaryUnavailableFactory()
+    store = FakeStore()
+    orchestrator = _pool_orchestrator(
+        store,
+        factory,  # type: ignore[arg-type]
+        FakeSandbox([_ok()]),
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    review = outcome.payload["review"][0]
+    assert review["reviewer_agent"] == "reviewer_high_fallback"
+    assert review["fallback"] is True
+    assert review["decision"] == "approve"
+    assert len(factory.calls(HIGH_FALLBACK_MODEL)) == 1
+    assert factory.calls(HIGH_MODEL) == []
+
+
+@pytest.mark.asyncio
+async def test_pool_disabled_mapping_diff_risk_binding_makes_zero_model_calls_and_no_precheck_pause(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json(new_text="def build():\n    return 1\n"))],
+        }
+    )
+    risk_model = ChoiceRiskDecisionModel(value="low")
+
+    def resolve(name: str) -> Any:
+        if name != "diff_risk":
+            return None
+        return {"enabled": False, "model": "risk_provider"}
+
+    store = FakeStore()
+    orchestrator = _pool_orchestrator(
+        store,
+        factory,
+        FakeSandbox([_ok()]),
+        limits=LimitsConfig(max_llm_calls_per_task=1),
+        decision_models={"risk_provider": risk_model},
+        agents_config=SimpleNamespace(decisions=SimpleNamespace(resolve=resolve)),
+        pause_manager=FakePauseManager(),
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "paused"
+    assert "call ceiling" in (outcome.detail or "")
+    assert risk_model.calls == []
+    assert "diff_risk" in [decision.point for decision in store.decisions]
+    assert factory.calls(HIGH_MODEL) == []

@@ -388,7 +388,8 @@ class CodingOrchestrator:
             raw = resolve(point)
         except Exception:  # noqa: BLE001 - an unreadable binding never triggers a hidden call
             return False
-        if raw is None or getattr(raw, "enabled", None) is False:
+        enabled = raw.get("enabled") if isinstance(raw, Mapping) else getattr(raw, "enabled", None)
+        if raw is None or enabled is False:
             return False
         model_name = raw.get("model") if isinstance(raw, Mapping) else getattr(raw, "model", None)
         return isinstance(model_name, str) and bool(model_name) and self._decision_models.get(model_name) is not None
@@ -776,6 +777,14 @@ class CodingOrchestrator:
             entry["risk_source"] = risk_source or "fallback"
         return entry
 
+    def _review_token_ceiling_detail(self, review_state: Mapping[str, Any]) -> str | None:
+        base = int(review_state.get("attempt_tokens_base", 0))
+        mark = int(review_state.get("attempt_tokens_mark", 0))
+        used = base + max(0, int(review_state.get("tokens", 0)) - mark)
+        if used >= self._limits.max_tokens_per_task:
+            return f"per-task token ceiling reached: {used}/{self._limits.max_tokens_per_task}"
+        return None
+
     # ORCHID-MEM: 01a282d1-462b-7aed-9f59-9ddf5f35c5c0 — diff_risk-driven reviewer pool review: rule/model risk, tier fallback and runtime independence revalidation.
     async def _review_with_pool(
         self,
@@ -795,6 +804,9 @@ class CodingOrchestrator:
             return None
         if mode == "sample" and not _should_review("sample", task, applied, context.run_id):
             return None
+        ceiling = self._review_token_ceiling_detail(review_state)
+        if ceiling is not None:
+            return _Failure("token_ceiling", ceiling)
         risk_outcome = await self._decide_diff_risk(task, context, applied, counter, review_state)
         raw_risk = str(getattr(risk_outcome, "value", "high"))
         risk = raw_risk if raw_risk in RISK_ORDER else "high"
@@ -806,7 +818,7 @@ class CodingOrchestrator:
                 "task_id": task.id,
                 "attempt": attempt,
                 "risk": risk,
-                "source": risk_source,
+                "risk_source": risk_source,
                 "rule": getattr(risk_outcome, "rule", None),
                 "fallback": bool(getattr(risk_outcome, "fallback", False)),
                 "provider": getattr(risk_outcome, "provider", None),
@@ -814,6 +826,9 @@ class CodingOrchestrator:
                 "confidence": getattr(risk_outcome, "confidence", None),
             },
         )
+        ceiling = self._review_token_ceiling_detail(review_state)
+        if ceiling is not None:
+            return _Failure("token_ceiling", ceiling)
         if mode == "risky":
             threshold = self._review_config.risky_min_risk
             if RISK_ORDER[risk] < RISK_ORDER[threshold]:
@@ -840,12 +855,15 @@ class CodingOrchestrator:
                 )
             except ReviewerIndependenceError as exc:
                 return _Failure("reviewer_not_independent", str(exc))
-            model = self._role_model(reviewer, counter, context.run_id)
-            messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
             try:
+                model = self._role_model(reviewer, counter, context.run_id)
+                messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
                 response = await self._invoke(model, messages, counter)
                 tokens = _usage_total(response, messages)
                 review_state["tokens"] = int(review_state.get("tokens", 0)) + tokens
+                ceiling = self._review_token_ceiling_detail(review_state)
+                if ceiling is not None:
+                    return _Failure("token_ceiling", ceiling)
                 decision = parse_reviewer_response(_response_text(response))
             except (RunCancelled, DeadlineExceeded):
                 raise
@@ -1426,6 +1444,8 @@ class CodingOrchestrator:
                         edit_rounds += len(edits)
                     if failure is None:
                         review_tokens_mark = int(review_state.get("tokens", 0))
+                        review_state["attempt_tokens_base"] = tokens_used
+                        review_state["attempt_tokens_mark"] = review_tokens_mark
                         try:
                             failure = await self._review(
                                 task,
@@ -1497,7 +1517,7 @@ class CodingOrchestrator:
                     failure.detail,
                     kind=(
                         "command"
-                        if failure.kind in {"spec_gap", "tool_ceiling", "reviewer_not_independent"}
+                        if failure.kind in {"spec_gap", "tool_ceiling", "reviewer_not_independent", "token_ceiling"}
                         else "edit"
                     ),
                     verdict=last_verdict,
@@ -2060,8 +2080,6 @@ class CodingOrchestrator:
         messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
         try:
             response = await self._invoke(model, messages, counter)
-            if review_state is not None:
-                review_state["tokens"] = int(review_state.get("tokens", 0)) + _usage_total(response, messages)
             decision = parse_reviewer_response(_response_text(response))
         except (PauseRequested, RunCancelled, DeadlineExceeded):
             raise

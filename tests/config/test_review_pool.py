@@ -290,3 +290,14 @@ def test_loader_rejects_single_reviewer_colliding_with_council_model(tmp_path: P
     with pytest.raises(CodingConfigError) as caught:
         load_coding_config(write_doc(tmp_path, doc), validate_targets=False)
     assert caught.value.code == "reviewer_not_independent"
+
+
+def test_documented_reviewer_pool_yaml_example_loads(tmp_path: Path) -> None:
+    review_doc = (Path(__file__).resolve().parents[2] / "docs" / "reviewer.md").read_text(encoding="utf-8")
+    block = review_doc.split("```yaml", 1)[1].split("```", 1)[0]
+    doc = yaml.safe_load(block)
+    loaded = load_coding_config(write_doc(tmp_path, doc), validate_targets=False, env={})
+    assert loaded.config.review.pool is not None
+    assert loaded.config.review.mode == "risky"
+    assert loaded.config.review.risky_min_risk == "medium"
+    assert loaded.missing_models == ()
