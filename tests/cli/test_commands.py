@@ -197,6 +197,16 @@ class FakeSurfaces:
         self.loaded = loaded
         self.loaded_calls: list[tuple[str | None, Path | None]] = []
         self.repo_map_calls: list[tuple[LoadedCodingConfig, int | None]] = []
+        self.repo_map_stats_calls: list[tuple[LoadedCodingConfig, int | None]] = []
+        self.map_stats: dict[str, int] = {
+            "hits": 3,
+            "misses": 2,
+            "entries": 5,
+            "parsed": 2,
+            "evicted": 1,
+            "reused": 3,
+            "deleted": 0,
+        }
         self.quota_calls: list[tuple[LoadedCodingConfig, str]] = []
         self.host_tool_calls: list[LoadedCodingConfig] = []
         self.map_text = "# repo map\nsrc/app.py [python]"
@@ -224,6 +234,10 @@ class FakeSurfaces:
         self.repo_map_calls.append((loaded, budget))
         return self.map_text
 
+    def repo_map_stats(self, loaded: LoadedCodingConfig, budget: int | None) -> dict[str, int]:
+        self.repo_map_stats_calls.append((loaded, budget))
+        return dict(self.map_stats)
+
     def quota(self, loaded: LoadedCodingConfig, window: str) -> list[dict[str, Any]]:
         self.quota_calls.append((loaded, window))
         # Mirror the real surface's window filter without hiding the plumbing.
@@ -237,6 +251,7 @@ class FakeSurfaces:
         return CliSurfaces(
             load_config=self.load_config,
             repo_map=self.repo_map,
+            repo_map_stats=self.repo_map_stats,
             quota=self.quota,
             host_tools=self.host_tools,
         )
@@ -1642,3 +1657,42 @@ def test_memory_list_and_decisions_are_exposed_by_the_cli(
         ("run-1", "mem-1", True, "yes"),
         ("run-1", "mem-2", False, None),
     ]
+
+
+def test_map_stats_prints_plain_and_json_without_map_content(
+    runner: CliRunner, cli_app: Any, fake_surfaces: FakeSurfaces
+) -> None:
+    plain = runner.invoke(cli_app, ["map", "--stats"])
+    assert plain.exit_code == 0, plain.output
+    assert "hits=3" in plain.output and "misses=2" in plain.output and "evicted=1" in plain.output
+    assert fake_surfaces.repo_map_calls == []
+    assert fake_surfaces.repo_map_stats_calls[-1][1] is None
+
+    machine = runner.invoke(cli_app, ["map", "--stats", "--json", "--budget", "1234"])
+    assert machine.exit_code == 0, machine.output
+    payload = json.loads(machine.output)
+    assert payload["hits"] == 3 and payload["parsed"] == 2 and payload["entries"] == 5
+    assert "repo map" not in machine.output
+    assert fake_surfaces.repo_map_stats_calls[-1][1] == 1234
+    assert fake_surfaces.repo_map_calls == []
+
+
+def test_map_stats_with_real_cache_reports_incremental_counters(tmp_path: Path) -> None:
+    config = _write_config(tmp_path)
+    app = build_app()
+    runner = CliRunner()
+
+    first = runner.invoke(app, ["map", "--stats", "--config", str(config), "--json"])
+    assert first.exit_code == 0, first.output
+    first_stats = json.loads(first.output)
+    assert first_stats["parsed"] == 1
+    assert first_stats["misses"] == 1
+    assert first_stats["entries"] == 1
+
+    second = runner.invoke(app, ["map", "--stats", "--config", str(config), "--json"])
+    assert second.exit_code == 0, second.output
+    second_stats = json.loads(second.output)
+    assert second_stats["parsed"] == 0
+    assert second_stats["hits"] == 1
+    assert second_stats["misses"] == 0
+    assert "initial" not in first.output

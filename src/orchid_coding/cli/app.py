@@ -36,7 +36,7 @@ from ..run.pause import CodingApprovalDecision
 from ..run.session import CodingRunResult
 from ..run.task import CodingTaskSpec
 from ..store.sqlite import OrchidSQLiteCodingStore
-from ..symbols.repo_map import RepoMapBuilder
+from ..symbols import RepoMapBuilder, SymbolCache
 from .progress import (
     DEFAULT_POLL_INTERVAL,
     iter_live_run_events,
@@ -85,6 +85,38 @@ def _default_stream() -> Any:
 
 def _default_env() -> Mapping[str, str]:
     return os.environ
+
+
+def _repo_map_stats(loaded: LoadedCodingConfig, budget: int | None) -> dict[str, int]:
+    config = loaded.config
+    del budget
+
+    async def read() -> dict[str, int]:
+        store = OrchidSQLiteCodingStore(config.store.path)
+        await store.open()
+        try:
+            cache = SymbolCache(
+                store,
+                config.workspace.repository,
+                max_entries=config.cache.max_entries,
+            )
+            builder = RepoMapBuilder(
+                config.workspace.repository,
+                include=config.target.include,
+                exclude=config.target.exclude,
+            )
+            _repo_map, stats = await builder.build_with_cache(
+                cache=cache,
+                max_entries=config.cache.max_entries,
+            )
+            return dict(stats)
+        finally:
+            await store.close()
+
+    try:
+        return asyncio.run(read())
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise CodingConfigError(f"cannot read the repository map stats: {exc}") from exc
 
 
 def _repo_map_text(loaded: LoadedCodingConfig, budget: int | None) -> str:
@@ -166,6 +198,7 @@ class CliSurfaces:
 
     load_config: Callable[[str | None, Path | None], LoadedCodingConfig] = _load_cli_config
     repo_map: Callable[[LoadedCodingConfig, int | None], str] = _repo_map_text
+    repo_map_stats: Callable[[LoadedCodingConfig, int | None], dict[str, int]] | None = None
     quota: Callable[[LoadedCodingConfig, str], list[dict[str, Any]]] = _quota_rows
     host_tools: Callable[[LoadedCodingConfig], list[dict[str, Any]]] = _host_tool_rows
     stream: Callable[[], Any] = _default_stream
@@ -654,18 +687,54 @@ def build_app(
         ctx: typer.Context,
         config: Annotated[str | None, typer.Option("--config", help="Path to the coding/agents YAML.")] = None,
         budget: Annotated[int | None, typer.Option("--budget", help="Token budget for the rendered map.")] = None,
+        stats: Annotated[
+            bool,
+            typer.Option("--stats", help="Print incremental cache stats (no file content)."),
+        ] = False,
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON stats with --stats.")] = False,
         color: OptionalColorOption = None,
     ) -> None:
-        """Print the repository map (signatures only).
+        """Print the repository map (signatures only) or cache stats.
 
         Examples:
           orchid coding map --budget 4000
+          orchid coding map --stats --json
         """
 
-        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only)
-        loaded = _surface(lambda: read_only.load_config(config, None), color_mode=color_mode)
+        color_mode = _resolve_cli_color(
+            _effective_color(color, ctx),
+            read_only,
+            json_output=json_output and stats,
+        )
+        loaded = _surface(
+            lambda: read_only.load_config(config, None),
+            json_output=json_output and stats,
+            color_mode=color_mode,
+        )
         if budget is not None and budget <= 0:
-            _fail("config_invalid", "--budget must be positive", json_output=False, color_mode=color_mode)
+            _fail(
+                "config_invalid",
+                "--budget must be positive",
+                json_output=json_output and stats,
+                color_mode=color_mode,
+            )
+        if stats:
+            stats_fn = read_only.repo_map_stats or _repo_map_stats
+            values = _surface(
+                lambda: stats_fn(loaded, budget),
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+            if json_output:
+                typer.echo(json.dumps(values, sort_keys=True))
+                return
+            keys = ("hits", "misses", "entries", "parsed", "evicted", "reused", "deleted")
+            ordered = {key: values[key] for key in keys if key in values}
+            for key, value in values.items():
+                if key not in ordered:
+                    ordered[key] = value
+            typer.echo(" ".join(f"{key}={value}" for key, value in ordered.items()))
+            return
         rendered = _surface(lambda: read_only.repo_map(loaded, budget), color_mode=color_mode)
         typer.echo(render_repo_map(rendered, mode=color_mode))
 

@@ -105,6 +105,45 @@ class SymbolCache:
     def max_entries(self) -> int:
         return self._max_entries
 
+    def configure_key(
+        self,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> None:
+        """Set canonical builder key metadata; reset bookkeeping only when the key changes."""
+
+        values = (
+            _metadata_text(backend_version, "backend_version"),
+            _metadata_text(scope_hash, "scope_hash"),
+            _metadata_text(target_include_hash, "target_include_hash"),
+            _metadata_text(target_exclude_hash, "target_exclude_hash"),
+        )
+        current = (
+            self._backend_version,
+            self._scope_hash,
+            self._target_include_hash,
+            self._target_exclude_hash,
+        )
+        if values == current:
+            return
+        (
+            self._backend_version,
+            self._scope_hash,
+            self._target_include_hash,
+            self._target_exclude_hash,
+        ) = values
+        self._paths = None
+        self._bookkeeping_loaded = False
+        self.entries = 0
+
+    def configure_max_entries(self, max_entries: int) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+            raise ValueError("max_entries must be a non-negative integer")
+        self._max_entries = max_entries
+
     def _has_key_metadata(self) -> bool:
         return bool(self._backend_version or self._scope_hash or self._target_include_hash or self._target_exclude_hash)
 
