@@ -849,6 +849,17 @@ def _resolve_layer_paths(coding: Mapping[str, Any], *, base_dir: Path, home: Pat
         if isinstance(value, (str, Path)):
             store["path"] = str(_resolve_path(Path(value), base_dir=base_dir, home=home))
         resolved["store"] = store
+    report = resolved.get("report")
+    if isinstance(report, Mapping):
+        report = dict(report)
+        integrity = report.get("integrity")
+        if isinstance(integrity, Mapping):
+            integrity = dict(integrity)
+            value = integrity.get("key_file")
+            if isinstance(value, (str, Path)) and str(value).strip():
+                integrity["key_file"] = str(_resolve_path(Path(value), base_dir=base_dir, home=home))
+            report["integrity"] = integrity
+        resolved["report"] = report
     return resolved
 
 
@@ -860,7 +871,13 @@ def _resolve_effective_paths(config: CodingConfig, *, base_dir: Path, home: Path
         }
     )
     store = config.store.model_copy(update={"path": _resolve_path(config.store.path, base_dir=base_dir, home=home)})
-    return config.model_copy(update={"workspace": workspace, "store": store})
+    report = config.report
+    if report.integrity.key_file is not None:
+        integrity = report.integrity.model_copy(
+            update={"key_file": _resolve_path(report.integrity.key_file, base_dir=base_dir, home=home)}
+        )
+        report = report.model_copy(update={"integrity": integrity})
+    return config.model_copy(update={"workspace": workspace, "store": store, "report": report})
 
 
 def _validate_target_includes(patterns: list[str], repository: Path) -> list[str]:

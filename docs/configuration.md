@@ -113,6 +113,7 @@ in `docs/decisions.md`.
 | `compat` | object | — | `AGENTS.md`/`SKILL.md` loading, byte caps and skill paths. |
 | `memory` | object or null | `null` | Explicit memory promotion policy; disabled unless configured. |
 | `rag` | object | — | Opt-in code RAG symbol chunker settings. |
+| `report` | object | — | Report integrity digest and optional HMAC-SHA256 signing (`integrity.sign`, `key_file`, `key_env`, `key_id`); see `docs/report-integrity.md`. |
 | `cache` | object | — | Bounded symbol-cache retention (`max_entries`). |
 | `mcp_servers` | list | `[]` | Declared local stdio MCP servers for coding runs. |
 
@@ -461,13 +462,30 @@ and metadata-only `stats()`) and batch list/delete/prune helpers. Key metadata, 
 and redaction boundaries are unchanged: no source bodies are stored and `RedactingCodingStore`
 still redacts writes.
 
+## `report.integrity`
+
+Reports always carry a canonical SHA-256 digest (`orchid-coding-report-v1`); signing is opt-in.
+The block is additive and strict; old configs default to unsigned.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `integrity.sign` | bool | `false` | `true` requires a valid key at report build/write and fails closed with `report_signing_key_missing` or `report_signing_key_invalid` before writing. |
+| `integrity.key_file` | path or null | `null` | Key bytes file; relative paths resolve against the file that declared them like other config paths. Wins over `key_env`; a missing/invalid file never falls back to the environment. |
+| `integrity.key_env` | env var name | `ORCHID_CODING_REPORT_SIGNING_KEY` | Identifier matching `[A-Za-z_][A-Za-z0-9_]*`; the value is read at signing time and never logged/stored. |
+| `integrity.key_id` | string or null | `null` | Optional non-blank operator key label; defaults to the key fingerprint `sha256(key)[:16]`. |
+
+Canonicalization (`content_sha256`, `summary_sha256`, `manifest_sha256`), the `<run_id>.sig.json`
+sidecar, verification failure codes, rotation/symmetric limits and `orchid coding verify` examples
+are documented in [`docs/report-integrity.md`](report-integrity.md).
+
 ## Integration surfaces (outside the `coding:` block)
 
 - **HTTP router:** optional FastAPI package extra `orchid-coding[api]`. The entry point
   `orchid_api.routers` exposes `coding = orchid_coding.api:build_router`. `build_router(config,
   get_auth)` returns a router under `/coding`: `POST /coding/runs` (async submit, 202),
   `GET /coding/runs`, `GET /coding/runs/{id}`, `GET /coding/runs/{id}/diff`,
-  `POST /coding/runs/{id}/approve`, `POST /coding/runs/{id}/abort`. Auth is injected; tenant
+  `GET /coding/runs/{id}/report` (`?format=json|md`, redacted summary with integrity or capped
+  Markdown), `POST /coding/runs/{id}/approve`, `POST /coding/runs/{id}/abort`. Auth is injected; tenant
   ownership is durable (`coding_runs.tenant_key`) and cross-tenant/missing runs return 404, approval
   conflicts return 409 and malformed edit decisions return 422. Diff output is capped. `orchid-api`
   discovers and mounts the router with its request-shaped auth adapter; `orchid-coding` never
@@ -514,4 +532,6 @@ still redacts writes.
   `promotion_invalid`; a missing tree-sitter grammar falls back to the text backend (no typed
   refusal), and memory conflicts are `escalate` decisions rather than an error code.
   `mcp_stdio_refused` also maps to exit 3 in the coding facade; `mcp_transport_invalid` lives in
-  `orchid-ai` (mapped as exit 2 on the coding boundary).
+  `orchid-ai` (mapped as exit 2 on the coding boundary). Report verification codes map to
+  `report_signing_key_missing`/`report_signing_key_invalid` (exit 2),
+  `report_integrity_invalid`/`report_signature_invalid` (exit 3) and `report_not_found` (exit 5).

@@ -11,10 +11,38 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from orchid_coding.api import build_router
+from orchid_coding.report import (
+    HMACReportSigner,
+    ReportIntegrityVerifier,
+    RunCounters,
+    RunReport,
+    StaticSigningKeyProvider,
+    compute_report_integrity,
+    render_markdown_with_integrity,
+)
 from orchid_coding.run.pause import CodingApprovalDecision
 from orchid_coding.store import CodingApproval, CodingRun, OrchidSQLiteCodingStore
 
 NOW = "2026-12-14T10:00:00+00:00"
+REPORT_KEY = "api-report-signing-key-0123456789"
+
+
+def _report(run_id: str = "run-1", *, signed: bool = True, key: str = REPORT_KEY) -> RunReport:
+    body = f"# Coding run {run_id}\n\n- Status: completed\n"
+    summary: dict[str, Any] = {"run": {"id": run_id, "status": "completed"}, "counters": RunCounters().as_dict()}
+    signer = HMACReportSigner(StaticSigningKeyProvider(key)) if signed else None
+    integrity = compute_report_integrity(run_id=run_id, markdown_body=body, summary=summary, signer=signer)
+    summary["integrity"] = dict(integrity)
+    return RunReport(
+        run_id=run_id,
+        generated_at=NOW,
+        markdown=render_markdown_with_integrity(body, integrity),
+        summary=summary,
+        counters=RunCounters(),
+        redactions=0,
+        diff_truncated=False,
+        integrity=integrity,
+    )
 
 
 class FakeStore:
@@ -44,6 +72,9 @@ class FakeFacade:
         self.resumed: list[tuple[str, CodingApprovalDecision]] = []
         self.aborted: list[str] = []
         self.diff = "diff --git a/a b/a\n+very long diff\n"
+        self.report_result: Any = _report()
+        self.report_error: Exception | None = None
+        self.report_calls: list[str] = []
 
     async def submit(self, spec, *, tenant_key=None):
         self.submitted.append(spec)
@@ -91,6 +122,12 @@ class FakeFacade:
     async def abort(self, run_id: str):
         self.aborted.append(run_id)
 
+    async def report(self, run_id: str):
+        self.report_calls.append(run_id)
+        if self.report_error is not None:
+            raise self.report_error
+        return self.report_result
+
 
 def _run(run_id: str = "run-1", *, status: str = "running", branch: str | None = "feat/run-1") -> CodingRun:
     return CodingRun(
@@ -119,9 +156,14 @@ def _approval(run_id: str = "run-1", *, decision: str | None = None) -> CodingAp
     )
 
 
-def _client(store, *, tenants: dict[str, str] | None = None, max_diff: int = 10, auth=None):
+def _client(store, *, tenants: dict[str, str] | None = None, max_diff: int = 10, max_report: int = 200_000, auth=None):
     facade = FakeFacade(store)
-    config = SimpleNamespace(facade=facade, max_diff_chars=max_diff, run_tenants=tenants or {})
+    config = SimpleNamespace(
+        facade=facade,
+        max_diff_chars=max_diff,
+        max_report_chars=max_report,
+        run_tenants=tenants or {},
+    )
     app = FastAPI()
     app.include_router(build_router(config, auth or (lambda: SimpleNamespace(tenant_key="t1", user_id="u1"))))
     return TestClient(app), facade
@@ -221,6 +263,87 @@ def test_the_diff_is_capped_text() -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     assert len(response.text) == 5
+
+
+def test_report_route_returns_tenant_scoped_json_and_markdown_with_integrity() -> None:
+    store = FakeStore([_run()], [])
+    client, facade = _client(store, tenants={"run-1": "t1"})
+
+    response = client.get("/coding/runs/run-1/report")
+    markdown = client.get("/coding/runs/run-1/report?format=md")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["run"]["id"] == "run-1"
+    assert payload["integrity"]["version"] == "orchid-coding-report-v1"
+    assert payload["integrity"]["signed"] is True
+    assert payload["integrity"]["signature_algorithm"] == "hmac-sha256"
+    assert REPORT_KEY not in response.text
+    assert facade.report_calls == ["run-1", "run-1"]
+    verified = ReportIntegrityVerifier().verify_summary(
+        payload,
+        key_provider=StaticSigningKeyProvider(REPORT_KEY),
+        signature_sidecar=payload["integrity"],
+    )
+    assert verified.valid is True
+
+    assert markdown.status_code == 200
+    assert markdown.headers["content-type"].startswith("text/markdown")
+    assert "<!-- orchid-coding:integrity:begin -->" in markdown.text
+    assert "<!-- orchid-coding:integrity:end -->" in markdown.text
+    assert REPORT_KEY not in markdown.text
+    verified_md = ReportIntegrityVerifier().verify_markdown(
+        markdown.text,
+        key_provider=StaticSigningKeyProvider(REPORT_KEY),
+        signature_sidecar=payload["integrity"],
+    )
+    assert verified_md.valid is True
+
+
+def test_report_route_enforces_tenant_auth_queued_and_caps_markdown() -> None:
+    store = FakeStore([_run("run-1")], [])
+    client, _ = _client(store, tenants={"run-1": "t1"}, max_report=12)
+    foreign, _ = _client(store, auth=lambda: SimpleNamespace(tenant_key="t2", user_id="u2"))
+    unauthenticated, _ = _client(store, auth=lambda: None)
+
+    capped = client.get("/coding/runs/run-1/report?format=md")
+    assert capped.status_code == 200
+    assert len(capped.text) == 12
+    assert client.get("/coding/runs/missing/report").status_code == 404
+    assert foreign.get("/coding/runs/run-1/report").status_code == 404
+    assert foreign.get("/coding/runs/run-1/report?format=md").status_code == 404
+    assert unauthenticated.get("/coding/runs/run-1/report").status_code == 401
+    assert client.get("/coding/runs/run-1/report?format=pdf").status_code == 422
+
+    client.post("/coding/runs", json={"goal": "queued run", "acceptance": []})
+    queued = client.get("/coding/runs/run-new/report")
+    assert queued.status_code == 404
+
+
+def test_report_route_redacts_defensively_and_maps_key_or_closed_failures_to_503() -> None:
+    from orchid_coding.facade import CodingFacadeError
+
+    secret = "sk-" + "a" * 24
+    store = FakeStore([_run()], [])
+    client, facade = _client(store, tenants={"run-1": "t1"})
+    facade.report_result = SimpleNamespace(
+        summary={"run": {"id": "run-1"}, "detail": f"token {secret}"},
+        markdown=f"# Report\n\nleaked {secret}\n",
+        to_json=lambda: "{}",
+    )
+
+    json_response = client.get("/coding/runs/run-1/report")
+    md_response = client.get("/coding/runs/run-1/report?format=md")
+    assert json_response.status_code == 200
+    assert secret not in json_response.text
+    assert "[REDACTED:" in json_response.text
+    assert md_response.status_code == 200
+    assert secret not in md_response.text
+
+    facade.report_error = CodingFacadeError("facade_closed", "the coding facade is closed")
+    assert client.get("/coding/runs/run-1/report").status_code == 503
+    facade.report_error = CodingFacadeError("report_signing_key_missing", "report signing key is missing")
+    assert client.get("/coding/runs/run-1/report").status_code == 503
 
 
 def test_approve_is_idempotent_and_conflict_is_409() -> None:
@@ -769,6 +892,9 @@ def test_closed_facade_returns_503_on_all_coding_endpoints() -> None:
         async def abort(self, run_id: str):
             raise CodingFacadeError("facade_closed", "the coding facade is closed")
 
+        async def report(self, run_id: str):
+            raise CodingFacadeError("facade_closed", "the coding facade is closed")
+
     store = FakeStore([_run()], [_approval()])
     app = FastAPI()
     app.include_router(
@@ -782,6 +908,7 @@ def test_closed_facade_returns_503_on_all_coding_endpoints() -> None:
     assert client.get("/coding/runs/run-1").status_code == 503
     assert client.get("/coding/runs/run-1/diff").status_code == 503
     assert client.get("/coding/runs/run-1/events").status_code == 503
+    assert client.get("/coding/runs/run-1/report").status_code == 503
     assert client.post("/coding/runs/run-1/approve", json={"decision": "approve"}).status_code == 503
     assert client.post("/coding/runs/run-1/abort").status_code == 503
 

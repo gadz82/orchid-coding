@@ -57,7 +57,14 @@ from .memory.service import MemoryDecisionError, MemoryPromotionService, Promoti
 from .quota.ledger import QuotaLedger, QuotaRoute
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
-from .report import ReportBuilder, RunReport
+from .report import (
+    EnvSigningKeyProvider,
+    FileSigningKeyProvider,
+    ReportBuilder,
+    ReportIntegrityVerifier,
+    RunReport,
+    VerificationResult,
+)
 from .review.pool import ReviewerPool, resolve_reviewer_pool
 from .run.events import (
     RUN_FAILED,
@@ -142,6 +149,11 @@ EXIT_CODES: dict[str, int] = {
     "sandbox_unavailable": 4,
     "run_not_found": 5,
     "approval_not_found": 5,
+    "report_not_found": 5,
+    "report_signing_key_missing": 2,
+    "report_signing_key_invalid": 2,
+    "report_integrity_invalid": 3,
+    "report_signature_invalid": 3,
     "internal_error": 1,
     "run_error": 1,
     "run_execution_error": 1,
@@ -342,6 +354,9 @@ class OrchidCodingAgent:
         decision_models: Mapping[str, Any] | None = None,
         decision_agents_config: Any | None = None,
         reviewer_pool: ReviewerPool | None = None,
+        report_signer: Any | None = None,
+        report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -364,7 +379,14 @@ class OrchidCodingAgent:
         self._ledger: QuotaLedger | None = quota_policy.ledger(self._store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
         self._reports_dir_override = Path(reports_dir).expanduser() if reports_dir is not None else None
-        self._report_builder = ReportBuilder()
+        self._report_signer = report_signer
+        self._report_key_provider = report_key_provider
+        self._report_verifier = report_verifier or ReportIntegrityVerifier()
+        self._report_builder = ReportBuilder(
+            integrity_config=config.report.integrity,
+            signer=report_signer,
+            key_provider=report_key_provider,
+        )
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
@@ -412,6 +434,9 @@ class OrchidCodingAgent:
         memory_evaluator: MemoryPromotionEvaluator | None = None,
         event_notifier: Any | None = None,
         event_recorder: Any | None = None,
+        report_signer: Any | None = None,
+        report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -523,6 +548,9 @@ class OrchidCodingAgent:
             decision_models=decision_models,
             decision_agents_config=agents,
             reviewer_pool=reviewer_pool,
+            report_signer=report_signer,
+            report_key_provider=report_key_provider,
+            report_verifier=report_verifier,
         )
 
     @property
@@ -1289,6 +1317,59 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
 
+    async def verify_report(
+        self,
+        path_or_run_id: str | Path,
+        *,
+        key_provider: Any | None = None,
+        key_file: str | Path | None = None,
+        key_env: str | None = None,
+        key_id: str | None = None,
+        sidecar_path: str | Path | None = None,
+    ) -> VerificationResult:
+        """Verify a written report file, or a run's stored report by run id."""
+
+        await self._ensure_open()
+        candidate = str(path_or_run_id)
+        target = Path(path_or_run_id).expanduser()
+        if not target.exists():
+            if target.suffix or "/" in candidate or "\\" in candidate:
+                raise CodingFacadeError("report_not_found", f"report file {target} was not found")
+            run = await self._store.get_run(candidate)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {candidate!r} was not found")
+            report_path = getattr(run, "report_path", None)
+            if not report_path:
+                raise CodingFacadeError("report_not_found", f"coding run {candidate!r} has no written report")
+            target = Path(report_path).expanduser()
+            if not target.is_file():
+                raise CodingFacadeError("report_not_found", f"report file {target} is missing")
+        provider = key_provider
+        if provider is None:
+            if key_file is not None:
+                provider = FileSigningKeyProvider(key_file)
+            elif key_env is not None:
+                provider = EnvSigningKeyProvider(key_env)
+            elif self._report_key_provider is not None:
+                provider = self._report_key_provider
+            elif getattr(self._report_signer, "key_provider", None) is not None:
+                provider = self._report_signer.key_provider
+            elif self._config.report.integrity.key_file is not None:
+                provider = FileSigningKeyProvider(self._config.report.integrity.key_file)
+            else:
+                provider = EnvSigningKeyProvider(self._config.report.integrity.key_env)
+        try:
+            return self._report_verifier.verify_file(
+                target,
+                key_provider=provider,
+                key_id=key_id,
+                sidecar_path=sidecar_path,
+            )
+        except FileNotFoundError as exc:
+            raise CodingFacadeError("report_not_found", f"report file {target} was not found") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CodingFacadeError("report_integrity_invalid", f"cannot read report file {target}: {exc}") from exc
+
     # ── Session construction ──────────────────────────────────────────────
 
     async def _start_run(
@@ -1408,7 +1489,9 @@ class OrchidCodingAgent:
         try:
             path = await self._report_builder.write(self._store, result.run_id, directory=self._reports_directory())
         except Exception as exc:  # noqa: BLE001 - a report failure must not hide a finished run
-            message = f"report write failed: {type(exc).__name__}: {exc}"
+            code = getattr(exc, "code", None)
+            label = f"{code}: {exc}" if isinstance(code, str) and code else f"{type(exc).__name__}: {exc}"
+            message = f"report write failed: {label}"
             detail = f"{result.detail}; {message}" if result.detail else message
             return replace(result, detail=detail)
         return replace(result, report_path=path)

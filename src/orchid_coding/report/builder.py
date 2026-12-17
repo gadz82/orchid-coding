@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..config.schema import ReportIntegrityConfig
 from ..security.redaction import RedactionPattern, redact_secrets, redaction_markers
 from ..store.base import (
     CodingApproval,
@@ -38,6 +39,11 @@ from ..store.base import (
     HostToolInvocation,
     OrchidCodingStore,
     UsageWindow,
+)
+from .integrity import (
+    HMACReportSigner,
+    compute_report_integrity,
+    render_markdown_with_integrity,
 )
 
 __all__ = [
@@ -139,6 +145,7 @@ class RunReport:
     counters: RunCounters
     redactions: int
     diff_truncated: bool
+    integrity: Mapping[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:
         return json.dumps(self.summary, indent=2, sort_keys=True)
@@ -161,7 +168,7 @@ class _ReportData:
 
 # ORCHID-MEM: 01a26996-0247-7302-b2a1-8e868441de24 — Deterministic audit report, JSON summary, secret redaction and run counters.
 class ReportBuilder:
-    """Read one run and render a deterministic report; no model, no environment."""
+    """Read one run and render a deterministic report; no model, no implicit environment."""
 
     def __init__(
         self,
@@ -169,12 +176,36 @@ class ReportBuilder:
         max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
         clock: Callable[[], datetime] | None = None,
         extra_secret_patterns: Sequence[RedactionPattern] = (),
+        integrity_config: ReportIntegrityConfig | None = None,
+        key_provider: Any | None = None,
+        signer: HMACReportSigner | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         if isinstance(max_diff_chars, bool) or not isinstance(max_diff_chars, int) or max_diff_chars < 1:
             raise ValueError("max_diff_chars must be a positive integer")
         self._max_diff_chars = max_diff_chars
         self._clock = clock or (lambda: datetime.now(UTC))
         self._extra = tuple(extra_secret_patterns)
+        config = integrity_config or ReportIntegrityConfig()
+        self._integrity_config = config
+        if signer is not None:
+            self._signer = signer
+        elif config.sign:
+            from .integrity import FileOrEnvSigningKeyProvider, FileSigningKeyProvider
+
+            if key_provider is not None:
+                provider: Any = key_provider
+            elif config.key_file is not None:
+                provider = FileSigningKeyProvider(config.key_file)
+            else:
+                provider = FileOrEnvSigningKeyProvider(
+                    key_file=None,
+                    key_env=config.key_env,
+                    environ=env,
+                )
+            self._signer = HMACReportSigner(provider, key_id=config.key_id)
+        else:
+            self._signer = None
 
     async def build(self, store: OrchidCodingStore, run_id: str) -> RunReport:
         """Read one run and return its report; a missing run is a typed error."""
@@ -200,7 +231,13 @@ class ReportBuilder:
             memory=memory,
             heartbeat=await store.latest_heartbeat(run_id),
         )
-        return _render(data, generated_at=_now(self._clock), max_diff_chars=self._max_diff_chars, extra=self._extra)
+        return _render(
+            data,
+            generated_at=_now(self._clock),
+            max_diff_chars=self._max_diff_chars,
+            extra=self._extra,
+            signer=self._signer,
+        )
 
     async def write(
         self,
@@ -217,9 +254,28 @@ class ReportBuilder:
         _chmod(target_dir, 0o700)
         path = target_dir / f"{run_id}.md"
         temporary = target_dir / f".{run_id}.md.tmp"
-        temporary.write_text(report.markdown, encoding="utf-8")
-        _chmod(temporary, 0o600)
-        temporary.replace(path)
+        sidecar = target_dir / f"{run_id}.sig.json"
+        sidecar_temp = target_dir / f".{run_id}.sig.json.tmp"
+        signed = report.integrity.get("signed") is True
+        try:
+            temporary.write_text(report.markdown, encoding="utf-8")
+            _chmod(temporary, 0o600)
+            if signed:
+                sidecar_temp.write_text(
+                    json.dumps(dict(report.integrity), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                _chmod(sidecar_temp, 0o600)
+            temporary.replace(path)
+            if signed:
+                sidecar_temp.replace(sidecar)
+            elif sidecar.exists():
+                sidecar.unlink(missing_ok=True)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            sidecar_temp.unlink(missing_ok=True)
+            raise
         await store.update_run(run_id, at=report.generated_at, report_path=str(path))
         return path
 
@@ -230,6 +286,7 @@ def _render(
     generated_at: str,
     max_diff_chars: int,
     extra: Sequence[RedactionPattern],
+    signer: HMACReportSigner | None = None,
 ) -> RunReport:
     redact = _Redactor(extra)
     counters = _counters(data)
@@ -272,7 +329,15 @@ def _render(
         lines.append(f"{redactions} redaction operation(s) were applied before rendering.")
     else:
         lines.append("No secret material was detected.")
-    markdown = "\n".join(lines).rstrip() + "\n"
+    markdown_body = "\n".join(lines).rstrip() + "\n"
+    integrity = compute_report_integrity(
+        run_id=data.run.id,
+        markdown_body=markdown_body,
+        summary=summary,
+        signer=signer,
+    )
+    summary["integrity"] = dict(integrity)
+    markdown = render_markdown_with_integrity(markdown_body, integrity)
     return RunReport(
         run_id=data.run.id,
         generated_at=generated_at,
@@ -281,6 +346,7 @@ def _render(
         counters=counters,
         redactions=redactions,
         diff_truncated=truncated,
+        integrity=integrity,
     )
 
 
