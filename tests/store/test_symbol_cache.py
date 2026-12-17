@@ -512,3 +512,83 @@ async def test_put_symbol_cache_validates_metadata_types(store: OrchidSQLiteCodi
         object.__setattr__(entry, field_name, 123)
         with pytest.raises(ValueError, match=field_name):
             await store.put_symbol_cache(entry)
+
+
+async def test_symbol_cache_bounded_eviction_is_repo_wide_across_scopes_and_instances(tmp_path: Path) -> None:
+    from orchid_coding.symbols.cache import SymbolCache
+    from orchid_coding.symbols.repo_map import FileEntry
+
+    inner = OrchidSQLiteCodingStore(tmp_path / "bounded.db")
+    await inner.open()
+    try:
+        root = tmp_path / "repo"
+        root.mkdir()
+        repo = str(root.resolve())
+
+        def entry(path: str) -> FileEntry:
+            return FileEntry(path=path, module_doc="", imports=(), symbols=(), resolved_by="python")
+
+        scope_b = SymbolCache(inner, root, scope_hash="scope-b", max_entries=2)
+        await scope_b.put("src/b1.py", "1" * 64, entry("src/b1.py"))
+        await scope_b.put("src/b2.py", "2" * 64, entry("src/b2.py"))
+        assert len(await inner.list_symbol_cache(repo)) == 2
+
+        scope_a = SymbolCache(inner, root, scope_hash="scope-a", max_entries=2)
+        await scope_a.put("src/a.py", "3" * 64, entry("src/a.py"))
+        rows = await inner.list_symbol_cache(repo)
+        assert len(rows) == 2
+        assert scope_a.entries == 2
+        assert {row.path for row in rows} == {"src/b2.py", "src/a.py"}
+
+        # Two independent cache instances sharing the store and bound.
+        other = tmp_path / "repo2"
+        other.mkdir()
+        other_repo = str(other.resolve())
+        first = SymbolCache(inner, other, max_entries=1)
+        second = SymbolCache(inner, other, max_entries=1)
+        await first.put("src/x.py", "4" * 64, entry("src/x.py"))
+        await second.put("src/y.py", "5" * 64, entry("src/y.py"))
+        rows2 = await inner.list_symbol_cache(other_repo)
+        assert len(rows2) == 1
+        assert rows2[0].path == "src/y.py"
+        assert second.entries == 1
+    finally:
+        await inner.close()
+
+
+async def test_symbol_cache_first_put_uses_lightweight_path_query_without_symbol_payloads(tmp_path: Path) -> None:
+    from orchid_coding.symbols.cache import SymbolCache
+    from orchid_coding.symbols.repo_map import FileEntry
+
+    class NoSymbolPayloadListStore:
+        def __init__(self, inner: OrchidSQLiteCodingStore) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def list_symbol_cache(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("first put must not read symbol payload rows")
+
+    inner = OrchidSQLiteCodingStore(tmp_path / "light.db")
+    await inner.open()
+    try:
+        root = tmp_path / "repo"
+        root.mkdir()
+        await inner.put_symbol_cache(
+            _entry_with(
+                repo_root=str(root.resolve()),
+                path="src/existing.py",
+                sha256="1" * 64,
+            )
+        )
+        proxy = NoSymbolPayloadListStore(inner)
+        cache = SymbolCache(proxy, root, max_entries=10)  # type: ignore[arg-type]
+        entry = FileEntry(path="src/new.py", module_doc="", imports=(), symbols=(), resolved_by="python")
+        await cache.put("src/new.py", "2" * 64, entry)
+
+        assert cache.parsed == 1
+        assert cache.entries == 2
+        assert len(await inner.list_symbol_cache(str(root.resolve()))) == 2
+    finally:
+        await inner.close()

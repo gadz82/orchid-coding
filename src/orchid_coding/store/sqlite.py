@@ -1206,6 +1206,13 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         )
         return [_symbol_cache_from_row(row) for row in rows]
 
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        rows = await self._fetchall(
+            "SELECT path FROM coding_symbol_cache WHERE repo_root = ? ORDER BY path ASC, sha256 ASC",
+            (repo_root,),
+        )
+        return [str(row["path"]) for row in rows]
+
     async def delete_symbol_cache(
         self,
         repo_root: str,

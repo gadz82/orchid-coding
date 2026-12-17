@@ -267,6 +267,9 @@ class RedactingCodingStore(OrchidCodingStore):
             backend_version=backend_version,
         )
 
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        return await self._inner.list_symbol_cache_paths(repo_root)
+
     async def delete_symbol_cache(
         self,
         repo_root: str,

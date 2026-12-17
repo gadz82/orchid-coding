@@ -520,6 +520,10 @@ class OrchidCodingStore(ABC):
         """List cached symbol entries for one repository, optionally filtered."""
 
     @abstractmethod
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        """List cached path keys for one repository without loading symbol payloads."""
+
+    @abstractmethod
     async def delete_symbol_cache(
         self,
         repo_root: str,

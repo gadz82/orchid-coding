@@ -75,6 +75,7 @@ class SymbolCache:
         self.parsed = 0
         self.entries = 0
         self._paths: set[str] | None = None
+        self._bookkeeping_loaded = False
 
     @property
     def repo_root(self) -> str:
@@ -118,36 +119,58 @@ class SymbolCache:
             "parsed": self.parsed,
         }
 
-    async def _refresh_entries(self) -> None:
+    async def _repo_stats_entries(self) -> int | None:
         stats_method = getattr(self._store, "symbol_cache_stats", None)
         if not callable(stats_method):
-            return
+            return None
         try:
             stats = await stats_method(self._repo_root)
         except (AttributeError, NotImplementedError, TypeError):
-            return
+            return None
         if isinstance(stats, dict):
-            self.entries = int(stats.get("entries", self.entries))
+            value = stats.get("entries")
+            if isinstance(value, int):
+                return value
+        return None
 
-    async def _load_paths(self) -> bool:
-        """Load this cache's scoped paths once so puts stay O(1) until eviction."""
+    async def _refresh_entries(self) -> None:
+        entries = await self._repo_stats_entries()
+        if entries is not None:
+            self.entries = entries
 
+    async def _load_repo_state(self) -> bool:
+        """Load repo-wide path keys/count without reading symbol payloads."""
+
+        paths_method = getattr(self._store, "list_symbol_cache_paths", None)
+        if callable(paths_method):
+            try:
+                paths = await paths_method(self._repo_root)
+            except (AttributeError, NotImplementedError, TypeError):
+                paths = None
+            if isinstance(paths, list):
+                self._paths = {path for path in paths if isinstance(path, str)}
+                self._bookkeeping_loaded = True
+                entries = await self._repo_stats_entries()
+                self.entries = entries if entries is not None else len(self._paths)
+                return True
+        # Legacy fake-store fallback: scoped batch list when the lightweight
+        # path query is unavailable.
         list_method = getattr(self._store, "list_symbol_cache", None)
-        if not callable(list_method):
-            return False
-        try:
-            rows = await list_method(
-                self._repo_root,
-                scope_hash=self._scope_hash,
-                backend_version=self._backend_version,
-            )
-        except (AttributeError, NotImplementedError, TypeError):
-            return False
-        if not isinstance(rows, list):
-            return False
-        self._paths = {row.path for row in rows if isinstance(getattr(row, "path", None), str)}
-        self.entries = len(self._paths)
-        return True
+        if callable(list_method):
+            try:
+                rows = await list_method(
+                    self._repo_root,
+                    scope_hash=self._scope_hash,
+                    backend_version=self._backend_version,
+                )
+            except (AttributeError, NotImplementedError, TypeError):
+                rows = None
+            if isinstance(rows, list):
+                self._paths = {row.path for row in rows if isinstance(getattr(row, "path", None), str)}
+                self.entries = len(self._paths)
+                self._bookkeeping_loaded = True
+                return True
+        return False
 
     async def get(self, path: str, sha256: str) -> FileEntry | None:
         try:
@@ -211,20 +234,32 @@ class SymbolCache:
             )
         )
         self.parsed += 1
-        if self._paths is None:
-            await self._load_paths()
+        if not self._bookkeeping_loaded:
+            await self._load_repo_state()
+        new_path = self._paths is None or path not in self._paths
         if self._paths is not None:
-            self._paths.add(path)
-            self.entries = len(self._paths)
+            if new_path:
+                self._paths.add(path)
+                self.entries += 1
+            else:
+                self.entries = max(self.entries, len(self._paths))
         else:
             self.entries += 1
-        if self._max_entries > 0 and self.entries > self._max_entries:
-            prune_method = getattr(self._store, "prune_symbol_cache", None)
-            if callable(prune_method):
-                removed = await prune_method(self._repo_root, self._max_entries)
-                self.evicted += max(0, int(removed))
-                if not await self._load_paths():
-                    await self._refresh_entries()
+        if self._max_entries > 0 and (
+            self.entries > self._max_entries or (new_path and self.entries >= self._max_entries)
+        ):
+            store_entries = await self._repo_stats_entries()
+            if store_entries is not None:
+                self.entries = store_entries
+            if self.entries > self._max_entries:
+                prune_method = getattr(self._store, "prune_symbol_cache", None)
+                if callable(prune_method):
+                    removed = await prune_method(self._repo_root, self._max_entries)
+                    self.evicted += max(0, int(removed))
+                    self._paths = None
+                    self._bookkeeping_loaded = False
+                    if not await self._load_repo_state():
+                        await self._refresh_entries()
 
     async def list_entries(
         self,
@@ -256,7 +291,8 @@ class SymbolCache:
             backend_version=self._backend_version,
         )
         self._paths = None
-        if not await self._load_paths():
+        self._bookkeeping_loaded = False
+        if not await self._load_repo_state():
             await self._refresh_entries()
         return int(removed)
 
@@ -272,6 +308,7 @@ class SymbolCache:
         removed = int(await prune_method(self._repo_root, bound))
         self.evicted += max(0, removed)
         self._paths = None
-        if not await self._load_paths():
+        self._bookkeeping_loaded = False
+        if not await self._load_repo_state():
             await self._refresh_entries()
         return removed
