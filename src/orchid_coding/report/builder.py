@@ -350,18 +350,43 @@ def _markdown(
     if not review_rows:
         lines.append("(no reviews recorded)")
     else:
-        lines.extend(
-            [
-                "| Task | Attempt | Model | Decision | Retry | Rationale |",
-                "|---|---:|---|---|---:|---|",
-            ]
+        has_pool_fields = any(
+            any(key in record for key in ("risk", "reviewer_agent", "fallback", "risk_source"))
+            for _, record in review_rows
         )
-        for task, record in review_rows:
-            lines.append(
-                f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
-                f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
-                f"{_cell(redact(str(record.get('rationale', ''))))} |"
+        if has_pool_fields:
+            lines.extend(
+                [
+                    "| Task | Attempt | Model | Agent | Risk | Risk source | Fallback | Decision | Retry | Rationale |",
+                    "|---|---:|---|---|---|---|---|---|---:|---|",
+                ]
             )
+        else:
+            lines.extend(
+                [
+                    "| Task | Attempt | Model | Decision | Retry | Rationale |",
+                    "|---|---:|---|---|---:|---|",
+                ]
+            )
+        for task, record in review_rows:
+            if has_pool_fields:
+                fallback_value = record.get("fallback")
+                fallback_text = "yes" if fallback_value is True else ("no" if "fallback" in record else "-")
+                lines.append(
+                    f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                    f"{_cell(redact(str(record.get('reviewer_agent', '-'))))} | "
+                    f"{_cell(redact(str(record.get('risk', '-'))))} | "
+                    f"{_cell(redact(str(record.get('risk_source', '-'))))} | "
+                    f"{fallback_text} | "
+                    f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                    f"{_cell(redact(str(record.get('rationale', ''))))} |"
+                )
+            else:
+                lines.append(
+                    f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                    f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                    f"{_cell(redact(str(record.get('rationale', ''))))} |"
+                )
 
     council_rows = _council_rows(data.tasks)
     lines.extend(["", "## Council", ""])
@@ -645,17 +670,7 @@ def _summary(
         },
         "tasks": [_task_summary(task, redact) for task in data.tasks],
         "memory": [_memory_summary(item, redact) for item in data.memory],
-        "reviews": [
-            {
-                "task_id": task.id,
-                "attempt": record.get("attempt"),
-                "model": redact(str(record.get("model", ""))),
-                "decision": redact(str(record.get("decision", ""))),
-                "rationale": redact(str(record.get("rationale", ""))),
-                "retry_count": record.get("retry_count", 0),
-            }
-            for task, record in _review_rows(data.tasks)
-        ],
+        "reviews": [_review_summary(task, record, redact) for task, record in _review_rows(data.tasks)],
         "council": [_council_summary(task, record, redact) for task, record in _council_rows(data.tasks)],
         "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
         "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
@@ -693,6 +708,31 @@ def _review_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[
             if isinstance(record, Mapping):
                 rows.append((task, record))
     return rows
+
+
+def _review_summary(
+    task: CodingTask,
+    record: Mapping[str, Any],
+    redact: _Redactor,
+) -> dict[str, Any]:
+    summary = {
+        "task_id": task.id,
+        "attempt": record.get("attempt"),
+        "model": redact(str(record.get("model", ""))),
+        "decision": redact(str(record.get("decision", ""))),
+        "rationale": redact(str(record.get("rationale", ""))),
+        "retry_count": record.get("retry_count", 0),
+    }
+    if any(key in record for key in ("risk", "reviewer_agent", "fallback", "risk_source")):
+        summary["reviewer_agent"] = (
+            redact(str(record.get("reviewer_agent"))) if record.get("reviewer_agent") is not None else None
+        )
+        summary["risk"] = redact(str(record.get("risk"))) if record.get("risk") is not None else None
+        summary["risk_source"] = (
+            redact(str(record.get("risk_source"))) if record.get("risk_source") is not None else None
+        )
+        summary["fallback"] = bool(record.get("fallback", False))
+    return summary
 
 
 def _council_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[str, Any]]]:

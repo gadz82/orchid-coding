@@ -247,6 +247,15 @@ def load_coding_config(
     if "decisions" in merged_document or "decision_models" in merged_document:
         _validate_decisions_block(merged_document)
 
+    if config.enabled:
+        _validate_enabled_review(
+            config,
+            merged_document,
+            layer_documents=documents,
+            env=env,
+            quota_configured="quota" in merged_coding,
+        )
+
     base_dir = source_path.parent if source_path is not None else search_root
     config = _resolve_effective_paths(config, base_dir=base_dir, home=home_path)
     if repository is not None:
@@ -380,6 +389,120 @@ def _validate_enabled_council(
         compile_council_pipeline(merged_document, council, roles, pipelines=agents_config.pipelines)
     except CouncilError as exc:
         raise CodingConfigError(str(exc), code=exc.code) from exc
+
+
+def _validate_enabled_review(
+    config: CodingConfig,
+    merged_document: dict[str, Any],
+    *,
+    layer_documents: Iterable[tuple[Path, Mapping[str, Any]]],
+    env: Mapping[str, str] | None,
+    quota_configured: bool,
+) -> None:
+    """Validate reviewer-pool agents/models/quota/independence and single reviewer council independence."""
+
+    if config.review.pool is None and not (config.council is not None and config.council.enabled):
+        return
+    from orchid_ai.config import OrchidAgentsConfig
+
+    from ..agents.roles import ReviewerIndependenceError, RoleError, assert_reviewer_independence, resolve_roles
+    from ..review.pool import resolve_reviewer_pool
+
+    environments = os.environ if env is None else env
+    layers = tuple(layer_documents)
+    env_model = _model_name(environments.get(_ENV_MODEL))
+    pool = config.review.pool
+    if pool is not None:
+        agents_section = merged_document.get("agents")
+        if not isinstance(agents_section, Mapping):
+            raise CodingConfigError(
+                "coding.review.pool requires an agents: section declaring every pool reviewer agent",
+                code="config_invalid",
+            )
+        names = list(
+            dict.fromkeys(
+                [
+                    *[tier.primary for tier in (pool.low, pool.medium, pool.high)],
+                    *[tier.fallback for tier in (pool.low, pool.medium, pool.high) if tier.fallback is not None],
+                ]
+            )
+        )
+        defaults = merged_document.get("defaults")
+        for agent_name in names:
+            if agent_name not in agents_section:
+                raise CodingConfigError(
+                    f"coding.review.pool references unknown agent {agent_name!r} in agents:",
+                    code="config_invalid",
+                )
+            entry = agents_section.get(agent_name)
+            if not isinstance(entry, Mapping):
+                raise CodingConfigError(
+                    f"agents.{agent_name} must be a mapping of agent configuration keys",
+                    code="config_invalid",
+                )
+            prompt = entry.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise CodingConfigError(
+                    f"coding.review.pool agent {agent_name!r} has no prompt",
+                    code="config_invalid",
+                )
+            model, _source = _resolve_model_from_layers(
+                agent_name,
+                role="reviewer",
+                layers=layers,
+                label=f"coding.review.pool agent {agent_name!r}",
+            )
+            if model is None:
+                model = env_model
+            if model is None:
+                raise CodingConfigError(
+                    f"coding.review.pool agent {agent_name!r} has no explicit model; "
+                    f"set agents.{agent_name}.llm.model or {_ENV_MODEL}",
+                    code="model_not_configured",
+                )
+            _inject_model(merged_document, agent_name, model, defaults=defaults)
+    try:
+        agents_config = OrchidAgentsConfig.model_validate(dict(merged_document))
+    except ValidationError as exc:
+        raise CodingConfigError(
+            f"invalid review configuration: {_format_validation_error(exc)}",
+            code="config_invalid",
+        ) from exc
+    except OrchidConfigError as exc:
+        raise CodingConfigError(f"invalid review configuration: {exc}", code="config_invalid") from exc
+    try:
+        roles = resolve_roles(config, agents_config.agents)
+    except RoleError as exc:
+        raise CodingConfigError(str(exc), code=exc.code) from exc
+    council_roles = None
+    if config.council is not None and config.council.enabled:
+        from ..council.agents import CouncilError, resolve_council_roles
+
+        quota_models = config.quota.models if quota_configured and config.quota.models else None
+        try:
+            council_roles = resolve_council_roles(config.council, agents_config.agents, quota_models=quota_models)
+        except CouncilError as exc:
+            raise CodingConfigError(str(exc), code=exc.code) from exc
+    if pool is None:
+        if roles.reviewer is not None and council_roles is not None:
+            try:
+                assert_reviewer_independence(roles.reviewer, roles.implementer, council_roles=council_roles)
+            except ReviewerIndependenceError as exc:
+                raise CodingConfigError(str(exc), code=exc.code) from exc
+        return
+    quota_models = config.quota.models if quota_configured and config.quota.models else None
+    try:
+        resolve_reviewer_pool(
+            config.review,
+            agents_config.agents,
+            quota_models=quota_models,
+            implementer=roles.implementer,
+            council_roles=council_roles,
+        )
+    except ReviewerIndependenceError as exc:
+        raise CodingConfigError(str(exc), code=exc.code) from exc
+    except RoleError as exc:
+        raise CodingConfigError(str(exc), code="config_invalid") from exc
 
 
 def _validate_decisions_block(document: Mapping[str, Any]) -> None:
