@@ -157,8 +157,13 @@ When `coding.council.enabled` is true, the orchestrator evaluates `council_invoc
 P-134 decision runner) before the implementer call on each task attempt using the configured
 `invocation` mode. `always` and obvious `risky` tasks short-circuit without a decision-model call;
 `decision` (or inconclusive `risky`) consults the bound decision model only when configured and
-falls back to normal single-implementer execution on errors/low confidence. Disabled or
-not-selected council adds zero proposer/judge calls and leaves the normal implementer path intact.
+falls back to normal single-implementer execution on errors/low confidence. A call made to the
+invocation decision model is counted against the task call ceiling (`max_llm_calls_per_task`),
+tokens/task token ceiling, and quota ledger (role `council_invocation`), with a timeout bounded by
+the council timeout and remaining task deadline; the task call ceiling is checked before the call
+so exhaustion pauses safely. Disabled or not-selected council adds zero proposer/judge calls and
+leaves the normal implementer path intact. Invocation usage is reported under
+`council.invocation.usage` and merged into cumulative `council.usage`.
 
 When selected, the orchestrator compiles/caches the named council pipeline once per facade/config
 and runs it through the public `OrchidPipelineRunner` with the P-135 ContextVar runtime and
@@ -176,20 +181,27 @@ entries. The production `CouncilRuntime`:
   `council_judge`, `council_selection` and `council_fallback` decision rows (secrets redacted,
   outcome JSON bounded);
 - parses only the judge-selected `proposal_<i>` through the strict implementer parser
-  (`parse_implementer_result` rejects empty/malformed/context_write proposals). Memory proposals
-  and context writes are never applied from council proposals; losing proposals are never parsed,
-  applied or written. Selected edits flow through the existing edit-ceiling, applier, review and
-  verification path exactly like normal implementer edits (the payload council section records
-  the selected outcome).
+  (`parse_implementer_result` rejects empty/malformed proposals, and any `context_write` or
+  `memory_proposals` in a council proposal rejects the selection). Memory proposals and context
+  writes are never applied from council proposals; losing proposals are never parsed, applied or
+  written. Selected edits flow through the existing edit-ceiling, applier, review and verification
+  path exactly like normal implementer edits (the payload council section records the selected
+  outcome). The judge audit/payload reflects the framework decision job's effective label
+  (`no_valid` on low confidence, refusal or fallback) and fallback rationale, not a rejected raw
+  proposal label.
 
 Any `no_valid`, judge/timeout/provider failure, missing proposal, invalid selected proposal or
 pipeline failure follows `on_failure`: `single_implementer` runs the normal implementer call for
 that attempt with a bounded fallback note and no partial council writes; `pause` creates the
 existing safe approval request (kind `command`, summary/detail bounded, no proposed edits) and
-records the fallback event/decision. Task outcome payloads gain an additive compact `council`
-section (`enabled`, `selected`, `outcome`, invocation metadata, proposer agent/model/usage,
-judge agent/model/label/confidence/rationale clipped, usage counts, fallbacks, failures) which the
-report renders in a `## Council` section and summary JSON `council` list with redaction/clipping.
+records the fallback event/decision. Concurrent proposer failures preserve budget/pause reasons
+with priority so a ceiling/quota stop cannot be masked by a simultaneous model error. Task
+outcome payloads gain an additive compact `council` section (`enabled`, `selected`, `outcome`,
+invocation metadata/usage, cumulative proposer agent/model/usage, effective judge
+agent/model/label/confidence/rationale clipped, cumulative usage counts, fallbacks, cumulative
+failures across attempts) which the report renders in a `## Council` section and summary JSON
+`council` list with redaction/clipping; prior failures and runtime usage are retained when a
+later attempt is not selected.
 
 ## Limits and fallback invariants
 

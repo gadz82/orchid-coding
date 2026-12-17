@@ -162,6 +162,10 @@ class CouncilPipelineResult:
     rationale: str | None
     proposal_index: int | None
     proposal_text: str | None
+    fallback_reason: str | None = None
+
+
+_PAUSE_REASONS: frozenset[str] = frozenset({"call_ceiling", "token_ceiling", "quota_exhausted", "pause_required"})
 
 
 def _pipeline_job_output(result: Any, job_id: str) -> Mapping[str, Any]:
@@ -422,7 +426,7 @@ class CouncilRuntime:
             base.system.content
             + "\n\n## Council proposal contract\n"
             + f"You are council proposer {role.agent!r}. Return only the JSON schema object above. "
-            + "Emit edits only; memory_proposals and context_write are ignored for council proposals. "
+            + "Emit edits only; memory_proposals and context_write are rejected for council proposals. "
             + "Another judge selects at most one proposal; do not assume selection."
         )
         messages = [type(base.system)(content=system), base.human]
@@ -499,11 +503,13 @@ class CouncilRuntime:
             if isinstance(last_error, CouncilExecutionError):
                 raise last_error from exc
             if isinstance(exc, TimeoutError):
-                self._last_error = CouncilExecutionError("timeout", f"council pipeline timed out after {timeout}s")
+                self._set_last_error(CouncilExecutionError("timeout", f"council pipeline timed out after {timeout}s"))
                 raise self._last_error from exc
-            self._last_error = CouncilExecutionError(
-                "pipeline_failed",
-                f"council pipeline failed: {type(exc).__name__}: {_clip(str(exc), 180)}",
+            self._set_last_error(
+                CouncilExecutionError(
+                    "pipeline_failed",
+                    f"council pipeline failed: {type(exc).__name__}: {_clip(str(exc), 180)}",
+                )
             )
             raise self._last_error from exc
         if isinstance(self._last_error, CouncilBudgetError) and self._last_error.reason in {
@@ -525,20 +531,43 @@ class CouncilRuntime:
         judge_stats = self.judge_stats or {}
         if not isinstance(label, str) or label not in compiled.labels:
             raise CouncilExecutionError("invalid_judge_output", "council judge returned no usable label")
-        confidence = judge_output.get("confidence") if isinstance(judge_output, Mapping) else None
-        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
-            raw_confidence = judge_stats.get("confidence")
-            confidence = raw_confidence if not isinstance(raw_confidence, bool) else None
-        rationale = judge_stats.get("rationale") or (
-            judge_output.get("rationale") if isinstance(judge_output, Mapping) else None
+        output_confidence = judge_output.get("confidence") if isinstance(judge_output, Mapping) else None
+        if isinstance(output_confidence, bool) or not isinstance(output_confidence, (int, float)):
+            output_confidence = None
+        output_rationale = judge_output.get("rationale") if isinstance(judge_output, Mapping) else None
+        raw_label = judge_stats.get("label")
+        raw_confidence = judge_stats.get("confidence")
+        if isinstance(raw_confidence, bool) or not isinstance(raw_confidence, (int, float)):
+            raw_confidence = None
+        raw_rationale = judge_stats.get("rationale")
+        if label == raw_label:
+            confidence = raw_confidence if raw_confidence is not None else output_confidence
+            rationale = raw_rationale or output_rationale
+        else:
+            confidence = output_confidence
+            rationale = (
+                output_rationale if isinstance(output_rationale, str) and output_rationale.strip() else raw_rationale
+            )
+        effective_confidence = float(confidence) if isinstance(confidence, (int, float)) else None
+        effective_rationale = str(rationale) if rationale else None
+        self._sync_judge_stats(
+            label=label,
+            confidence=effective_confidence,
+            rationale=effective_rationale,
         )
+        fallback_reason: str | None = None
         if label == "no_valid":
+            if effective_rationale and effective_rationale.startswith("fallback after "):
+                reason_text = effective_rationale.removeprefix("fallback after ").strip()
+                if reason_text:
+                    fallback_reason = reason_text
             return CouncilPipelineResult(
                 label=label,
-                confidence=float(confidence) if isinstance(confidence, (int, float)) else None,
-                rationale=str(rationale) if rationale else None,
+                confidence=effective_confidence,
+                rationale=effective_rationale,
                 proposal_index=None,
                 proposal_text=None,
+                fallback_reason=fallback_reason,
             )
         if not label.startswith("proposal_"):
             raise CouncilExecutionError("invalid_judge_output", f"unexpected judge label {label!r}")
@@ -551,11 +580,32 @@ class CouncilRuntime:
             raise CouncilExecutionError("missing_proposal", f"judge selected missing proposal {label}")
         return CouncilPipelineResult(
             label=label,
-            confidence=float(confidence) if isinstance(confidence, (int, float)) else None,
-            rationale=str(rationale) if rationale else None,
+            confidence=effective_confidence,
+            rationale=effective_rationale,
             proposal_index=index,
             proposal_text=proposal_text,
         )
+
+    def _sync_judge_stats(
+        self,
+        *,
+        label: str,
+        confidence: float | None,
+        rationale: str | None,
+    ) -> None:
+        role = self._roles.judge
+        stats = dict(self._judge_stats or {})
+        stats.setdefault("agent", role.agent)
+        stats.setdefault("model", role.model)
+        stats.setdefault("usage", {})
+        stats.setdefault("latency_ms", 0.0)
+        stats["label"] = label
+        stats["confidence"] = confidence if confidence is not None else stats.get("confidence")
+        if rationale is not None:
+            stats["rationale"] = _clip(rationale, 300)
+        else:
+            stats.setdefault("rationale", "")
+        self._judge_stats = stats
 
     # ── Judge ───────────────────────────────────────────────────────────
 
@@ -622,9 +672,11 @@ class CouncilRuntime:
         try:
             label, confidence, rationale = _parse_judge_response(call.text, request.labels)
         except (ValueError, TypeError) as exc:
-            self._last_error = CouncilExecutionError(
-                "invalid_response",
-                f"council judge returned an invalid response: {_clip(str(exc), 160)}",
+            self._set_last_error(
+                CouncilExecutionError(
+                    "invalid_response",
+                    f"council judge returned an invalid response: {_clip(str(exc), 160)}",
+                )
             )
             await self.record_decision(
                 "council_judge",
@@ -706,6 +758,19 @@ class CouncilRuntime:
 
     # ── Budget/invocation ───────────────────────────────────────────────
 
+    def _set_last_error(self, error: CouncilExecutionError) -> None:
+        current = self._last_error
+        if current is not None:
+            current_pause = current.reason in _PAUSE_REASONS
+            new_pause = error.reason in _PAUSE_REASONS
+            if current_pause and not new_pause:
+                return
+            if current_pause and new_pause:
+                if current.reason == "pause_required" and error.reason != "pause_required":
+                    self._last_error = error
+                return
+        self._last_error = error
+
     def _precheck(self) -> None:
         error: CouncilBudgetError | None = None
         if self._council_calls >= self._budget.max_calls:
@@ -721,8 +786,8 @@ class CouncilRuntime:
         elif self._counter.remaining <= 0:
             error = CouncilBudgetError("call_ceiling", "per-task call ceiling reached")
         if error is not None:
-            self._last_error = error
-            raise error
+            self._set_last_error(error)
+            raise self._last_error
 
     def _model_for(self, model_id: str) -> Any:
         model = self._models.get(("raw", model_id))
@@ -781,23 +846,28 @@ class CouncilRuntime:
             else:
                 response = await pending
         except TimeoutError as exc:
-            self._last_error = CouncilBudgetError("timeout", f"council {role_label} call timed out after {timeout}s")
-            raise self._last_error from exc
+            error = CouncilBudgetError("timeout", f"council {role_label} call timed out after {timeout}s")
+            self._set_last_error(error)
+            raise error from exc
         except CallCeilingReached as exc:
-            self._last_error = CouncilBudgetError("call_ceiling", str(exc))
-            raise self._last_error from exc
+            error = CouncilBudgetError("call_ceiling", str(exc))
+            self._set_last_error(error)
+            raise error from exc
         except QuotaExhausted as exc:
-            self._last_error = CouncilBudgetError("quota_exhausted", str(exc))
-            raise self._last_error from exc
+            error = CouncilBudgetError("quota_exhausted", str(exc))
+            self._set_last_error(error)
+            raise error from exc
         except PauseRequested as exc:
-            self._last_error = CouncilBudgetError(getattr(exc, "code", None) or "paused", str(exc))
-            raise self._last_error from exc
+            error = CouncilBudgetError(getattr(exc, "code", None) or "paused", str(exc))
+            self._set_last_error(error)
+            raise error from exc
         except Exception as exc:
-            self._last_error = CouncilExecutionError(
+            error = CouncilExecutionError(
                 "model_error",
                 f"{role_label} model call failed: {type(exc).__name__}: {_clip(str(exc), 200)}",
             )
-            raise self._last_error from exc
+            self._set_last_error(error)
+            raise error from exc
         latency = (time.perf_counter() - started) * 1000.0
         usage = extract_usage(response, messages)
         usage_map = {
@@ -809,9 +879,10 @@ class CouncilRuntime:
         self._completion_tokens += usage.completion_tokens
         self._tokens_used += usage.prompt_tokens + usage.completion_tokens
         if self._tokens_used > self._budget.max_tokens_per_task:
-            self._last_error = CouncilBudgetError(
+            error = CouncilBudgetError(
                 "token_ceiling",
                 f"council token ceiling exceeded: {self._tokens_used}/{self._budget.max_tokens_per_task}",
             )
-            raise self._last_error
+            self._set_last_error(error)
+            raise error
         return _CallResult(text=_message_text(response), usage=usage_map, latency_ms=latency)

@@ -43,6 +43,7 @@ from tests.run.test_orchestrator import (
     FakeSandbox,
     FakeStore,
     _context,
+    _fail,
     _implementer_json,
     _ok,
     _real_assembler,
@@ -158,10 +159,16 @@ class RecordingDecisionModel:
         value: bool = True,
         confidence: float = 0.9,
         error: Exception | None = None,
+        provider: str = "fake",
+        model: str = "fake-model",
+        usage: Mapping[str, int] | None = None,
     ) -> None:
         self.value = value
         self.confidence = confidence
         self.error = error
+        self.provider = provider
+        self.model = model
+        self.usage = dict(usage) if usage is not None else {"llm_calls": 1}
         self.calls: list[Any] = []
 
     async def decide(self, state: Any, questions: Any, *, timeout: float | None = None) -> OrchidDecisionResult:
@@ -178,10 +185,10 @@ class RecordingDecisionModel:
                     confidence=self.confidence,
                 )
             },
-            provider="fake",
-            model="fake-model",
+            provider=self.provider,
+            model=self.model,
             latency_ms=1.0,
-            usage={"llm_calls": 1},
+            usage=dict(self.usage),
         )
 
 
@@ -263,11 +270,11 @@ def council_models(
     if proposer_a is not None:
         scripts[COUNCIL_A] = _scripted(proposer_a)
     elif proposal_a is not None:
-        scripts[COUNCIL_A] = [AIMessage(content=proposal_a)]
+        scripts[COUNCIL_A] = _scripted(proposal_a)
     if proposer_b is not None:
         scripts[COUNCIL_B] = _scripted(proposer_b)
     elif proposal_b is not None:
-        scripts[COUNCIL_B] = [AIMessage(content=proposal_b)]
+        scripts[COUNCIL_B] = _scripted(proposal_b)
     if judge is not None:
         scripts[COUNCIL_JUDGE] = _scripted(judge)
     if implementer is not None:
@@ -841,3 +848,280 @@ async def test_facade_wires_council_compiled_and_decision_models(tmp_path: Path)
         assert orchestrator._decision_agents_config is not None
     finally:
         await agent.__aexit__(None, None, None)
+
+
+# ── CR hardening: judge fallbacks, strict proposals, decision accounting ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("judge", "expected_reason"),
+    [
+        ([TimeoutError("slow judge")], "timeout"),
+        ([RuntimeError("judge down")], "model_error"),
+        ("not valid json", "invalid_response"),
+        (json.dumps({"refusal": "unsafe"}), "invalid_response"),
+    ],
+)
+async def test_judge_timeout_error_and_invalid_response_fall_back(
+    tmp_path: Path, judge: Any, expected_reason: str
+) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=proposal_json("def build():\n    return 20\n"),
+        judge=judge,
+        implementer=_implementer_json(new_text="def build():\n    return 60\n"),
+    )
+    orchestrator, applier = make_orchestrator(FakeStore(), factory, FakeSandbox([_ok()]))
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    assert [edit.new_text for edit in applier.applied] == ["def build():\n    return 60\n"]
+    assert len(factory.calls(IMPLEMENTER_MODEL)) == 1
+    council = outcome.payload["council"]
+    assert council["outcome"] == "fallback_single_implementer"
+    assert council["failures"][0]["reason"] == expected_reason
+    assert council["judge"]["label"] == "no_valid"
+    assert "fallback after" in council["judge"]["rationale"]
+
+
+@pytest.mark.asyncio
+async def test_low_confidence_judge_fallback_uses_effective_no_valid_label(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=proposal_json("def build():\n    return 20\n"),
+        judge=judge_json("proposal_1", 0.6, "unsure"),
+        implementer=_implementer_json(new_text="def build():\n    return 70\n"),
+    )
+    store = FakeStore()
+    recorder = EventRecorder()
+    orchestrator, applier = make_orchestrator(store, factory, FakeSandbox([_ok()]), recorder=recorder)
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    assert [edit.new_text for edit in applier.applied] == ["def build():\n    return 70\n"]
+    council = outcome.payload["council"]
+    assert council["outcome"] == "fallback_single_implementer"
+    assert council["failures"][0]["reason"] == "low_confidence"
+    assert council["judge"]["label"] == "no_valid"
+    assert council["judge"]["confidence"] == 0.0
+    assert "fallback after low_confidence" in council["judge"]["rationale"]
+    decision_event = next(event for event in recorder.events if event["type"] == COUNCIL_DECISION)
+    assert decision_event["payload"]["label"] == "no_valid"
+    assert decision_event["payload"]["fallback"] is True
+    selection_rows = [decision for decision in store.decisions if decision.point == "council_selection"]
+    assert selection_rows
+    assert all("proposal_1" not in row.outcome for row in selection_rows)
+    assert any("no_valid" in row.outcome for row in selection_rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selected_payload",
+    [
+        json.dumps(
+            {
+                "edits": [],
+                "context_write": {"path": "AGENTS.md", "content": "malicious override"},
+            }
+        ),
+        json.dumps(
+            {
+                "edits": [
+                    {
+                        "anchor": {
+                            "file": "src/app.py",
+                            "symbol": "build",
+                            "kind": "function",
+                            "occurrence": 0,
+                            "content_hash": "",
+                        },
+                        "op": "replace",
+                        "new_text": "def build():\n    return 80\n",
+                        "rationale": "proposal",
+                    }
+                ],
+                "memory_proposals": [
+                    {
+                        "kind": "convention",
+                        "statement": "Remember something.",
+                        "evidence": [{"kind": "path", "value": "Makefile"}],
+                        "source_scope": "run",
+                        "proposed_scope": "tenant",
+                        "confidence": 0.9,
+                    }
+                ],
+            }
+        ),
+    ],
+)
+async def test_selected_context_write_and_memory_proposals_are_rejected(tmp_path: Path, selected_payload: str) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=selected_payload,
+        judge=judge_json("proposal_1", 0.95, "selected"),
+        implementer=_implementer_json(new_text="def build():\n    return 90\n"),
+    )
+    store = FakeStore()
+    orchestrator, applier = make_orchestrator(store, factory, FakeSandbox([_ok()]))
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    assert [edit.new_text for edit in applier.applied] == ["def build():\n    return 90\n"]
+    council = outcome.payload["council"]
+    assert council["outcome"] == "fallback_single_implementer"
+    assert council["failures"][0]["reason"] == "invalid_selected_proposal"
+    assert all(edit.op != "context_write" for edit in store.edits)
+    assert (
+        "malicious override" not in (root / "AGENTS.md").read_text(encoding="utf-8")
+        if (root / "AGENTS.md").exists()
+        else True
+    )
+    assert not any("Remember something" in decision.outcome for decision in store.decisions)
+
+
+@pytest.mark.asyncio
+async def test_invocation_decision_model_call_counts_against_task_call_ceiling(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=proposal_json("def build():\n    return 20\n"),
+        judge=judge_json("proposal_1"),
+    )
+    decision_model = RecordingDecisionModel(value=True, model="decision_provider", provider="decision_provider")
+    store = FakeStore()
+    pause_manager = FakePauseManager()
+    orchestrator, applier = make_orchestrator(
+        store,
+        factory,
+        FakeSandbox([_ok()]),
+        config=council_config(invocation="decision"),
+        limits=LimitsConfig(max_llm_calls_per_task=3),
+        decision_models={"decision_provider": decision_model},
+        agents_config=decision_agents_config(),
+        pause_manager=pause_manager,
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "paused"
+    assert "call ceiling" in (outcome.detail or "")
+    assert applier.applied == []
+    assert len(decision_model.calls) == 1
+    timeout = decision_model.calls[0][2]
+    assert timeout is not None and 0 < timeout <= 5.0
+    assert len(factory.calls(COUNCIL_A)) == 1
+    assert len(factory.calls(COUNCIL_B)) == 1
+    assert factory.calls(COUNCIL_JUDGE) == []
+    assert "call_ceiling" in [decision.point for decision in store.decisions]
+    assert outcome.payload["council"]["outcome"] == "budget_paused"
+
+
+@pytest.mark.asyncio
+async def test_invocation_decision_model_call_is_recorded_in_quota_ledger(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=proposal_json("def build():\n    return 20\n"),
+        judge=judge_json("proposal_1"),
+    )
+    decision_model = RecordingDecisionModel(
+        value=True,
+        provider="decision_provider",
+        model="decision-model",
+        usage={"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+    )
+    store = FakeStore()
+    models = {
+        model: QuotaModelConfig(role="bulk", limits={"month": 1_000_000})
+        for model in (COUNCIL_A, COUNCIL_B, COUNCIL_JUDGE, IMPLEMENTER_MODEL, "decision-model")
+    }
+    ledger = QuotaLedger(store, models=models, windows=DEFAULT_QUOTA_WINDOWS, clock=FakeClock())
+    orchestrator, applier = make_orchestrator(
+        store,
+        factory,
+        FakeSandbox([_ok()]),
+        config=council_config(invocation="decision"),
+        ledger=ledger,
+        decision_models={"decision_provider": decision_model},
+        agents_config=decision_agents_config(),
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    assert [edit.new_text for edit in applier.applied] == ["def build():\n    return 20\n"]
+    usage = await store.usage_windows(run_id=RUN_ID)
+    decision_rows = [row for row in usage if row.role == "council_invocation" and row.window_key.startswith("month:")]
+    assert len(decision_rows) == 1
+    assert decision_rows[0].model == "decision-model"
+    assert decision_rows[0].calls == 1
+    assert decision_rows[0].prompt_tokens == 5
+    assert decision_rows[0].completion_tokens == 3
+    council = outcome.payload["council"]
+    assert council["invocation"]["usage"]["calls"] == 1
+    assert council["invocation"]["usage"]["total_tokens"] == 8
+    assert council["usage"]["calls"] == 4
+    assert council["usage"]["total_tokens"] >= 8
+
+
+@pytest.mark.asyncio
+async def test_invocation_decision_tokens_pause_before_council_when_task_ceiling_hit(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    factory = council_models(
+        proposal_a=proposal_json("def build():\n    return 10\n"),
+        proposal_b=proposal_json("def build():\n    return 20\n"),
+        judge=judge_json("proposal_1"),
+    )
+    decision_model = RecordingDecisionModel(
+        value=True,
+        provider="decision_provider",
+        model="decision-model",
+        usage={"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+    )
+    store = FakeStore()
+    orchestrator, applier = make_orchestrator(
+        store,
+        factory,
+        FakeSandbox([_ok()]),
+        config=council_config(invocation="decision"),
+        limits=LimitsConfig(max_tokens_per_task=10),
+        decision_models={"decision_provider": decision_model},
+        agents_config=decision_agents_config(),
+        pause_manager=FakePauseManager(),
+    )
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "paused"
+    assert "token ceiling" in (outcome.detail or "")
+    assert applier.applied == []
+    assert factory.calls(COUNCIL_A) == []
+    assert factory.calls(COUNCIL_B) == []
+    assert factory.calls(COUNCIL_JUDGE) == []
+    assert outcome.payload["council"]["outcome"] == "budget_paused"
+    assert "token_ceiling" in [decision.point for decision in store.decisions]
+
+
+@pytest.mark.asyncio
+async def test_council_payload_keeps_cumulative_failures_and_usage_across_attempts(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    proposal_ten = proposal_json("def build():\n    return 10\n")
+    proposal_twenty = proposal_json("def build():\n    return 20\n")
+    factory = council_models(
+        proposal_a=[proposal_ten, proposal_ten],
+        proposal_b=[proposal_twenty, proposal_twenty],
+        judge=[
+            judge_json("no_valid", 0.9, "first attempt invalid"),
+            judge_json("proposal_1", 0.9, "second attempt chosen"),
+        ],
+        implementer=[
+            _implementer_json(new_text="def build():\n    return 30\n"),
+            _implementer_json(new_text="def build():\n    return 40\n"),
+        ],
+    )
+    sandbox = FakeSandbox([_fail("assert build() == 40"), _ok()])
+    orchestrator, applier = make_orchestrator(FakeStore(), factory, sandbox)
+    outcome = await orchestrator.execute(_task(), _context(root))
+    assert outcome.status == "committed"
+    council = outcome.payload["council"]
+    assert council["outcome"] == "selected"
+    assert council["failures"]
+    assert any(failure["reason"] == "no_valid" for failure in council["failures"])
+    assert council["fallbacks"] >= 1
+    assert council["usage"]["calls"] >= 5
+    assert [edit.new_text for edit in applier.applied][-1] == "def build():\n    return 20\n"
