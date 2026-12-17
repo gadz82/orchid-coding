@@ -1695,4 +1695,5 @@ def test_map_stats_with_real_cache_reports_incremental_counters(tmp_path: Path) 
     assert second_stats["parsed"] == 0
     assert second_stats["hits"] == 1
     assert second_stats["misses"] == 0
+    assert second_stats["entries"] == 1
     assert "initial" not in first.output

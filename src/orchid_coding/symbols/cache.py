@@ -177,6 +177,11 @@ class SymbolCache:
         if entries is not None:
             self.entries = entries
 
+    async def refresh_stats(self) -> None:
+        """Refresh the repo-wide entry count from the store without altering counters."""
+
+        await self._refresh_entries()
+
     async def _load_repo_state(self) -> bool:
         """Load repo-wide path keys/count without reading symbol payloads."""
 
@@ -310,11 +315,13 @@ class SymbolCache:
         list_method = getattr(self._store, "list_symbol_cache", None)
         if not callable(list_method):
             return []
-        return await list_method(
+        rows = await list_method(
             self._repo_root,
             scope_hash=self._scope_hash if scope_hash is None else scope_hash,
             backend_version=self._backend_version if backend_version is None else backend_version,
         )
+        await self._refresh_entries()
+        return rows
 
     async def delete(self, paths: Sequence[str]) -> int:
         """Delete cached rows for the given paths in this cache's scope/version."""

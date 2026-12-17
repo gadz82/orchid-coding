@@ -18,6 +18,7 @@ import json
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -163,6 +164,19 @@ def _parse_git_status(stdout: str) -> GitStatus:
     )
 
 
+def _clock_iso(clock: Any | None) -> str:
+    if clock is None:
+        moment = datetime.now(UTC)
+    else:
+        value = clock() if callable(clock) else getattr(clock, "now", None)
+        moment = value() if callable(value) else value
+    if not isinstance(moment, datetime):
+        moment = datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat()
+
+
 def _superseded_row(
     row: CodingSymbolCache,
     *,
@@ -209,6 +223,8 @@ class IncrementalRepoMapRefresher:
         self.parsed: list[str] = parsed if parsed is not None else []
         self.last_stats: dict[str, int] = {}
         self.last_git_status: GitStatus | None = None
+        self.last_reconciliation: dict[str, int] = {}
+        self.last_refreshed_at: str | None = None
 
     @property
     def root(self) -> Path:
@@ -327,7 +343,10 @@ class IncrementalRepoMapRefresher:
             configure_max = getattr(cache, "configure_max_entries", None)
             if callable(configure_max):
                 configure_max(max_entries)
+        self.last_refreshed_at = _clock_iso(self._clock)
         self.last_git_status = await self._git_status()
+        git_status = self.last_git_status
+        git_candidates = set(git_status.candidates) if git_status.ok else set()
 
         cache_stats_before = cache.stats() if callable(getattr(cache, "stats", None)) else {}
         evicted_before = int(cache_stats_before.get("evicted", 0)) if isinstance(cache_stats_before, dict) else 0
@@ -355,6 +374,9 @@ class IncrementalRepoMapRefresher:
                 include_hash=include_hash,
                 exclude_hash=exclude_hash,
             )
+            refresh_after_cleanup = getattr(cache, "refresh_stats", None)
+            if callable(refresh_after_cleanup):
+                await refresh_after_cleanup()
 
         current_files = _scan_target_files(self._root, self._include, self._exclude, self._max_file_bytes)
         current_paths = {path for path, _text, _digest, _head in current_files}
@@ -378,6 +400,8 @@ class IncrementalRepoMapRefresher:
                 stats["deleted"] = len(stale_paths)
 
         files: list[FileEntry] = []
+        parsed_paths: set[str] = set()
+        stale_set = set(stale_paths)
         for relative, text, digest, head in current_files:
             row = snapshot.get(relative)
             cached_entry: FileEntry | None = None
@@ -398,9 +422,44 @@ class IncrementalRepoMapRefresher:
             _increment_counter(cache, "misses")
             entry = _parse_file(relative, text, head)
             self.parsed.append(relative)
+            parsed_paths.add(relative)
             stats["parsed"] += 1
             await cache.put(relative, digest, entry)
             files.append(entry)
+
+        # Consume git status candidates as reconciliation diagnostics; content hashes
+        # remain authoritative and the candidate set never replaces the scan.
+        self.last_reconciliation = {
+            "git_ok": int(git_status.ok),
+            "git_candidates": len(git_candidates),
+            "snapshot_candidates": len(set(snapshot) & git_candidates),
+            "parsed_candidates": len(parsed_paths & git_candidates),
+            "deleted_candidates": len(
+                stale_set & (set(git_status.deleted) | {old for old, _new in git_status.renamed})
+            ),
+        }
+
+        refresh_stats = getattr(cache, "refresh_stats", None)
+        if callable(refresh_stats):
+            await refresh_stats()
+        cache_stats_mid = cache.stats() if callable(getattr(cache, "stats", None)) else {}
+        bound = max_entries
+        if bound is None:
+            candidate_bound = getattr(cache, "max_entries", None)
+            if isinstance(candidate_bound, int) and not isinstance(candidate_bound, bool):
+                bound = candidate_bound
+        if isinstance(bound, int) and not isinstance(bound, bool) and bound > 0:
+            current_entries = int(cache_stats_mid.get("entries", 0)) if isinstance(cache_stats_mid, dict) else 0
+            if current_entries > bound:
+                prune_cache = getattr(cache, "prune", None)
+                if callable(prune_cache):
+                    await prune_cache(bound)
+                else:
+                    prune_store = getattr(cache, "prune_symbol_cache", None)
+                    if callable(prune_store):
+                        await prune_store(bound)
+                if callable(refresh_stats):
+                    await refresh_stats()
 
         cache_stats_after = cache.stats() if callable(getattr(cache, "stats", None)) else {}
         evicted_after = int(cache_stats_after.get("evicted", 0)) if isinstance(cache_stats_after, dict) else 0

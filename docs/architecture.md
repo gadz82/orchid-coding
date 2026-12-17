@@ -136,8 +136,8 @@ hint), reparses only changed/added/renamed-add files, deletes renamed-old/delete
 full/incremental output byte-identical; see [`repo-map.md`](repo-map.md) for internals, CLI
 `map --stats` and measured 1,000-file evidence.
 
-A v0 (v001) database opens in place, upgrades to v004 and loads old rows unchanged; no row is
-rewritten. The v0 store tests remain green.
+A v0 (v001) database opens in place, upgrades through the latest migration (v006) and loads old rows
+unchanged; no row is rewritten. The v0 store tests remain green.
 
 ## HTTP router
 

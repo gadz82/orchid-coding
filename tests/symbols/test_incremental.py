@@ -156,30 +156,52 @@ async def test_incremental_stats_unchanged_entries_not_reparsed_and_deleted_path
 
 
 @pytest.mark.asyncio
-async def test_scope_change_rebuilds_full_in_new_scope_and_cleans_old_scope(
-    tmp_path: Path, store: OrchidSQLiteCodingStore
-) -> None:
-    root = tmp_path / "repo"
+@pytest.mark.parametrize("scenario", ["include", "exclude", "max_file_bytes", "zero_files"])
+async def test_scope_change_rebuilds_full_in_new_scope_and_cleans_old_scope(tmp_path: Path, scenario: str) -> None:
+    root = tmp_path / f"repo-{scenario}"
     _write(root, "src/a.py", "def a() -> int:\n    return 1\n")
     _write(root, "docs/b.md", "Documented b.\n")
-    cache = SymbolCache(store, root)
-    await RepoMapBuilder(root).build(cache=cache)
-    old_rows = await store.list_symbol_cache(str(root.resolve()))
-    assert len(old_rows) == 2
+    _write(root, "big.py", "def big() -> str:\n    return '" + "x" * 120 + "'\n")
+    local_store = OrchidSQLiteCodingStore(tmp_path / f"cache-{scenario}.db")
+    await local_store.open()
+    try:
+        cache = SymbolCache(local_store, root)
+        await RepoMapBuilder(root).build(cache=cache)
+        old_rows = await local_store.list_symbol_cache(str(root.resolve()))
+        assert len(old_rows) == 3
 
-    scoped_builder = RepoMapBuilder(root, include=("src/**/*.py",))
-    scoped, stats = await scoped_builder.build_with_cache(cache=cache)
-    _assert_parity(scoped, await _full(root, include=("src/**/*.py",)))
-    assert [entry.path for entry in scoped.files] == ["src/a.py"]
-    assert stats["parsed"] == 1
-    scope_hash, include_hash, exclude_hash = compute_scope_hashes(
-        ("src/**/*.py",), RepoMapBuilder(root)._exclude, 1_000_000
-    )
-    rows = await store.list_symbol_cache(str(root.resolve()))
-    assert [(row.path, row.scope_hash, row.target_include_hash, row.target_exclude_hash) for row in rows] == [
-        ("src/a.py", scope_hash, include_hash, exclude_hash)
-    ]
-    assert cache._scope_hash == scope_hash  # configured builder key
+        kwargs: dict[str, Any]
+        if scenario == "include":
+            kwargs = {"include": ("src/**/*.py",)}
+            expected_paths = ["src/a.py"]
+        elif scenario == "exclude":
+            kwargs = {"exclude": ("docs/**",)}
+            expected_paths = ["big.py", "src/a.py"]
+        elif scenario == "max_file_bytes":
+            kwargs = {"max_file_bytes": 60}
+            expected_paths = ["docs/b.md", "src/a.py"]
+        else:
+            kwargs = {"include": ("missing/**/*.py",)}
+            expected_paths = []
+        scoped_builder = RepoMapBuilder(root, **kwargs)
+        scoped, stats = await scoped_builder.build_with_cache(cache=cache)
+        full = await RepoMapBuilder(root, **kwargs).build()
+        _assert_parity(scoped, full)
+        assert [entry.path for entry in scoped.files] == expected_paths
+        assert stats["parsed"] == len(expected_paths)
+        assert stats["entries"] == len(expected_paths)
+        scope_hash, include_hash, exclude_hash = compute_scope_hashes(
+            scoped_builder._include,
+            scoped_builder._exclude,
+            scoped_builder._max_file_bytes,
+        )
+        rows = await local_store.list_symbol_cache(str(root.resolve()))
+        assert [(row.path, row.scope_hash, row.target_include_hash, row.target_exclude_hash) for row in rows] == [
+            (path, scope_hash, include_hash, exclude_hash) for path in expected_paths
+        ]
+        assert cache._scope_hash == scope_hash
+    finally:
+        await local_store.close()
 
 
 @pytest.mark.asyncio
@@ -254,6 +276,9 @@ async def test_incremental_git_runner_injection_and_failure_fallback(
     assert calls[0][1] == root.resolve()
     status = refresher.last_git_status
     assert status is not None and status.ok
+    assert refresher.last_reconciliation["git_ok"] == 1
+    assert refresher.last_reconciliation["git_candidates"] == 5
+    assert refresher.last_refreshed_at is not None
     assert "src/a.py" in status.changed and "src/new.py" in status.untracked
     assert "src/dead.py" in status.deleted
     assert ("src/old.py", "src/renamed.py") in status.renamed
@@ -273,6 +298,33 @@ async def test_incremental_git_runner_injection_and_failure_fallback(
     non_git = IncrementalRepoMapRefresher(root)
     non_git_map, _stats = await non_git.refresh(cache)
     _assert_parity(non_git_map, await _full(root))
+
+
+@pytest.mark.asyncio
+async def test_hit_only_refresh_enforces_lowered_max_entries_and_reports_entries(
+    tmp_path: Path, store: OrchidSQLiteCodingStore
+) -> None:
+    root = tmp_path / "repo"
+    for index in range(6):
+        _write(root, f"src/m{index}.py", f"def f{index}() -> int:\n    return {index}\n")
+    cache = SymbolCache(store, root, max_entries=10)
+    await RepoMapBuilder(root).build(cache=cache)
+    assert len(await store.list_symbol_cache(str(root.resolve()))) == 6
+
+    tightened, stats = await RepoMapBuilder(root).build_with_cache(cache=cache, max_entries=2)
+    full = await _full(root)
+    assert _serialized(tightened) == _serialized(full)
+    assert stats["parsed"] == 0
+    assert stats["misses"] == 0
+    assert stats["hits"] == 6
+    assert stats["entries"] == 2
+    assert stats["evicted"] >= 4
+    assert len(await store.list_symbol_cache(str(root.resolve()))) == 2
+
+    warm_cache = SymbolCache(store, root, max_entries=2)
+    _map, warm_stats = await RepoMapBuilder(root).build_with_cache(cache=warm_cache)
+    assert warm_stats["entries"] == 2
+    assert warm_cache.stats()["entries"] == 2
 
 
 @pytest.mark.asyncio
@@ -413,8 +465,32 @@ async def test_incremental_1000_file_parity_parse_count_and_speedup_evidence(tmp
 
     evidence = json.loads(EVIDENCE_JSON.read_text(encoding="utf-8"))
     assert evidence["schema"] == "orchid-coding-symbol-map-evidence-v1"
+    for key in ("method", "commit", "generated_at", "environment", "notes", "fixture"):
+        assert evidence.get(key)
+    assert isinstance(evidence["environment"], dict) and evidence["environment"]["python"]
     assert evidence["fixture"] == {"files": 1_000, "modified_files": 2, "functions_per_file": 12}
     assert evidence["parsed_modified"] == 2
+    repeats = evidence["repeats"]
+    assert repeats == 3
+    for key in (
+        "cold_full_seconds",
+        "incremental_seconds",
+        "cold_full_parsed_counts",
+        "incremental_parsed_counts",
+        "incremental_hit_counts",
+    ):
+        assert isinstance(evidence[key], list) and len(evidence[key]) == repeats
+    assert evidence["cold_full_parsed_counts"] == [1_000] * repeats
+    assert evidence["incremental_parsed_counts"] == [2] * repeats
+    assert evidence["incremental_hit_counts"] == [998] * repeats
+    assert evidence["unchanged_not_reparsed"] == all(
+        parsed == 2 and hits == 998
+        for parsed, hits in zip(
+            evidence["incremental_parsed_counts"],
+            evidence["incremental_hit_counts"],
+            strict=True,
+        )
+    )
     assert evidence["unchanged_not_reparsed"] is True
     assert evidence["cold_full_median_seconds"] == pytest.approx(statistics.median(evidence["cold_full_seconds"]))
     assert evidence["incremental_median_seconds"] == pytest.approx(statistics.median(evidence["incremental_seconds"]))

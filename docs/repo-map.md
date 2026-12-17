@@ -27,8 +27,10 @@ walk+parse path, or omit the cache for a cache-free full build. Legacy fakes exp
   max-size, binary, UTF-8 and symlink rules as the full builder; every candidate file is hashed by
   content SHA-256. `cache.get` is not relied on for incremental hits, and mtime is never used as a
   cache key. `git status --porcelain=v1 -z --untracked-files=all` (injectable `git_runner` seam, no
-  shell) is consulted as a best-effort candidate hint; a missing/non-git/failing git binary falls
-  back silently to the content-hash scan. Only unchanged entries avoid reparsing; added/modified/
+  shell) is consumed as best-effort reconciliation diagnostics (`last_reconciliation`: candidate/
+  snapshot/parsed/deleted counts) while the content-hash scan remains authoritative; a missing/
+  non-git/failing git binary falls back silently. `clock` records `last_refreshed_at` for the
+  refresh timing hook. Only unchanged entries avoid reparsing; added/modified/
   untracked/ignored target files are parsed when missing and written back with `put`.
 - **Parity:** incremental and full builds produce byte-identical `RepoMap.files` and rendered
   output; only the `parsed` list/counters differ. `build_with_cache` returns `(RepoMap, stats)`
