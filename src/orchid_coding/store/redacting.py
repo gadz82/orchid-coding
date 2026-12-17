@@ -233,8 +233,63 @@ class RedactingCodingStore(OrchidCodingStore):
     async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
         return await self._inner.list_skill_activations(run_id)
 
-    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
-        return await self._inner.get_symbol_cache(repo_root, path, sha256)
+    async def get_symbol_cache(
+        self,
+        repo_root: str,
+        path: str,
+        sha256: str,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> CodingSymbolCache | None:
+        return await self._inner.get_symbol_cache(
+            repo_root,
+            path,
+            sha256,
+            backend_version=backend_version,
+            scope_hash=scope_hash,
+            target_include_hash=target_include_hash,
+            target_exclude_hash=target_exclude_hash,
+        )
+
+    async def list_symbol_cache(
+        self,
+        repo_root: str,
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> list[CodingSymbolCache]:
+        return await self._inner.list_symbol_cache(
+            repo_root,
+            scope_hash=scope_hash,
+            backend_version=backend_version,
+        )
+
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        return await self._inner.list_symbol_cache_paths(repo_root)
+
+    async def delete_symbol_cache(
+        self,
+        repo_root: str,
+        paths: Sequence[str],
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> int:
+        return await self._inner.delete_symbol_cache(
+            repo_root,
+            paths,
+            scope_hash=scope_hash,
+            backend_version=backend_version,
+        )
+
+    async def prune_symbol_cache(self, repo_root: str, max_entries: int) -> int:
+        return await self._inner.prune_symbol_cache(repo_root, max_entries)
+
+    async def symbol_cache_stats(self, repo_root: str | None = None) -> dict[str, int]:
+        return await self._inner.symbol_cache_stats(repo_root)
 
     async def list_decisions(self, run_id: str) -> list[CodingDecision]:
         return await self._inner.list_decisions(run_id)

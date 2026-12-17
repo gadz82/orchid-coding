@@ -181,13 +181,18 @@ class UsageWindow:
 
 @dataclass(frozen=True, slots=True)
 class CodingSymbolCache:
-    """One parsed file entry, keyed by repository root, path and content hash."""
+    """One parsed file entry, keyed by repository root, path, content hash and version/scope."""
 
     repo_root: str
     path: str
     sha256: str
     symbols: Mapping[str, Any]
     updated_at: str
+    backend_version: str = ""
+    scope_hash: str = ""
+    target_include_hash: str = ""
+    target_exclude_hash: str = ""
+    last_used_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,12 +492,61 @@ class OrchidCodingStore(ABC):
         """List a run's skill activations in activation order."""
 
     @abstractmethod
-    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
-        """Return the parsed entry for one exact file content, or ``None``."""
+    async def get_symbol_cache(
+        self,
+        repo_root: str,
+        path: str,
+        sha256: str,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> CodingSymbolCache | None:
+        """Return the parsed entry for one exact key; non-empty metadata must match."""
 
     @abstractmethod
     async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
         """Store one parsed file entry and drop older content hashes for that path."""
+
+    @abstractmethod
+    async def list_symbol_cache(
+        self,
+        repo_root: str,
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> list[CodingSymbolCache]:
+        """List cached symbol entries for one repository, optionally filtered."""
+
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        """List cached path keys for one repository without loading symbol payloads.
+
+        The default delegates to ``list_symbol_cache`` for legacy adapters; SQLite
+        overrides it with a path-only query.
+        """
+
+        rows = await self.list_symbol_cache(repo_root)
+        return [row.path for row in rows]
+
+    @abstractmethod
+    async def delete_symbol_cache(
+        self,
+        repo_root: str,
+        paths: Sequence[str],
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> int:
+        """Delete cached entries for the given paths; return the number removed."""
+
+    @abstractmethod
+    async def prune_symbol_cache(self, repo_root: str, max_entries: int) -> int:
+        """Evict oldest entries beyond ``max_entries``; return the number removed."""
+
+    @abstractmethod
+    async def symbol_cache_stats(self, repo_root: str | None = None) -> dict[str, int]:
+        """Return entry/scope counts only; never symbol content."""
 
     @abstractmethod
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
