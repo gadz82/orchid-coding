@@ -41,6 +41,9 @@ __all__ = [
     "QuotaRole",
     "RagConfig",
     "ReviewConfig",
+    "ReviewPoolConfig",
+    "ReviewRisk",
+    "ReviewerTierConfig",
     "RoleConfig",
     "RolesConfig",
     "RuntimeConfig",
@@ -52,6 +55,7 @@ __all__ = [
 
 QuotaWindow = Literal["5h", "week", "month"]
 QuotaRole = Literal["bulk", "complex", "review", "escalation"]
+ReviewRisk = Literal["low", "medium", "high"]
 DEFAULT_QUOTA_WINDOWS: tuple[QuotaWindow, ...] = ("5h", "week", "month")
 
 _MEMORY_LIMIT = re.compile(r"^\d+(?:\.\d+)?[bkmgBKMG]$")
@@ -268,15 +272,51 @@ class CouncilConfig(StrictModel):
         return stripped
 
 
+class ReviewerTierConfig(StrictModel):
+    """Resolved reviewer agents for one risk tier."""
+
+    primary: str = Field(min_length=1)
+    fallback: str | None = None
+
+    @field_validator("primary")
+    @classmethod
+    def _primary_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("reviewer tier primary agent must not be blank")
+        return value.strip()
+
+    @field_validator("fallback")
+    @classmethod
+    def _fallback_is_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("reviewer tier fallback agent must be omitted or non-blank")
+        return value.strip()
+
+
+class ReviewPoolConfig(StrictModel):
+    """Additive risk-tiered reviewer pool; all three risk levels are required."""
+
+    low: ReviewerTierConfig
+    medium: ReviewerTierConfig
+    high: ReviewerTierConfig
+
+
 class ReviewConfig(StrictModel):
     """Reviewer cost policy; the reviewer role is optional for v0 configs.
 
     ``always`` reviews every applied change, ``risky`` reviews diffs touching
-    auth/security-like paths or more than 100 diff lines, and ``sample`` reviews
-    a deterministic 25% sample keyed by run/task. ``off`` keeps the v0 flow.
+    auth/security-like paths or more than 100 diff lines (or uses the risk
+    threshold when a pool is configured), and ``sample`` reviews a deterministic
+    25% sample keyed by run/task. ``off`` keeps the v0 flow. ``pool`` is an
+    additive risk-tiered reviewer pool; it cannot be combined with
+    ``coding.roles.reviewer``.
     """
 
     mode: Literal["off", "always", "risky", "sample"] = "always"
+    risky_min_risk: ReviewRisk = "medium"
+    pool: ReviewPoolConfig | None = None
 
 
 class LimitsConfig(StrictModel):
@@ -579,6 +619,15 @@ class CodingConfig(StrictModel):
         if self.enabled and self.roles is None:
             raise ValueError(
                 "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _review_pool_conflicts_with_single_reviewer(self) -> CodingConfig:
+        if self.roles is not None and self.roles.reviewer is not None and self.review.pool is not None:
+            raise ValueError(
+                "coding.review.pool cannot be combined with coding.roles.reviewer; "
+                "remove one to avoid ambiguous reviewer selection"
             )
         return self
 

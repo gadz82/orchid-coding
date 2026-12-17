@@ -53,9 +53,10 @@ from ..agents.reviewer import (
     build_reviewer_messages,
     parse_reviewer_response,
 )
-from ..agents.roles import CodingRole, CodingRoles
+from ..agents.roles import CodingRole, CodingRoles, ReviewerIndependenceError, assert_reviewer_independence
 from ..compat.agents_md import build_instructions_provider
 from ..compat.context_write import ContextWriteError, apply_context_write, plan_context_write
+from ..config.globs import matches
 from ..config.schema import (
     CompatConfig,
     ContextConfig,
@@ -77,14 +78,25 @@ from ..context.budget import ContextBudget
 from ..council.agents import CouncilRoles
 from ..council.pipeline import CompiledCouncil
 from ..council.runtime import CouncilExecutionError, CouncilRuntime
-from ..decisions.runner import DecisionCallUsage, DecisionRunner, council_invocation_rule
+from ..decisions.runner import (
+    HIGH_RISK_APPROVAL_KINDS,
+    DecisionCallUsage,
+    DecisionRunner,
+    council_invocation_rule,
+)
 from ..edit.applier import EditApplier
 from ..edit.ir import EditResult, SymbolAnchor, SymbolEdit
 from ..memory.evaluator import MemoryPromotionEvaluator
 from ..memory.gates import MemoryGate
 from ..memory.service import MemoryPromotionService
-from ..quota.counting import CountingChatModel, extract_usage
+from ..quota.counting import CountingChatModel, QuotaExhausted, extract_usage
 from ..quota.ledger import QuotaLedger, TaskCallCounter, window_keys
+from ..review.pool import (
+    RISK_ORDER,
+    ReviewerPool,
+    ReviewerSelection,
+    validate_reviewer_role_independence,
+)
 from ..run.events import (
     DEFAULT_EVENT_RETENTION,
     EDIT_APPLIED,
@@ -142,7 +154,15 @@ _SUMMARY_CHARS = 500
 _MAX_FEEDBACK_RUNS = 2
 _MAX_MEMORY_PROMPT_ITEMS = 20
 _LIMIT_FAILURES: frozenset[str] = frozenset(
-    {"call_ceiling", "edit_ceiling", "tool_ceiling", "token_ceiling", "sandbox_unavailable", "quota_exhausted"}
+    {
+        "call_ceiling",
+        "edit_ceiling",
+        "tool_ceiling",
+        "token_ceiling",
+        "sandbox_unavailable",
+        "quota_exhausted",
+        "reviewer_not_independent",
+    }
 )
 
 
@@ -295,6 +315,8 @@ class CodingOrchestrator:
         council_compiled: CompiledCouncil | None = None,
         decision_models: Mapping[str, Any] | None = None,
         decision_agents_config: Any | None = None,
+        reviewer_pool: ReviewerPool | None = None,
+        review_pool: ReviewerPool | None = None,
     ) -> None:
         self._roles = roles
         self._model_factory = model_factory
@@ -344,6 +366,7 @@ class CodingOrchestrator:
         self._council_compiled = council_compiled
         self._decision_models = dict(decision_models or {})
         self._decision_agents_config = decision_agents_config
+        self._reviewer_pool = reviewer_pool if reviewer_pool is not None else review_pool
         self._council_payload: dict[str, Any] | None = None
 
     # ── Council integration ──────────────────────────────────────────────
@@ -356,6 +379,21 @@ class CodingOrchestrator:
             and self._council_compiled is not None
         )
 
+    def _decision_uses_model(self, point: str) -> bool:
+        decisions = getattr(self._decision_agents_config, "decisions", None)
+        resolve = getattr(decisions, "resolve", None)
+        if not callable(resolve):
+            return False
+        try:
+            raw = resolve(point)
+        except Exception:  # noqa: BLE001 - an unreadable binding never triggers a hidden call
+            return False
+        enabled = raw.get("enabled") if isinstance(raw, Mapping) else getattr(raw, "enabled", None)
+        if raw is None or enabled is False:
+            return False
+        model_name = raw.get("model") if isinstance(raw, Mapping) else getattr(raw, "model", None)
+        return isinstance(model_name, str) and bool(model_name) and self._decision_models.get(model_name) is not None
+
     def _council_invocation_uses_model(self, task: RunTask) -> bool:
         assert self._council_config is not None
         rule = council_invocation_rule(
@@ -366,18 +404,7 @@ class CodingOrchestrator:
         )
         if rule is not None:
             return False
-        decisions = getattr(self._decision_agents_config, "decisions", None)
-        resolve = getattr(decisions, "resolve", None)
-        if not callable(resolve):
-            return False
-        try:
-            raw = resolve("council_invocation")
-        except Exception:  # noqa: BLE001 - an unreadable binding never triggers a hidden call
-            return False
-        if raw is None or getattr(raw, "enabled", None) is False:
-            return False
-        model_name = raw.get("model") if isinstance(raw, Mapping) else getattr(raw, "model", None)
-        return isinstance(model_name, str) and bool(model_name) and self._decision_models.get(model_name) is not None
+        return self._decision_uses_model("council_invocation")
 
     async def _record_decision_quota(
         self,
@@ -385,6 +412,7 @@ class CodingOrchestrator:
         run_id: str,
         record: DecisionCallUsage,
         model_key: str | None,
+        role_label: str = "council_invocation",
     ) -> None:
         if self._ledger is None:
             return
@@ -402,7 +430,7 @@ class CodingOrchestrator:
             await self._ledger.record(
                 run_id=run_id,
                 agent=record.provider or model_id,
-                role="council_invocation",
+                role=role_label,
                 model=model_id,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
@@ -419,7 +447,7 @@ class CodingOrchestrator:
                     id=uuid.uuid4().hex,
                     run_id=run_id,
                     agent=agent,
-                    role="council_invocation",
+                    role=role_label,
                     model=model_id,
                     window_key=window_key,
                     prompt_tokens=prompt_tokens,
@@ -584,6 +612,376 @@ class CodingOrchestrator:
             "fallbacks": fallbacks,
             "failures": [dict(item) for item in state.get("failures", []) if isinstance(item, Mapping)],
         }
+
+    @staticmethod
+    def _diff_risk_inputs(
+        applied: Sequence[_AppliedEdit],
+        *,
+        include: Sequence[str],
+        exclude: Sequence[str],
+    ) -> tuple[dict[str, int], tuple[str, ...], str | None, bool]:
+        touched: list[str] = []
+        for item in applied:
+            path = item.edit.anchor.file
+            if path and path not in touched:
+                touched.append(path)
+        added = 0
+        removed = 0
+        deleted = 0
+        for item in applied:
+            before = item.before_text.splitlines()
+            after = item.after_text.splitlines()
+            matcher = difflib.SequenceMatcher(None, before, after)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag in {"replace", "delete"}:
+                    removed += i2 - i1
+                if tag in {"replace", "insert"}:
+                    added += j2 - j1
+            if item.edit.op == "delete":
+                deleted += 1
+        diff_stat = {
+            "files": len(touched),
+            "lines_added": added,
+            "lines_removed": removed,
+            "deleted": deleted,
+        }
+        include_patterns = list(include) or ["**/*"]
+        out_of_scope = False
+        for raw_path in touched:
+            path = str(raw_path).replace("\\", "/")
+            while path.startswith("./"):
+                path = path[2:]
+            if not any(matches(path, pattern) for pattern in include_patterns) or any(
+                matches(path, pattern) for pattern in exclude
+            ):
+                out_of_scope = True
+                break
+        approval_kind = "agents_md_write" if any(item.context_write for item in applied) else None
+        return diff_stat, tuple(touched), approval_kind, out_of_scope
+
+    def _diff_risk_requires_model(
+        self,
+        *,
+        diff_stat: Mapping[str, int],
+        touched_paths: Sequence[str],
+        allow_delete: bool,
+        approval_kind: str | None,
+        out_of_scope: bool,
+    ) -> bool:
+        if not self._decision_uses_model("diff_risk"):
+            return False
+        if out_of_scope:
+            return False
+        if not allow_delete and int(diff_stat.get("deleted", 0)) > 0:
+            return False
+        if approval_kind in HIGH_RISK_APPROVAL_KINDS:
+            return False
+        return not (
+            not touched_paths
+            and int(diff_stat.get("files", 0)) == 0
+            and int(diff_stat.get("lines_added", 0)) == 0
+            and int(diff_stat.get("lines_removed", 0)) == 0
+            and int(diff_stat.get("deleted", 0)) == 0
+        )
+
+    async def _decide_diff_risk(
+        self,
+        task: RunTask,
+        context: RunContext,
+        applied: Sequence[_AppliedEdit],
+        counter: TaskCallCounter,
+        review_state: dict[str, Any],
+    ) -> Any:
+        include = list(self._target_config.include)
+        exclude = list(self._target_config.exclude)
+        allow_delete = bool(self._target_config.allow_delete)
+        diff_stat, touched_paths, approval_kind, out_of_scope = self._diff_risk_inputs(
+            applied,
+            include=include,
+            exclude=exclude,
+        )
+        if self._diff_risk_requires_model(
+            diff_stat=diff_stat,
+            touched_paths=touched_paths,
+            allow_delete=allow_delete,
+            approval_kind=approval_kind,
+            out_of_scope=out_of_scope,
+        ):
+            counter.check()
+        usage = review_state.setdefault("diff_risk_usage", _empty_usage_summary())
+        active_model: dict[str, str | None] = {"key": None}
+
+        def on_call(model_key: str) -> None:
+            active_model["key"] = model_key
+
+        wrapped = {
+            name: _CountingDecisionModel(model, counter, name, on_call) for name, model in self._decision_models.items()
+        }
+
+        async def usage_hook(record: DecisionCallUsage) -> None:
+            prompt_tokens, completion_tokens, total_tokens = _usage_token_breakdown(record.usage)
+            usage["calls"] = int(usage.get("calls", 0)) + 1
+            usage["prompt_tokens"] = int(usage.get("prompt_tokens", 0)) + prompt_tokens
+            usage["completion_tokens"] = int(usage.get("completion_tokens", 0)) + completion_tokens
+            usage["total_tokens"] = int(usage.get("total_tokens", 0)) + total_tokens
+            review_state["tokens"] = int(review_state.get("tokens", 0)) + total_tokens
+            await self._record_decision_quota(
+                run_id=context.run_id,
+                record=record,
+                model_key=active_model.get("key"),
+                role_label="diff_risk",
+            )
+
+        runner = DecisionRunner(
+            store=self._store,
+            run_id=task.run_id,
+            task_id=task.id,
+            models=wrapped,
+            agents_config=self._decision_agents_config,
+            usage_hook=usage_hook,
+            clock=self._now,
+        )
+        return await runner.decide_diff_risk(
+            diff_stat=diff_stat,
+            touched_paths=touched_paths,
+            include=include,
+            exclude=exclude,
+            allow_delete=allow_delete,
+            approval_kind=approval_kind,
+            deletion_count=None,
+        )
+
+    def _review_entry(
+        self,
+        *,
+        attempt: int,
+        reviewer: CodingRole,
+        decision: str,
+        rationale: str,
+        reviews: Sequence[Mapping[str, Any]],
+        risk: str | None,
+        fallback: bool,
+        risk_source: str | None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "attempt": attempt,
+            "model": reviewer.model,
+            "decision": decision,
+            "rationale": rationale,
+            "retry_count": sum(1 for item in reviews if item.get("decision") == "request_changes"),
+        }
+        if risk is not None:
+            entry["risk"] = risk
+            entry["reviewer_agent"] = reviewer.agent
+            entry["fallback"] = bool(fallback)
+            entry["risk_source"] = risk_source or "fallback"
+        return entry
+
+    def _review_token_ceiling_detail(self, review_state: Mapping[str, Any]) -> str | None:
+        base = int(review_state.get("attempt_tokens_base", 0))
+        mark = int(review_state.get("attempt_tokens_mark", 0))
+        used = base + max(0, int(review_state.get("tokens", 0)) - mark)
+        if used >= self._limits.max_tokens_per_task:
+            return f"per-task token ceiling reached: {used}/{self._limits.max_tokens_per_task}"
+        return None
+
+    # ORCHID-MEM: 01a282d1-462b-7aed-9f59-9ddf5f35c5c0 — diff_risk-driven reviewer pool review: rule/model risk, tier fallback and runtime independence revalidation.
+    async def _review_with_pool(
+        self,
+        task: RunTask,
+        context: RunContext,
+        applied: Sequence[_AppliedEdit],
+        counter: TaskCallCounter,
+        reviews: list[Mapping[str, Any]],
+        *,
+        attempt: int,
+        review_state: dict[str, Any],
+    ) -> _Failure | None:
+        pool = self._reviewer_pool
+        assert pool is not None
+        mode = self._review_config.mode
+        if mode == "off":
+            return None
+        if mode == "sample" and not _should_review("sample", task, applied, context.run_id):
+            return None
+        ceiling = self._review_token_ceiling_detail(review_state)
+        if ceiling is not None:
+            return _Failure("token_ceiling", ceiling)
+        risk_outcome = await self._decide_diff_risk(task, context, applied, counter, review_state)
+        raw_risk = str(getattr(risk_outcome, "value", "high"))
+        risk = raw_risk if raw_risk in RISK_ORDER else "high"
+        risk_source = str(getattr(risk_outcome, "source", None) or "fallback")
+        await self._emit_event(
+            task.run_id,
+            "diff_risk.decided",
+            {
+                "task_id": task.id,
+                "attempt": attempt,
+                "risk": risk,
+                "risk_source": risk_source,
+                "rule": getattr(risk_outcome, "rule", None),
+                "fallback": bool(getattr(risk_outcome, "fallback", False)),
+                "provider": getattr(risk_outcome, "provider", None),
+                "model": getattr(risk_outcome, "model", None),
+                "confidence": getattr(risk_outcome, "confidence", None),
+            },
+        )
+        ceiling = self._review_token_ceiling_detail(review_state)
+        if ceiling is not None:
+            return _Failure("token_ceiling", ceiling)
+        if mode == "risky":
+            threshold = self._review_config.risky_min_risk
+            if RISK_ORDER[risk] < RISK_ORDER[threshold]:
+                return None
+        diff = _render_applied_diff(applied)
+        live_feedback = context.feedback_take() if context.feedback_take is not None else None
+        review_task = task
+        if live_feedback:
+            review_task = replace(task, goal=f"{task.goal}\n\n## Operator feedback\n{live_feedback}")
+        selections: list[ReviewerSelection] = [pool.select_reviewer(risk, fallback=False)]
+        route = pool.route_for(risk)
+        if route.fallback is not None:
+            selections.append(pool.select_reviewer(risk, fallback=True))
+        last_failure: tuple[str, str] | None = None
+        last_pause: PauseRequested | None = None
+        last_selection = selections[0]
+        for selection in selections:
+            reviewer = selection.role
+            try:
+                validate_reviewer_role_independence(
+                    reviewer,
+                    implementer=self._roles.implementer,
+                    council_roles=self._council_roles,
+                )
+            except ReviewerIndependenceError as exc:
+                return _Failure("reviewer_not_independent", str(exc))
+            try:
+                model = self._role_model(reviewer, counter, context.run_id)
+                messages = build_reviewer_messages(reviewer, task=review_task, diff=diff).as_list()
+                response = await self._invoke(model, messages, counter)
+                tokens = _usage_total(response, messages)
+                review_state["tokens"] = int(review_state.get("tokens", 0)) + tokens
+                ceiling = self._review_token_ceiling_detail(review_state)
+                if ceiling is not None:
+                    return _Failure("token_ceiling", ceiling)
+                decision = parse_reviewer_response(_response_text(response))
+            except (RunCancelled, DeadlineExceeded):
+                raise
+            except CallCeilingReached:
+                raise
+            except PauseRequested as exc:
+                if isinstance(exc, QuotaExhausted) or getattr(exc, "code", None) == "quota_exhausted":
+                    last_pause = exc
+                    last_failure = ("review_error", str(exc))
+                    last_selection = selection
+                    continue
+                raise
+            except ReviewParseError as exc:
+                rationale = str(exc)
+                await self._emit_event(
+                    task.run_id,
+                    REVIEW_OUTCOME,
+                    review_event_payload(
+                        task.id,
+                        attempt,
+                        "error",
+                        reviewer.model,
+                        rationale=rationale,
+                        risk=risk,
+                    ),
+                )
+                reviews.append(
+                    self._review_entry(
+                        attempt=attempt,
+                        reviewer=reviewer,
+                        decision="error",
+                        rationale=rationale,
+                        reviews=reviews,
+                        risk=risk,
+                        fallback=selection.fallback,
+                        risk_source=risk_source,
+                    )
+                )
+                return _Failure("review_invalid", f"{exc.code}: {exc}")
+            except Exception as exc:  # noqa: BLE001 - a reviewer transport failure is a retryable class
+                rationale = f"{type(exc).__name__}: {exc}"
+                last_failure = ("review_error", rationale)
+                last_selection = selection
+                continue
+            else:
+                await self._emit_event(
+                    task.run_id,
+                    REVIEW_OUTCOME,
+                    review_event_payload(
+                        task.id,
+                        attempt,
+                        decision.decision,
+                        reviewer.model,
+                        rationale=_clip(decision.rationale, _SUMMARY_CHARS),
+                        risk=risk,
+                    ),
+                )
+                decision_payload: dict[str, Any] = {
+                    "attempt": attempt,
+                    "model": reviewer.model,
+                    "decision": decision.decision,
+                    "rationale": _clip(decision.rationale, _SUMMARY_CHARS),
+                }
+                if risk is not None:
+                    decision_payload.update(
+                        {
+                            "risk": risk,
+                            "reviewer_agent": reviewer.agent,
+                            "fallback": bool(selection.fallback),
+                            "risk_source": risk_source,
+                        }
+                    )
+                await self._record_rule(task, "review", decision_payload)
+                reviews.append(
+                    self._review_entry(
+                        attempt=attempt,
+                        reviewer=reviewer,
+                        decision=decision.decision,
+                        rationale=decision.rationale,
+                        reviews=reviews,
+                        risk=risk,
+                        fallback=selection.fallback,
+                        risk_source=risk_source,
+                    )
+                )
+                if decision.decision == "request_changes":
+                    return _Failure("review_changes", decision.rationale)
+                return None
+        if last_pause is not None:
+            raise last_pause
+        if last_failure is not None:
+            kind, rationale = last_failure
+            await self._emit_event(
+                task.run_id,
+                REVIEW_OUTCOME,
+                review_event_payload(
+                    task.id,
+                    attempt,
+                    "error",
+                    last_selection.role.model,
+                    rationale=rationale,
+                    risk=risk,
+                ),
+            )
+            reviews.append(
+                self._review_entry(
+                    attempt=attempt,
+                    reviewer=last_selection.role,
+                    decision="error",
+                    rationale=rationale,
+                    reviews=reviews,
+                    risk=risk,
+                    fallback=last_selection.fallback,
+                    risk_source=risk_source,
+                )
+            )
+            return _Failure(kind, rationale)
+        return None
 
     # ORCHID-MEM: 01a2809e-9ea3-7964-bc55-299e3802f4e8 — Council pipeline execution, selected-proposal extraction and strict edits-only parsing.
     async def _run_council_selected(
@@ -761,6 +1159,7 @@ class CodingOrchestrator:
             "invocation_usage": _empty_usage_summary(),
             "failures": [],
         }
+        review_state: dict[str, Any] = {"tokens": 0, "diff_risk_usage": _empty_usage_summary()}
         applier = self._applier_factory(context.workspace.root)
         task_context = await self._task_context(context.workspace.root, context, task.goal)
         skill_sections = await self._activate_requested_skills(task, context)
@@ -1044,6 +1443,9 @@ class CodingOrchestrator:
                         )
                         edit_rounds += len(edits)
                     if failure is None:
+                        review_tokens_mark = int(review_state.get("tokens", 0))
+                        review_state["attempt_tokens_base"] = tokens_used
+                        review_state["attempt_tokens_mark"] = review_tokens_mark
                         try:
                             failure = await self._review(
                                 task,
@@ -1052,8 +1454,10 @@ class CodingOrchestrator:
                                 counter,
                                 reviews,
                                 attempt=attempt,
+                                review_state=review_state,
                             )
                         except PauseRequested as exc:
+                            tokens_used += max(0, int(review_state.get("tokens", 0)) - review_tokens_mark)
                             point = "call_ceiling" if isinstance(exc, CallCeilingReached) else _pause_point(exc)
                             return await self._pause(
                                 task,
@@ -1067,6 +1471,8 @@ class CodingOrchestrator:
                                 attempt=attempt,
                                 reviews=reviews,
                             )
+                        else:
+                            tokens_used += max(0, int(review_state.get("tokens", 0)) - review_tokens_mark)
                     if failure is None:
                         verification, tool_rounds = await self._verify(task, tool_rounds)
                         last_verdict = verification.verdict
@@ -1109,7 +1515,11 @@ class CodingOrchestrator:
                     task,
                     failure.kind,
                     failure.detail,
-                    kind="command" if failure.kind in {"spec_gap", "tool_ceiling"} else "edit",
+                    kind=(
+                        "command"
+                        if failure.kind in {"spec_gap", "tool_ceiling", "reviewer_not_independent", "token_ceiling"}
+                        else "edit"
+                    ),
                     verdict=last_verdict,
                     proposed=last_edits,
                     applied=tuple(applied),
@@ -1625,14 +2035,39 @@ class CodingOrchestrator:
         reviews: list[Mapping[str, Any]],
         *,
         attempt: int,
+        review_state: dict[str, Any] | None = None,
     ) -> _Failure | None:
         """Run the independent reviewer when configured; approve or feed changes back."""
 
+        if self._review_config.mode == "off":
+            return None
+        if self._reviewer_pool is not None:
+            return await self._review_with_pool(
+                task,
+                context,
+                applied,
+                counter,
+                reviews,
+                attempt=attempt,
+                review_state=(
+                    review_state
+                    if review_state is not None
+                    else {"tokens": 0, "diff_risk_usage": _empty_usage_summary()}
+                ),
+            )
         reviewer = self._roles.reviewer
-        if reviewer is None or self._review_config.mode == "off":
+        if reviewer is None:
             return None
         if not _should_review(self._review_config.mode, task, applied, context.run_id):
             return None
+        try:
+            assert_reviewer_independence(
+                reviewer,
+                self._roles.implementer,
+                council_roles=self._council_roles,
+            )
+        except ReviewerIndependenceError as exc:
+            return _Failure("reviewer_not_independent", str(exc))
         diff = _render_applied_diff(applied)
         model = self._role_model(reviewer, counter, context.run_id)
         live_feedback = context.feedback_take() if context.feedback_take is not None else None

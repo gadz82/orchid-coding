@@ -99,7 +99,7 @@ in `docs/decisions.md`.
 | `workspace` | object | — | Where the code lives and where the worktree is created. |
 | `target` | object | — | The edit scope. |
 | `roles` | object | optional with preset | Planner, implementer and verifier agent bindings default from preset `v2`; explicit/partial bindings override per role; reviewer is optional. |
-| `review` | object | — | Independent reviewer cost policy (`mode`). |
+| `review` | object | — | Independent reviewer cost policy (`mode`, `risky_min_risk`, optional risk-tiered `pool`). |
 | `council` | object | absent (disabled) | Opt-in council topology: named pipeline, proposer/judge agents, invocation/fallback policy and budgets; see `docs/council.md`. |
 | `limits` | object | — | Per-run and per-task ceilings. |
 | `sandbox` | object | — | Docker policy. |
@@ -143,7 +143,7 @@ file stays in scope.
 | `roles.planner.agent` | string | preset `planner` | An agent declared in the `agents:` section; defaults from preset `v2` when omitted. |
 | `roles.implementer.agent` | string | preset `implementer` | The agent that emits edits; overridable per role. |
 | `roles.verifier.agent` | string | preset `verifier` | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
-| `roles.reviewer.agent` | string | `null` (absent) | Optional independent reviewer agent; must resolve to a primary/fallback model distinct from every implementer model. |
+| `roles.reviewer.agent` | string | `null` (absent) | Optional independent single reviewer agent; must resolve to a primary/fallback model distinct from every implementer and council model. Cannot be combined with `review.pool`. |
 
 The agent supplies its prompt, model, fallback model, temperature and retry policy. Built-in
 prompts for `planner`, `implementer` and `verifier` come from preset `v2`; overriding only a model
@@ -182,14 +182,24 @@ of rules and adapters.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"off"`, `"always"`, `"risky"` or `"sample"` | `"always"` | Only runs when `roles.reviewer` is bound; without a reviewer the flow stays implement → verify. |
+| `mode` | `"off"`, `"always"`, `"risky"` or `"sample"` | `"always"` | Review policy; requires either `roles.reviewer` (single reviewer) or `review.pool`. |
+| `risky_min_risk` | `"low"`, `"medium"`, `"high"` | `"medium"` | Pool threshold for `mode: risky` (`high` always triggers; ignored without a pool). |
+| `pool` | object or `null` | absent | Risk-tiered reviewer pool with required `low`, `medium`, `high` tiers; each tier has non-blank `primary` and optional `fallback` agent names declared in `agents:`. Mutually exclusive with `roles.reviewer`. |
 
-`always` reviews every applied change; `risky` reviews changes touching auth/security/token-like
-paths or diffs over 100 lines; `sample` selects a deterministic 25% of tasks keyed by run/task;
-`off` disables the reviewer. A reviewer approval commits; `request_changes` feeds the rationale to
-the next implementer attempt, bounded by the attempt/call ceilings. Reviewer model calls are
-counted in the usage ledger and report; exhaustion pauses with an approval and preserves applied
-edits.
+Without `pool`, `always` reviews every applied change; `risky` reviews changes touching
+auth/security/token-like paths or diffs over 100 lines; `sample` selects a deterministic 25% of
+tasks keyed by run/task; `off` disables the reviewer. With `pool`, the orchestrator evaluates the
+`diff_risk` decision point (deterministic out-of-scope/deletion/approval/empty rules first, bound
+decision model only when inconclusive, conservative `high` fallback), routes the risk tier to its
+primary reviewer and optional fallback agent, and preserves the same review prompt/parser/retry
+loop. `always` reviews every diff using the tier; `risky` reviews when risk >= `risky_min_risk`;
+`sample` selects the deterministic 25% before computing risk; `off` and unselected paths make zero
+`diff_risk`/reviewer calls. Pool reviewer models must be independent of implementer and council
+models (including fallbacks/aliases) and present in `quota.models` when configured; load or
+runtime collisions fail closed (`reviewer_not_independent`). Reviewer and `diff_risk` calls are
+counted in the task counter/quota ledger and report; exhaustion follows the tier fallback or
+pauses safely with an approval and preserves applied edits. See `docs/reviewer.md` for the pool
+YAML example, risk rules and audit fields.
 
 ## `limits`
 

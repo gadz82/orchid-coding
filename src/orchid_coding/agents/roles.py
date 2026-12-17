@@ -15,13 +15,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from orchid_ai.config.schema_agent import OrchidAgentConfig
 from orchid_ai.config.schema_llm import OrchidLLMConfig
 
 from ..config.schema import CodingConfig
-from ..quota.policy import QuotaPolicyError, assert_independent
+from ..quota.policy import QuotaPolicyError, assert_independent, normalise_model
 
 __all__ = [
     "CodingRole",
@@ -97,8 +97,13 @@ class CodingRole:
             raise ValueError(f"coding.roles.{self.name}.retry_attempts must not be negative")
 
 
-def assert_reviewer_independence(reviewer: CodingRole, implementer: CodingRole) -> None:
-    """Fail when any resolved reviewer/implementer model pair collapses."""
+def assert_reviewer_independence(
+    reviewer: CodingRole,
+    implementer: CodingRole,
+    *,
+    council_roles: Any | None = None,
+) -> None:
+    """Fail when any resolved reviewer/implementer/council model pair collapses."""
 
     reviewer_models = {model for model in (reviewer.model, reviewer.fallback_model) if model}
     implementer_models = {model for model in (implementer.model, implementer.fallback_model) if model}
@@ -108,6 +113,19 @@ def assert_reviewer_independence(reviewer: CodingRole, implementer: CodingRole) 
                 assert_independent(reviewer_model, implementer_model)
             except QuotaPolicyError as exc:
                 raise ReviewerIndependenceError(str(exc)) from exc
+    if council_roles is None:
+        return
+    all_roles = getattr(council_roles, "all_roles", None)
+    council = all_roles() if callable(all_roles) else ()
+    for role in council:
+        council_models = {model for model in (role.model, getattr(role, "fallback_model", None)) if model}
+        for reviewer_model in reviewer_models:
+            for council_model in council_models:
+                if normalise_model(reviewer_model) == normalise_model(council_model):
+                    raise ReviewerIndependenceError(
+                        f"reviewer model {reviewer_model!r} must differ from council {role.name} "
+                        f"agent {role.agent!r} model {council_model!r}; both resolve to {reviewer_model!r}"
+                    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +171,12 @@ class CodingRoles:
         return models
 
 
-def resolve_roles(config: CodingConfig, agents: Mapping[str, OrchidAgentConfig]) -> CodingRoles:
+def resolve_roles(
+    config: CodingConfig,
+    agents: Mapping[str, OrchidAgentConfig],
+    *,
+    council_roles: Any | None = None,
+) -> CodingRoles:
     """Bind every ``coding.roles.*.agent`` to a declared agent.
 
     The mapping key is the canonical agent name because the YAML loader sets it;
@@ -189,9 +212,12 @@ def resolve_roles(config: CodingConfig, agents: Mapping[str, OrchidAgentConfig])
             retry_attempts=llm.retry_attempts,
             prompt=prompt,
         )
-    return CodingRoles(
+    roles = CodingRoles(
         planner=resolved["planner"],
         implementer=resolved["implementer"],
         verifier=resolved["verifier"],
         reviewer=resolved.get("reviewer"),
     )
+    if roles.reviewer is not None and council_roles is not None:
+        assert_reviewer_independence(roles.reviewer, roles.implementer, council_roles=council_roles)
+    return roles

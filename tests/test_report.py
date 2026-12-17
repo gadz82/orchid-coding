@@ -504,3 +504,37 @@ async def test_report_renders_council_summary_and_redacts_rationale() -> None:
     assert report.summary["council"][0]["judge"]["label"] == "proposal_1"
     assert "sk-secret" not in json.dumps(report.summary)
     assert report.summary["council"][0]["usage"]["calls"] == 3
+
+
+@pytest.mark.asyncio
+async def test_report_renders_reviewer_pool_risk_fields_and_redacts() -> None:
+    base = make_task()
+    review = {
+        "attempt": 1,
+        "model": "reviewer-high-model",
+        "reviewer_agent": "reviewer_high",
+        "risk": "high",
+        "risk_source": "model",
+        "fallback": True,
+        "decision": "approve",
+        "rationale": "approved api_key=sk-secret1234567890abcdef",
+        "retry_count": 0,
+    }
+    task = replace(base, payload={**base.payload, "review": [review]})
+    store = make_store(tasks=(task,))
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert "## Reviews" in report.markdown
+    assert "reviewer_high" in report.markdown
+    assert "reviewer-high-model" in report.markdown
+    assert "| high |" in report.markdown
+    assert "| model |" in report.markdown
+    assert "| yes |" in report.markdown
+    assert "sk-secret" not in report.markdown
+    summary_review = report.summary["reviews"][0]
+    assert summary_review["reviewer_agent"] == "reviewer_high"
+    assert summary_review["risk"] == "high"
+    assert summary_review["risk_source"] == "model"
+    assert summary_review["fallback"] is True
+    assert "sk-secret" not in json.dumps(report.summary)

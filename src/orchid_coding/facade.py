@@ -30,7 +30,7 @@ from typing import Any, ClassVar, Protocol, Self
 from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
-from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
+from .agents.roles import CodingRoles, ReviewerIndependenceError, assert_reviewer_independence, resolve_roles
 from .compat.context_write import (
     ContextWriteError,
     ContextWriteProposal,
@@ -54,10 +54,11 @@ from .memory.evaluator import MemoryPromotionEvaluator
 from .memory.gates import MemoryGate
 from .memory.proposal import PromotionProposal
 from .memory.service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
-from .quota.ledger import QuotaLedger
+from .quota.ledger import QuotaLedger, QuotaRoute
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
 from .report import ReportBuilder, RunReport
+from .review.pool import ReviewerPool, resolve_reviewer_pool
 from .run.events import (
     RUN_FAILED,
     RUN_QUEUED,
@@ -340,6 +341,7 @@ class OrchidCodingAgent:
         council_roles: CouncilRoles | None = None,
         decision_models: Mapping[str, Any] | None = None,
         decision_agents_config: Any | None = None,
+        reviewer_pool: ReviewerPool | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -379,6 +381,7 @@ class OrchidCodingAgent:
         self._council_roles = council_roles
         self._decision_models = dict(decision_models or {})
         self._decision_agents_config = decision_agents_config
+        self._reviewer_pool = reviewer_pool
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
         self._run_sandboxes: dict[str, OrchidSandbox] = {}
         self._mcp_locks: dict[str, asyncio.Lock] = {}
@@ -441,14 +444,13 @@ class OrchidCodingAgent:
                 base_ref=loaded.config.workspace.base_ref,
             )
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
+            quota_models = loaded.config.quota.models if loaded.config.quota.models else None
             council_compiled: CompiledCouncil | None = None
             council_roles: CouncilRoles | None = None
-            decision_models: dict[str, Any] = {}
             if loaded.config.council is not None and loaded.config.council.enabled:
                 from .council.agents import resolve_council_roles
                 from .council.pipeline import compile_council_pipeline
 
-                quota_models = loaded.config.quota.models if loaded.config.quota.models else None
                 council_roles = resolve_council_roles(
                     loaded.config.council,
                     agents.agents,
@@ -460,11 +462,36 @@ class OrchidCodingAgent:
                     council_roles,
                     pipelines=agents.pipelines,
                 )
-                binding = agents.decisions.resolve("council_invocation")
-                if binding is not None and binding.model:
-                    from orchid_ai.decision import build_decision_models
+            reviewer_pool: ReviewerPool | None = None
+            if loaded.config.review.pool is not None:
+                reviewer_pool = resolve_reviewer_pool(
+                    loaded.config.review,
+                    agents.agents,
+                    quota_models=quota_models,
+                    implementer=roles.implementer,
+                    council_roles=council_roles,
+                )
+            elif roles.reviewer is not None and council_roles is not None:
+                assert_reviewer_independence(roles.reviewer, roles.implementer, council_roles=council_roles)
+            if policy is not None and reviewer_pool is not None:
+                routes = dict(policy.routes)
+                for route in reviewer_pool.routes():
+                    fallback_model = (
+                        route.fallback.model if route.fallback is not None else route.primary.fallback_model
+                    )
+                    route_name = f"reviewer_{route.risk}"
+                    routes[route_name] = QuotaRoute(
+                        role=route_name,
+                        primary=route.primary.model,
+                        fallback=fallback_model,
+                    )
+                policy = replace(policy, routes=routes)
+            decision_models: dict[str, Any] = {}
+            decision_bindings = [agents.decisions.resolve(point) for point in ("council_invocation", "diff_risk")]
+            if any(binding is not None and binding.model for binding in decision_bindings):
+                from orchid_ai.decision import build_decision_models
 
-                    decision_models = dict(build_decision_models(agents, chat_model_factory=build_chat_model))
+                decision_models = dict(build_decision_models(agents, chat_model_factory=build_chat_model))
         except CodingFacadeError:
             raise
         except CouncilError as exc:
@@ -495,6 +522,7 @@ class OrchidCodingAgent:
             council_roles=council_roles,
             decision_models=decision_models,
             decision_agents_config=agents,
+            reviewer_pool=reviewer_pool,
         )
 
     @property
@@ -1483,6 +1511,7 @@ class OrchidCodingAgent:
             council_compiled=self._council_compiled,
             decision_models=self._decision_models,
             decision_agents_config=self._decision_agents_config,
+            reviewer_pool=self._reviewer_pool,
         )
 
     def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:
