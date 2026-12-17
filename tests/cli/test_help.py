@@ -446,12 +446,14 @@ def test_cli_help_includes_usage_examples_and_colour_contract() -> None:
     runner = __import__("typer.testing", fromlist=["CliRunner"]).CliRunner()
     root = runner.invoke(build_app(), ["--help"])
     assert root.exit_code == 0, root.output
-    assert "--color" in root.output
-    assert "Examples:" in root.output
-    assert "interactive" in root.output
+    root_output = strip_ansi(root.output)
+    assert "--color" in root_output
+    assert "Examples:" in root_output
+    assert "interactive" in root_output
 
     run_help = runner.invoke(build_app(), ["run", "--help"])
     assert run_help.exit_code == 0, run_help.output
-    assert "Examples:" in run_help.output
-    assert "orchid coding run --goal" in run_help.output
-    assert "--color" in run_help.output
+    run_output = strip_ansi(run_help.output)
+    assert "Examples:" in run_output
+    assert "orchid coding run --goal" in run_output
+    assert "--color" in run_output
