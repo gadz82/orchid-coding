@@ -416,7 +416,7 @@ class VerificationResult:
         }
 
 
-# ORCHID-MEM: e4e944a4-7f0d-4a78-b945-8df594127299 — Canonical report digest/HMAC integrity, key providers and verifier with stable failure codes.
+# ORCHID-MEM: 01a2832e-a5fb-7ccf-88df-7462be260918 — Canonical report digest/HMAC integrity, key providers and verifier with stable failure codes.
 class ReportIntegrityVerifier:
     """Verify canonical digests and optional detached HMAC signatures."""
 
