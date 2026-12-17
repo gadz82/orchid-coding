@@ -74,6 +74,7 @@ class SymbolCache:
         self.evicted = 0
         self.parsed = 0
         self.entries = 0
+        self._paths: set[str] | None = None
 
     @property
     def repo_root(self) -> str:
@@ -127,6 +128,26 @@ class SymbolCache:
             return
         if isinstance(stats, dict):
             self.entries = int(stats.get("entries", self.entries))
+
+    async def _load_paths(self) -> bool:
+        """Load this cache's scoped paths once so puts stay O(1) until eviction."""
+
+        list_method = getattr(self._store, "list_symbol_cache", None)
+        if not callable(list_method):
+            return False
+        try:
+            rows = await list_method(
+                self._repo_root,
+                scope_hash=self._scope_hash,
+                backend_version=self._backend_version,
+            )
+        except (AttributeError, NotImplementedError, TypeError):
+            return False
+        if not isinstance(rows, list):
+            return False
+        self._paths = {row.path for row in rows if isinstance(getattr(row, "path", None), str)}
+        self.entries = len(self._paths)
+        return True
 
     async def get(self, path: str, sha256: str) -> FileEntry | None:
         try:
@@ -190,12 +211,20 @@ class SymbolCache:
             )
         )
         self.parsed += 1
-        if self._max_entries > 0:
+        if self._paths is None:
+            await self._load_paths()
+        if self._paths is not None:
+            self._paths.add(path)
+            self.entries = len(self._paths)
+        else:
+            self.entries += 1
+        if self._max_entries > 0 and self.entries > self._max_entries:
             prune_method = getattr(self._store, "prune_symbol_cache", None)
             if callable(prune_method):
                 removed = await prune_method(self._repo_root, self._max_entries)
                 self.evicted += max(0, int(removed))
-        await self._refresh_entries()
+                if not await self._load_paths():
+                    await self._refresh_entries()
 
     async def list_entries(
         self,
@@ -226,7 +255,9 @@ class SymbolCache:
             scope_hash=self._scope_hash,
             backend_version=self._backend_version,
         )
-        await self._refresh_entries()
+        self._paths = None
+        if not await self._load_paths():
+            await self._refresh_entries()
         return int(removed)
 
     async def prune(self, max_entries: int | None = None) -> int:
@@ -240,5 +271,7 @@ class SymbolCache:
             return 0
         removed = int(await prune_method(self._repo_root, bound))
         self.evicted += max(0, removed)
-        await self._refresh_entries()
+        self._paths = None
+        if not await self._load_paths():
+            await self._refresh_entries()
         return removed

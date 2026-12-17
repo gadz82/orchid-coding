@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,8 +11,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
-from orchid_coding.store import OrchidSQLiteCodingStore
-from orchid_coding.store.base import CodingSymbolCache
+from orchid_coding.store import CodingSymbolCache, OrchidSQLiteCodingStore
 
 NOW = "2026-12-11T09:00:00+00:00"
 LATER = "2026-12-11T10:00:00+00:00"
@@ -319,23 +319,31 @@ async def test_put_symbol_cache_redaction_and_redacting_wrapper_forwarding(tmp_p
     await inner.open()
     try:
         wrapped = RedactingCodingStore(inner)
+        secret_root = "/work/ghp_secret1234567890abcdef/repo"
+        secret_path = "src/sk-secret1234567890abcdef.py"
         entry = _entry_with(
+            repo_root=secret_root,
+            path=secret_path,
+            updated_at=NOW,
             backend_version="v1",
             scope_hash="s1",
             symbols={
-                "path": "src/app.py",
+                "path": secret_path,
                 "resolved_by": "text",
                 "doc": "api_key=sk-secret1234567890abcdef",
             },
         )
         await wrapped.put_symbol_cache(entry)
-        found = await wrapped.get_symbol_cache("/repo", "src/app.py", "a" * 64, backend_version="v1", scope_hash="s1")
+        found = await wrapped.get_symbol_cache(
+            secret_root, secret_path, "a" * 64, backend_version="v1", scope_hash="s1"
+        )
         assert found is not None
+        assert found.repo_root == secret_root and found.path == secret_path
         assert "sk-secret" not in repr(found.symbols)
-        assert [row.path for row in await wrapped.list_symbol_cache("/repo", scope_hash="s1")] == ["src/app.py"]
-        assert await wrapped.prune_symbol_cache("/repo", 5) == 0
-        assert (await wrapped.symbol_cache_stats("/repo"))["entries"] == 1
-        assert await wrapped.delete_symbol_cache("/repo", ["src/app.py"], scope_hash="s1") == 1
+        assert [row.path for row in await wrapped.list_symbol_cache(secret_root, scope_hash="s1")] == [secret_path]
+        assert await wrapped.prune_symbol_cache(secret_root, 5) == 0
+        assert (await wrapped.symbol_cache_stats(secret_root))["entries"] == 1
+        assert await wrapped.delete_symbol_cache(secret_root, [secret_path], scope_hash="s1") == 1
     finally:
         await inner.close()
 
@@ -474,3 +482,33 @@ async def test_symbol_cache_metadata_and_helpers_round_trip(tmp_path: Path) -> N
             SymbolCache(inner, root, max_entries=True)  # type: ignore[arg-type]
     finally:
         await inner.close()
+
+
+async def test_concurrent_prune_is_atomic_and_reports_actual_deletions(store: OrchidSQLiteCodingStore) -> None:
+    for index in range(5):
+        await store.put_symbol_cache(
+            _entry_with(
+                path=f"src/f{index}.py",
+                sha256=str(index) * 64,
+                updated_at=f"2026-12-11T0{index}:00:00+00:00",
+                last_used_at=f"2026-12-11T0{index}:00:00+00:00",
+            )
+        )
+
+    results = await asyncio.gather(
+        store.prune_symbol_cache("/repo", 2),
+        store.prune_symbol_cache("/repo", 2),
+        store.prune_symbol_cache("/repo", 2),
+    )
+
+    assert sum(results) == 3
+    assert len(await store.list_symbol_cache("/repo")) == 2
+    assert (await store.symbol_cache_stats("/repo"))["entries"] == 2
+
+
+async def test_put_symbol_cache_validates_metadata_types(store: OrchidSQLiteCodingStore) -> None:
+    for field_name in ("backend_version", "scope_hash", "target_include_hash", "target_exclude_hash"):
+        entry = _entry_with()
+        object.__setattr__(entry, field_name, 123)
+        with pytest.raises(ValueError, match=field_name):
+            await store.put_symbol_cache(entry)

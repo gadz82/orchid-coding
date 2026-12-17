@@ -361,6 +361,7 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         self._connection: aiosqlite.Connection | None = None
         self._open_lock = asyncio.Lock()
         self._event_lock = asyncio.Lock()
+        self._symbol_cache_lock = asyncio.Lock()
 
     @property
     def path(self) -> Path:
@@ -1141,32 +1142,47 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         return None if row is None else _symbol_cache_from_row(row)
 
     async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
+        for field_name in (
+            "repo_root",
+            "path",
+            "sha256",
+            "updated_at",
+            "backend_version",
+            "scope_hash",
+            "target_include_hash",
+            "target_exclude_hash",
+        ):
+            if not isinstance(getattr(entry, field_name), str):
+                raise ValueError(f"symbol cache {field_name} must be a string")  # noqa: TRY004
+        if entry.last_used_at is not None and not isinstance(entry.last_used_at, str):
+            raise ValueError("symbol cache last_used_at must be a string or None")
         connection = self._conn()
-        await connection.execute(
-            "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 <> ?",
-            (entry.repo_root, entry.path, entry.sha256),
-        )
-        await connection.execute(
-            """
-            INSERT OR REPLACE INTO coding_symbol_cache (
-                repo_root, path, sha256, symbols, updated_at,
-                backend_version, scope_hash, target_include_hash, target_exclude_hash, last_used_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                entry.repo_root,
-                entry.path,
-                entry.sha256,
-                _dump_json(dict(entry.symbols)),
-                entry.updated_at,
-                entry.backend_version,
-                entry.scope_hash,
-                entry.target_include_hash,
-                entry.target_exclude_hash,
-                entry.last_used_at,
-            ),
-        )
-        await connection.commit()
+        async with self._symbol_cache_lock:
+            await connection.execute(
+                "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 <> ?",
+                (entry.repo_root, entry.path, entry.sha256),
+            )
+            await connection.execute(
+                """
+                INSERT OR REPLACE INTO coding_symbol_cache (
+                    repo_root, path, sha256, symbols, updated_at,
+                    backend_version, scope_hash, target_include_hash, target_exclude_hash, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.repo_root,
+                    entry.path,
+                    entry.sha256,
+                    _dump_json(dict(entry.symbols)),
+                    entry.updated_at,
+                    entry.backend_version,
+                    entry.scope_hash,
+                    entry.target_include_hash,
+                    entry.target_exclude_hash,
+                    entry.last_used_at,
+                ),
+            )
+            await connection.commit()
         return entry
 
     async def list_symbol_cache(
@@ -1219,48 +1235,40 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         if backend_version:
             extra_filters.append("backend_version = ?")
             extra_values.append(backend_version)
-        for start in range(0, len(materialised), 500):
-            chunk = materialised[start : start + 500]
-            placeholders = ", ".join("?" for _ in chunk)
-            clauses = ["repo_root = ?", f"path IN ({placeholders})", *extra_filters]
-            cursor = await connection.execute(
-                f"DELETE FROM coding_symbol_cache WHERE {' AND '.join(clauses)}",
-                [repo_root, *chunk, *extra_values],
-            )
-            deleted += max(0, cursor.rowcount)
-        await connection.commit()
+        async with self._symbol_cache_lock:
+            for start in range(0, len(materialised), 500):
+                chunk = materialised[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                clauses = ["repo_root = ?", f"path IN ({placeholders})", *extra_filters]
+                cursor = await connection.execute(
+                    f"DELETE FROM coding_symbol_cache WHERE {' AND '.join(clauses)}",
+                    [repo_root, *chunk, *extra_values],
+                )
+                deleted += max(0, cursor.rowcount)
+            await connection.commit()
         return deleted
 
     async def prune_symbol_cache(self, repo_root: str, max_entries: int) -> int:
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
             raise ValueError("max_entries must be a positive integer")
         connection = self._conn()
-        count_row = await self._fetchone(
-            "SELECT COUNT(*) AS total FROM coding_symbol_cache WHERE repo_root = ?",
-            (repo_root,),
-        )
-        total = int(count_row["total"] if count_row is not None else 0)
-        overflow = total - max_entries
-        if overflow <= 0:
-            return 0
-        rows = await self._fetchall(
-            """
-            SELECT path, sha256 FROM coding_symbol_cache
-            WHERE repo_root = ?
-            ORDER BY COALESCE(last_used_at, updated_at) ASC, updated_at ASC,
-                     path ASC, sha256 ASC
-            LIMIT ?
-            """,
-            (repo_root, overflow),
-        )
-        if not rows:
-            return 0
-        await connection.executemany(
-            "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 = ?",
-            [(repo_root, row["path"], row["sha256"]) for row in rows],
-        )
-        await connection.commit()
-        return len(rows)
+        async with self._symbol_cache_lock:
+            cursor = await connection.execute(
+                """
+                DELETE FROM coding_symbol_cache
+                WHERE rowid IN (
+                    SELECT rowid FROM coding_symbol_cache
+                    WHERE repo_root = ?
+                    ORDER BY COALESCE(last_used_at, updated_at) ASC, updated_at ASC,
+                             path ASC, sha256 ASC
+                    LIMIT MAX(0, (SELECT COUNT(*) FROM coding_symbol_cache WHERE repo_root = ?) - ?)
+                )
+                """,
+                (repo_root, repo_root, max_entries),
+            )
+            removed = max(0, cursor.rowcount)
+            await connection.commit()
+        return removed
 
     async def symbol_cache_stats(self, repo_root: str | None = None) -> dict[str, int]:
         if repo_root is not None and not isinstance(repo_root, str):

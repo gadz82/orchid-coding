@@ -448,7 +448,7 @@ fingerprinting runs only when a writer is configured.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `max_entries` | int >= 1 | `50000` | Maximum cached symbol entries retained per repository after eviction; old entries are pruned by least-recent use/update time. |
+| `max_entries` | int >= 1 | `50000` | Maximum cached symbol entries retained per repository after eviction; oldest entries by recorded `last_used_at` (set at put) falling back to `updated_at` are pruned deterministically. Reads do not rewrite timestamps. |
 
 The SQLite symbol cache (`coding_symbol_cache`) is extended additively by migration v006 with
 versioned/scope metadata: `backend_version`, `scope_hash`, `target_include_hash`,

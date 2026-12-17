@@ -314,12 +314,7 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
         return await self._inner.put_symbol_cache(
-            replace(
-                entry,
-                repo_root=redact_value(entry.repo_root),
-                path=redact_value(entry.path),
-                symbols=redact_value(entry.symbols),
-            ),
+            replace(entry, symbols=redact_value(entry.symbols)),
         )
 
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
