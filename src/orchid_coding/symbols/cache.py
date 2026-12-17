@@ -1,13 +1,15 @@
-"""Store-backed symbol cache: one parsed file per repository, path and hash.
+"""Store-backed symbol cache: versioned, scope-aware and bounded.
 
 The cache lives in the coding database, never in the worktree, so a rebuild
 never dirties ``git status``. A content-hash change is a miss and re-parses only
 that file; the adapter drops older hashes for the same path so the table keeps
-one current entry per file.
+one current entry per file. v2 adds optional backend-version/scope/target-hash
+key metadata, batch helpers for incremental refresh and bounded eviction.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,8 @@ from ..store.base import CodingSymbolCache, OrchidCodingStore
 from .repo_map import FileEntry
 
 __all__ = ["SymbolCache"]
+
+DEFAULT_MAX_ENTRIES = 50_000
 
 
 def _iso(at: datetime) -> str:
@@ -33,6 +37,13 @@ def _clock_now(clock: Any) -> datetime:
     raise TypeError("the symbol cache clock must be callable or expose now()")
 
 
+def _metadata_text(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")  # noqa: TRY004 - public validation
+    return value
+
+
+# ORCHID-MEM: 01a282ec-3d57-770a-910c-eaf76f0802b5 — Versioned/scope-aware symbol cache facade with bounded eviction and metadata-only stats.
 class SymbolCache:
     """Persist and retrieve parsed ``FileEntry`` values through the store."""
 
@@ -41,27 +52,114 @@ class SymbolCache:
         store: OrchidCodingStore,
         repo_root: str | Path,
         *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+        max_entries: int = DEFAULT_MAX_ENTRIES,
         clock: Any | None = None,
     ) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+            raise ValueError("max_entries must be a non-negative integer")
         self._store = store
         self._repo_root = str(Path(repo_root).expanduser().resolve())
+        self._backend_version = _metadata_text(backend_version, "backend_version")
+        self._scope_hash = _metadata_text(scope_hash, "scope_hash")
+        self._target_include_hash = _metadata_text(target_include_hash, "target_include_hash")
+        self._target_exclude_hash = _metadata_text(target_exclude_hash, "target_exclude_hash")
+        self._max_entries = max_entries
         self._clock = clock or (lambda: datetime.now(UTC))
         self.hits = 0
         self.misses = 0
+        self.evicted = 0
+        self.parsed = 0
+        self.entries = 0
 
     @property
     def repo_root(self) -> str:
         return self._repo_root
 
+    @property
+    def store(self) -> OrchidCodingStore:
+        return self._store
+
+    @property
+    def backend_version(self) -> str:
+        return self._backend_version
+
+    @property
+    def scope_hash(self) -> str:
+        return self._scope_hash
+
+    @property
+    def target_include_hash(self) -> str:
+        return self._target_include_hash
+
+    @property
+    def target_exclude_hash(self) -> str:
+        return self._target_exclude_hash
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    def _has_key_metadata(self) -> bool:
+        return bool(self._backend_version or self._scope_hash or self._target_include_hash or self._target_exclude_hash)
+
+    def stats(self) -> dict[str, int]:
+        """Return metadata-only counters; never symbol bodies or payloads."""
+
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "entries": self.entries,
+            "evicted": self.evicted,
+            "parsed": self.parsed,
+        }
+
+    async def _refresh_entries(self) -> None:
+        stats_method = getattr(self._store, "symbol_cache_stats", None)
+        if not callable(stats_method):
+            return
+        try:
+            stats = await stats_method(self._repo_root)
+        except (AttributeError, NotImplementedError, TypeError):
+            return
+        if isinstance(stats, dict):
+            self.entries = int(stats.get("entries", self.entries))
+
     async def get(self, path: str, sha256: str) -> FileEntry | None:
         try:
-            row = await self._store.get_symbol_cache(self._repo_root, path, sha256)
+            if self._has_key_metadata():
+                row = await self._store.get_symbol_cache(
+                    self._repo_root,
+                    path,
+                    sha256,
+                    backend_version=self._backend_version,
+                    scope_hash=self._scope_hash,
+                    target_include_hash=self._target_include_hash,
+                    target_exclude_hash=self._target_exclude_hash,
+                )
+            else:
+                row = await self._store.get_symbol_cache(self._repo_root, path, sha256)
         except (ValueError, TypeError, KeyError):
             # A disposable cache entry must never break a rebuild; a store row
             # with invalid JSON is a miss and the fresh parse replaces it.
             self.misses += 1
             return None
         if row is None:
+            self.misses += 1
+            return None
+        if self._backend_version and row.backend_version != self._backend_version:
+            self.misses += 1
+            return None
+        if self._scope_hash and row.scope_hash != self._scope_hash:
+            self.misses += 1
+            return None
+        if self._target_include_hash and row.target_include_hash != self._target_include_hash:
+            self.misses += 1
+            return None
+        if self._target_exclude_hash and row.target_exclude_hash != self._target_exclude_hash:
             self.misses += 1
             return None
         try:
@@ -76,12 +174,71 @@ class SymbolCache:
         return entry
 
     async def put(self, path: str, sha256: str, entry: FileEntry) -> None:
+        now = _iso(_clock_now(self._clock))
         await self._store.put_symbol_cache(
             CodingSymbolCache(
                 repo_root=self._repo_root,
                 path=path,
                 sha256=sha256,
                 symbols=entry.to_payload(),
-                updated_at=_iso(_clock_now(self._clock)),
+                updated_at=now,
+                backend_version=self._backend_version,
+                scope_hash=self._scope_hash,
+                target_include_hash=self._target_include_hash,
+                target_exclude_hash=self._target_exclude_hash,
+                last_used_at=now,
             )
         )
+        self.parsed += 1
+        if self._max_entries > 0:
+            prune_method = getattr(self._store, "prune_symbol_cache", None)
+            if callable(prune_method):
+                removed = await prune_method(self._repo_root, self._max_entries)
+                self.evicted += max(0, int(removed))
+        await self._refresh_entries()
+
+    async def list_entries(
+        self,
+        *,
+        scope_hash: str | None = None,
+        backend_version: str | None = None,
+    ) -> list[CodingSymbolCache]:
+        """Batch-list cached rows for this repo (optionally narrowed to a scope/version)."""
+
+        list_method = getattr(self._store, "list_symbol_cache", None)
+        if not callable(list_method):
+            return []
+        return await list_method(
+            self._repo_root,
+            scope_hash=self._scope_hash if scope_hash is None else scope_hash,
+            backend_version=self._backend_version if backend_version is None else backend_version,
+        )
+
+    async def delete(self, paths: Sequence[str]) -> int:
+        """Delete cached rows for the given paths in this cache's scope/version."""
+
+        delete_method = getattr(self._store, "delete_symbol_cache", None)
+        if not callable(delete_method):
+            return 0
+        removed = await delete_method(
+            self._repo_root,
+            paths,
+            scope_hash=self._scope_hash,
+            backend_version=self._backend_version,
+        )
+        await self._refresh_entries()
+        return int(removed)
+
+    async def prune(self, max_entries: int | None = None) -> int:
+        """Evict oldest rows beyond the configured bound and return the number removed."""
+
+        bound = self._max_entries if max_entries is None else max_entries
+        if isinstance(bound, bool) or not isinstance(bound, int) or bound <= 0:
+            raise ValueError("max_entries must be a positive integer")
+        prune_method = getattr(self._store, "prune_symbol_cache", None)
+        if not callable(prune_method):
+            return 0
+        removed = int(await prune_method(self._repo_root, bound))
+        self.evicted += max(0, removed)
+        await self._refresh_entries()
+        return removed

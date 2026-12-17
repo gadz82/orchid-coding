@@ -213,7 +213,7 @@ async def test_v004_database_upgrades_to_v005_idempotently(tmp_path: Path) -> No
         indexes = {row[1] for row in connection.execute("PRAGMA index_list(coding_run_events)")}
     finally:
         connection.close()
-    assert [version for (version,) in versions] == ["001", "002", "003", "004", "005"]
+    assert [version for (version,) in versions] == ["001", "002", "003", "004", "005", "006"]
     assert columns == {"run_id", "seq", "event_type", "payload", "created_at"}
     assert fks == []
     assert "coding_run_events_run_seq_idx" in indexes

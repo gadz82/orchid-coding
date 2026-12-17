@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
 import pytest_asyncio
 
 from orchid_coding.store import OrchidSQLiteCodingStore
@@ -131,3 +133,344 @@ async def test_the_payload_is_json_serialisable(store: OrchidSQLiteCodingStore) 
     assert found is not None
     assert isinstance(found.symbols, dict)
     assert found.symbols["imports"] == ["src.models"]
+
+
+def _entry_with(
+    *,
+    repo_root: str = "/repo",
+    path: str = "src/app.py",
+    sha256: str = "a" * 64,
+    updated_at: str = NOW,
+    backend_version: str = "",
+    scope_hash: str = "",
+    target_include_hash: str = "",
+    target_exclude_hash: str = "",
+    last_used_at: str | None = None,
+    symbols: dict[str, Any] | None = None,
+) -> CodingSymbolCache:
+    return CodingSymbolCache(
+        repo_root=repo_root,
+        path=path,
+        sha256=sha256,
+        symbols=symbols
+        or {
+            "path": path,
+            "module_doc": "",
+            "imports": [],
+            "symbols": [{"qualname": "main", "kind": "function"}],
+            "resolved_by": "python",
+        },
+        updated_at=updated_at,
+        backend_version=backend_version,
+        scope_hash=scope_hash,
+        target_include_hash=target_include_hash,
+        target_exclude_hash=target_exclude_hash,
+        last_used_at=last_used_at,
+    )
+
+
+async def test_extended_metadata_round_trip_and_key_filtering(store: OrchidSQLiteCodingStore) -> None:
+    entry = _entry_with(
+        backend_version="backend-v2",
+        scope_hash="scope-a",
+        target_include_hash="inc-a",
+        target_exclude_hash="exc-a",
+        last_used_at=LATER,
+    )
+    await store.put_symbol_cache(entry)
+
+    found = await store.get_symbol_cache(
+        "/repo",
+        "src/app.py",
+        "a" * 64,
+        backend_version="backend-v2",
+        scope_hash="scope-a",
+        target_include_hash="inc-a",
+        target_exclude_hash="exc-a",
+    )
+    assert found == entry
+    assert found is not None
+    assert found.last_used_at == LATER
+    assert found.backend_version == "backend-v2"
+    assert found.scope_hash == "scope-a"
+    assert found.target_include_hash == "inc-a"
+    assert found.target_exclude_hash == "exc-a"
+
+    # Non-matching version/scope/target metadata is a miss.
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, backend_version="backend-v1") is None
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, scope_hash="other") is None
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, target_include_hash="other") is None
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, target_exclude_hash="other") is None
+    # Empty metadata remains the legacy lookup and matches the row.
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64) == entry
+
+
+async def test_legacy_rows_with_empty_metadata_are_misses_for_versioned_lookups(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    legacy = _entry()
+    await store.put_symbol_cache(legacy)
+
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, backend_version="v1") is None
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64, scope_hash="scope-a") is None
+    assert await store.get_symbol_cache("/repo", "src/app.py", "a" * 64) == legacy
+
+
+async def test_list_symbol_cache_filters_repo_scope_and_backend(store: OrchidSQLiteCodingStore) -> None:
+    await store.put_symbol_cache(
+        _entry_with(path="src/a.py", sha256="a" * 64, backend_version="v1", scope_hash="scope-a")
+    )
+    await store.put_symbol_cache(
+        _entry_with(path="src/b.py", sha256="b" * 64, backend_version="v1", scope_hash="scope-a")
+    )
+    await store.put_symbol_cache(
+        _entry_with(path="src/c.py", sha256="c" * 64, backend_version="v2", scope_hash="scope-a")
+    )
+    await store.put_symbol_cache(
+        _entry_with(repo_root="/other", path="src/d.py", sha256="d" * 64, backend_version="v1", scope_hash="scope-a")
+    )
+
+    assert [row.path for row in await store.list_symbol_cache("/repo")] == [
+        "src/a.py",
+        "src/b.py",
+        "src/c.py",
+    ]
+    assert [row.path for row in await store.list_symbol_cache("/repo", scope_hash="scope-a")] == [
+        "src/a.py",
+        "src/b.py",
+        "src/c.py",
+    ]
+    assert [row.path for row in await store.list_symbol_cache("/repo", backend_version="v1")] == [
+        "src/a.py",
+        "src/b.py",
+    ]
+    assert [row.path for row in await store.list_symbol_cache("/repo", scope_hash="scope-a", backend_version="v2")] == [
+        "src/c.py"
+    ]
+    assert await store.list_symbol_cache("/repo", scope_hash="missing") == []
+
+
+async def test_delete_symbol_cache_batches_paths_and_filters_keys(store: OrchidSQLiteCodingStore) -> None:
+    await store.put_symbol_cache(_entry_with(path="src/a.py", sha256="a" * 64, backend_version="v1", scope_hash="s1"))
+    await store.put_symbol_cache(_entry_with(path="src/b.py", sha256="b" * 64, backend_version="v1", scope_hash="s1"))
+    await store.put_symbol_cache(_entry_with(path="src/c.py", sha256="c" * 64, backend_version="v2", scope_hash="s1"))
+    await store.put_symbol_cache(_entry_with(path="src/d.py", sha256="d" * 64, backend_version="v1", scope_hash="s2"))
+
+    assert await store.delete_symbol_cache("/repo", [], scope_hash="s1") == 0
+    removed = await store.delete_symbol_cache("/repo", ["src/a.py", "src/b.py", "src/missing.py"], backend_version="v1")
+    assert removed == 2
+    assert [row.path for row in await store.list_symbol_cache("/repo")] == ["src/c.py", "src/d.py"]
+    assert await store.delete_symbol_cache("/repo", ["src/c.py"], scope_hash="s2") == 0
+    assert await store.delete_symbol_cache("/repo", ["src/c.py"], scope_hash="s1", backend_version="v2") == 1
+    assert [row.path for row in await store.list_symbol_cache("/repo")] == ["src/d.py"]
+
+
+async def test_prune_symbol_cache_evicts_oldest_with_deterministic_tie_breaker(
+    store: OrchidSQLiteCodingStore,
+) -> None:
+    await store.put_symbol_cache(_entry_with(path="src/c.py", sha256="c" * 64, updated_at=NOW, last_used_at=NOW))
+    await store.put_symbol_cache(_entry_with(path="src/a.py", sha256="a" * 64, updated_at=NOW, last_used_at=LATER))
+    await store.put_symbol_cache(_entry_with(path="src/b.py", sha256="b" * 64, updated_at=NOW, last_used_at=NOW))
+    await store.put_symbol_cache(
+        _entry_with(
+            path="src/d.py",
+            sha256="d" * 64,
+            updated_at="2026-12-11T11:00:00+00:00",
+            last_used_at="2026-12-11T11:00:00+00:00",
+        )
+    )
+
+    assert await store.prune_symbol_cache("/repo", 2) == 2
+    remaining = [row.path for row in await store.list_symbol_cache("/repo")]
+    # a.py has the newest last_used_at; d.py has the newest updated_at; b/c tie on both and path breaks it.
+    assert remaining == ["src/a.py", "src/d.py"]
+    assert await store.prune_symbol_cache("/repo", 2) == 0
+
+    for bad in (0, -1, True, "2"):
+        with pytest.raises(ValueError):
+            await store.prune_symbol_cache("/repo", bad)  # type: ignore[arg-type]
+
+
+async def test_symbol_cache_stats_report_counts_without_symbol_content(store: OrchidSQLiteCodingStore) -> None:
+    secret = "symbol-secret-body"
+    await store.put_symbol_cache(
+        _entry_with(
+            path="src/a.py",
+            sha256="a" * 64,
+            backend_version="v1",
+            scope_hash="s1",
+            symbols={"path": "src/a.py", "resolved_by": "text", "secret": secret},
+        )
+    )
+    await store.put_symbol_cache(_entry_with(path="src/b.py", sha256="b" * 64, backend_version="v1", scope_hash="s1"))
+    await store.put_symbol_cache(_entry_with(path="src/c.py", sha256="c" * 64, backend_version="v2", scope_hash="s2"))
+    await store.put_symbol_cache(_entry_with(repo_root="/other", path="src/d.py", sha256="d" * 64))
+
+    stats = await store.symbol_cache_stats("/repo")
+    assert stats == {"entries": 3, "scopes": 2}
+    assert secret not in repr(stats)
+    assert await store.symbol_cache_stats() == {"entries": 4, "scopes": 3}
+
+
+async def test_put_symbol_cache_redaction_and_redacting_wrapper_forwarding(tmp_path: Path) -> None:
+    from orchid_coding.store.redacting import RedactingCodingStore
+
+    inner = OrchidSQLiteCodingStore(tmp_path / "coding.db")
+    await inner.open()
+    try:
+        wrapped = RedactingCodingStore(inner)
+        entry = _entry_with(
+            backend_version="v1",
+            scope_hash="s1",
+            symbols={
+                "path": "src/app.py",
+                "resolved_by": "text",
+                "doc": "api_key=sk-secret1234567890abcdef",
+            },
+        )
+        await wrapped.put_symbol_cache(entry)
+        found = await wrapped.get_symbol_cache("/repo", "src/app.py", "a" * 64, backend_version="v1", scope_hash="s1")
+        assert found is not None
+        assert "sk-secret" not in repr(found.symbols)
+        assert [row.path for row in await wrapped.list_symbol_cache("/repo", scope_hash="s1")] == ["src/app.py"]
+        assert await wrapped.prune_symbol_cache("/repo", 5) == 0
+        assert (await wrapped.symbol_cache_stats("/repo"))["entries"] == 1
+        assert await wrapped.delete_symbol_cache("/repo", ["src/app.py"], scope_hash="s1") == 1
+    finally:
+        await inner.close()
+
+
+async def test_migration_v006_upgrades_v005_rows_idempotently_and_keeps_defaults(tmp_path: Path) -> None:
+    import aiosqlite
+
+    from orchid_coding.store.migrations import MIGRATIONS, v006_symbol_cache_metadata
+
+    path = tmp_path / "legacy.db"
+    async with aiosqlite.connect(path) as connection:
+        connection.row_factory = aiosqlite.Row
+        for migration in MIGRATIONS[:-1]:
+            await migration.up(connection)
+        await connection.execute(
+            "CREATE TABLE _coding_migrations (version TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', applied_at TEXT NOT NULL)"
+        )
+        await connection.executemany(
+            "INSERT INTO _coding_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+            [(migration.VERSION, migration.DESCRIPTION, NOW) for migration in MIGRATIONS[:-1]],
+        )
+        await connection.execute(
+            "INSERT INTO coding_symbol_cache (repo_root, path, sha256, symbols, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                "/repo",
+                "src/legacy.py",
+                "e" * 64,
+                '{"path":"src/legacy.py","resolved_by":"text","symbols":[]}',
+                NOW,
+            ),
+        )
+        await connection.commit()
+
+    store = OrchidSQLiteCodingStore(path)
+    await store.open()
+    try:
+        legacy = await store.get_symbol_cache("/repo", "src/legacy.py", "e" * 64)
+        assert legacy is not None
+        assert (legacy.backend_version, legacy.scope_hash) == ("", "")
+        assert legacy.target_include_hash == "" and legacy.target_exclude_hash == ""
+        assert legacy.last_used_at is None
+        connection = sqlite3.connect(path)
+        try:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(coding_symbol_cache)")}
+            indexes = {row[1] for row in connection.execute("PRAGMA index_list(coding_symbol_cache)")}
+        finally:
+            connection.close()
+        assert {
+            "backend_version",
+            "scope_hash",
+            "target_include_hash",
+            "target_exclude_hash",
+            "last_used_at",
+        } <= columns
+        assert "coding_symbol_cache_repo_scope_idx" in indexes
+        # Running up again is idempotent and keeps rows readable.
+        async with aiosqlite.connect(path) as connection:
+            await v006_symbol_cache_metadata.up(connection)
+    finally:
+        await store.close()
+
+
+async def test_migration_v006_register_is_last_and_versions_include_006(tmp_path: Path) -> None:
+    from orchid_coding.store.migrations import MIGRATIONS
+
+    assert [migration.VERSION for migration in MIGRATIONS] == ["001", "002", "003", "004", "005", "006"]
+
+
+async def test_symbol_cache_metadata_and_helpers_round_trip(tmp_path: Path) -> None:
+    from orchid_coding.symbols.cache import SymbolCache
+    from orchid_coding.symbols.repo_map import FileEntry
+
+    inner = OrchidSQLiteCodingStore(tmp_path / "cache.db")
+    await inner.open()
+    try:
+        root = tmp_path / "repo"
+        root.mkdir()
+        clock = lambda: datetime(2026, 12, 11, 9, 0, tzinfo=UTC)
+        cache = SymbolCache(
+            inner,
+            root,
+            backend_version="backend-v2",
+            scope_hash="scope-a",
+            target_include_hash="inc",
+            target_exclude_hash="exc",
+            max_entries=2,
+            clock=clock,
+        )
+        entry = FileEntry(
+            path="src/app.py",
+            module_doc="",
+            imports=(),
+            symbols=(),
+            resolved_by="python",
+        )
+        assert await cache.get("src/app.py", "a" * 64) is None
+        assert cache.misses == 1
+        await cache.put("src/app.py", "a" * 64, entry)
+        assert cache.parsed == 1
+        assert cache.entries == 1
+        assert await cache.get("src/app.py", "a" * 64) == entry
+        assert cache.hits == 1
+        row = (await inner.list_symbol_cache(str(root.resolve())))[0]
+        assert (row.backend_version, row.scope_hash) == ("backend-v2", "scope-a")
+        assert (row.target_include_hash, row.target_exclude_hash) == ("inc", "exc")
+        assert row.last_used_at is not None and row.updated_at == row.last_used_at
+
+        wrong_scope = SymbolCache(inner, root, backend_version="backend-v2", scope_hash="scope-b", max_entries=2)
+        assert await wrong_scope.get("src/app.py", "a" * 64) is None
+        assert wrong_scope.misses == 1
+
+        for index, path in enumerate(("src/one.py", "src/two.py"), start=1):
+            await cache.put(
+                path,
+                str(index) * 64,
+                FileEntry(path=path, module_doc="", imports=(), symbols=(), resolved_by="python"),
+            )
+        stats = cache.stats()
+        assert stats["entries"] == 2
+        assert stats["evicted"] >= 1
+        assert stats["parsed"] == 3
+        assert stats["hits"] == 1
+        assert stats["misses"] == 1
+        assert set(stats) == {"hits", "misses", "entries", "evicted", "parsed"}
+        listed = await cache.list_entries()
+        assert len(listed) == 2
+        assert all(row.scope_hash == "scope-a" for row in listed)
+        assert await cache.delete(["src/one.py"]) == 1
+        assert cache.entries == 1
+        assert await cache.prune() == 0
+        with pytest.raises(ValueError):
+            await cache.prune(0)
+        with pytest.raises(ValueError):
+            SymbolCache(inner, root, max_entries=-1)
+        with pytest.raises(ValueError):
+            SymbolCache(inner, root, max_entries=True)  # type: ignore[arg-type]
+    finally:
+        await inner.close()

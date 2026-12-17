@@ -113,6 +113,7 @@ in `docs/decisions.md`.
 | `compat` | object | — | `AGENTS.md`/`SKILL.md` loading, byte caps and skill paths. |
 | `memory` | object or null | `null` | Explicit memory promotion policy; disabled unless configured. |
 | `rag` | object | — | Opt-in code RAG symbol chunker settings. |
+| `cache` | object | — | Bounded symbol-cache retention (`max_entries`). |
 | `mcp_servers` | list | `[]` | Declared local stdio MCP servers for coding runs. |
 
 ## `workspace`
@@ -442,6 +443,23 @@ metadata including `lineno` clipped). Stale, escaping, invalid-path or cross-ten
 excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are made, and file
 fingerprinting runs only when a writer is configured.
 
+
+## `cache`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `max_entries` | int >= 1 | `50000` | Maximum cached symbol entries retained per repository after eviction; old entries are pruned by least-recent use/update time. |
+
+The SQLite symbol cache (`coding_symbol_cache`) is extended additively by migration v006 with
+versioned/scope metadata: `backend_version`, `scope_hash`, `target_include_hash`,
+`target_exclude_hash` and `last_used_at`, plus index
+`coding_symbol_cache_repo_scope_idx (repo_root, scope_hash, backend_version)`. Existing rows load
+with empty/default metadata; versioned or scoped lookups treat legacy empty-metadata rows as
+misses and reparse/repopulate safely. `SymbolCache` accepts optional backend/scope/target-hash
+keys, `max_entries` and a clock, exposes bounded eviction (`evicted`/`entries`/`parsed` counters
+and metadata-only `stats()`) and batch list/delete/prune helpers. Key metadata, symbols payload
+and redaction boundaries are unchanged: no source bodies are stored and `RedactingCodingStore`
+still redacts writes.
 
 ## Integration surfaces (outside the `coding:` block)
 

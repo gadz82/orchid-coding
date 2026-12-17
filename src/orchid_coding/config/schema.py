@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .globs import GlobPatternError, compile_pattern
 
 __all__ = [
+    "CacheConfig",
     "CodingConfig",
     "CompatConfig",
     "ContextConfig",
@@ -319,6 +320,12 @@ class ReviewConfig(StrictModel):
     pool: ReviewPoolConfig | None = None
 
 
+class CacheConfig(StrictModel):
+    """Bounded symbol-cache retention; incremental refresh uses it when configured."""
+
+    max_entries: int = Field(default=50_000, ge=1)
+
+
 class LimitsConfig(StrictModel):
     """Per-run and per-task ceilings; every limit is positive."""
 
@@ -612,6 +619,7 @@ class CodingConfig(StrictModel):
     compat: CompatConfig = Field(default_factory=CompatConfig)
     memory: MemoryConfig | None = None
     rag: RagConfig = Field(default_factory=RagConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

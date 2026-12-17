@@ -1061,3 +1061,15 @@ def test_loader_uses_preset_and_reports_missing_models_when_no_files_exist(
     assert loaded.config.workspace.repository == repo.resolve()
     assert loaded.missing_models == ("planner", "implementer", "verifier")
     assert loaded.resolved_models == {}
+
+
+def test_cache_block_defaults_and_validation() -> None:
+    config = CodingConfig.model_validate(coding())
+    assert config.cache.max_entries == 50_000
+
+    configured = CodingConfig.model_validate(coding(cache={"max_entries": 10}))
+    assert configured.cache.max_entries == 10
+
+    for bad in ({"max_entries": 0}, {"max_entries": -1}, {"max_entries": "many"}, {"bogus": 1}):
+        with pytest.raises(ValidationError):
+            CodingConfig.model_validate(coding(cache=bad))
