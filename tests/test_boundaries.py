@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1] / "src" / "orchid_coding"
@@ -36,16 +36,6 @@ FORBIDDEN_PROVIDER_PACKAGES = {
     "openai",
     "vertexai",
 }
-FORBIDDEN_PROVIDER_PREFIXES = (
-    "langchain_anthropic",
-    "langchain_cohere",
-    "langchain_community",
-    "langchain_google",
-    "langchain_groq",
-    "langchain_mistralai",
-    "langchain_ollama",
-    "langchain_openai",
-)
 V2_STDLIB_ONLY_MODULES = (
     "report/integrity.py",
     "cli/theme.py",
@@ -54,6 +44,8 @@ V2_STDLIB_ONLY_MODULES = (
     "cli/progress.py",
 )
 V2_PUBLIC_FRAMEWORK_MODULES = (
+    "config/preset.py",
+    "cli/render.py",
     "council/__init__.py",
     "council/agents.py",
     "council/judge.py",
@@ -142,39 +134,120 @@ def test_store_base_is_stdlib_only() -> None:
     assert non_stdlib == []
 
 
-def _dynamic_import_targets(path: Path) -> Iterator[str]:
-    """Yield constant module names passed to importlib.import_module/__import__."""
+def _resolve_from_targets(
+    module_parts: Sequence[str],
+    level: int,
+    module: str | None,
+    aliases: Sequence[str] = (),
+) -> list[str]:
+    """Resolve a relative ImportFrom (including ``from .. import alias``) to modules."""
 
+    if level == 0:
+        if module is None:
+            return [alias for alias in aliases]
+        return [module]
+    package = list(module_parts[:-1])
+    drop = level - 1
+    base_parts = (
+        package[: len(package) - drop] if drop and drop <= len(package) else ([] if drop > len(package) else package)
+    )
+    base = ".".join(base_parts)
+    if module:
+        return [f"{base}.{module}" if base else module]
+    return [f"{base}.{alias}" if base else alias for alias in aliases]
+
+
+def _resolved_imports(path: Path) -> Iterator[str]:
+    """Yield absolute module targets, resolving relative imports and alias imports."""
+
+    module_parts = list(path.resolve().relative_to(PACKAGE_ROOT.parent).with_suffix("").parts)
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                yield from _resolve_from_targets(
+                    module_parts,
+                    node.level,
+                    node.module,
+                    tuple(alias.name for alias in node.names),
+                )
+            elif node.module:
+                yield node.module
+
+
+def _dynamic_import_calls(path: Path) -> Iterator[tuple[str | None, bool]]:
+    """Yield ``(constant_target, is_variable)`` for dynamic import calls."""
+
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    func_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib.import_module":
+                    func_aliases.add(alias.asname or "import_module")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
+            for alias in node.names:
+                if alias.name in {"import_module", "__import__"}:
+                    func_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "builtins":
+            for alias in node.names:
+                if alias.name == "__import__":
+                    func_aliases.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
         func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
-        if name not in {"import_module", "__import__"}:
+        if isinstance(func, ast.Name):
+            is_dynamic = func.id in {"import_module", "__import__"} or func.id in func_aliases
+        elif isinstance(func, ast.Attribute):
+            is_dynamic = func.attr in {"import_module", "__import__"}
+        else:
+            is_dynamic = False
+        if not is_dynamic:
             continue
-        first = node.args[0]
-        if isinstance(first, ast.Constant) and isinstance(first.value, str):
-            yield first.value
+        target_node: ast.AST | None = node.args[0] if node.args else None
+        if target_node is None:
+            keyword = next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            target_node = keyword
+        if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+            yield target_node.value, False
+        else:
+            yield None, True
 
 
 def _is_provider_module(module: str) -> bool:
     root = module.split(".")[0]
-    return root in FORBIDDEN_PROVIDER_PACKAGES or any(
-        module == prefix or module.startswith(f"{prefix}.") for prefix in FORBIDDEN_PROVIDER_PREFIXES
-    )
+    if root == "langchain_core":
+        return False
+    if root == "langchain" or root.startswith("langchain_"):
+        return True
+    return root in FORBIDDEN_PROVIDER_PACKAGES
 
 
 def test_provider_and_vendor_ai_packages_are_never_imported() -> None:
     offenders: list[str] = []
+    variable_dynamic_allowlist = {"edit/tree_sitter_editor.py"}
     for path in _source_files():
         relative = path.relative_to(PACKAGE_ROOT).as_posix()
-        for module, is_relative in _imports(path):
-            if not is_relative and _is_provider_module(module):
+        for module in _resolved_imports(path):
+            if _is_provider_module(module):
                 offenders.append(f"{relative} imports provider {module}")
-        for target in _dynamic_import_targets(path):
+        for target, is_variable in _dynamic_import_calls(path):
+            if is_variable:
+                if relative not in variable_dynamic_allowlist:
+                    offenders.append(f"{relative} dynamically imports an uninspected variable module")
+                continue
+            assert target is not None
             if _is_provider_module(target):
                 offenders.append(f"{relative} dynamically imports provider {target}")
+            root = target.split(".")[0]
+            if root in FORBIDDEN_PACKAGES and not (root == "docker" and relative == "sandbox/docker.py"):
+                offenders.append(f"{relative} dynamically imports {target}")
+            if root in {"orchid_api", "orchid_cli"}:
+                offenders.append(f"{relative} dynamically imports {target}")
 
     assert offenders == []
 
@@ -199,14 +272,17 @@ def test_api_and_cli_never_import_each_other() -> None:
         if relative.parts[0] not in {"api", "cli"}:
             continue
         other = "cli" if relative.parts[0] == "api" else "api"
-        for module, is_relative in _imports(path):
-            root = module.split(".")[0]
-            if root == f"orchid_coding.{other}" or root == other and is_relative:
-                offenders.append(f"{relative.as_posix()} imports {module}")
-            if not is_relative and module.startswith(f"orchid_coding.{other}"):
+        for module in _resolved_imports(path):
+            if module == f"orchid_coding.{other}" or module.startswith(f"orchid_coding.{other}."):
                 offenders.append(f"{relative.as_posix()} imports {module}")
 
     assert offenders == []
+
+
+def test_relative_import_resolution_catches_from_package_alias_bypasses() -> None:
+    assert _resolve_from_targets(["orchid_coding", "api", "router"], 2, None, ("cli",)) == ["orchid_coding.cli"]
+    assert _resolve_from_targets(["orchid_coding", "cli", "app"], 2, None, ("api",)) == ["orchid_coding.api"]
+    assert _resolve_from_targets(["orchid_coding", "api", "router"], 1, "cli", ("app",)) == ["orchid_coding.api.cli"]
 
 
 def test_package_import_does_not_load_optional_or_provider_modules(tmp_path: Path) -> None:
@@ -285,6 +361,7 @@ def test_v2_framework_modules_only_import_public_orchid_ai_and_stdlib() -> None:
 def test_runtime_dependencies_and_optional_extras_are_unchanged() -> None:
     project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
 
+    assert project["requires-python"] == ">=3.11"
     assert project["dependencies"] == [
         "orchid-ai>=1.15.0",
         "pydantic>=2,<3",
@@ -292,5 +369,21 @@ def test_runtime_dependencies_and_optional_extras_are_unchanged() -> None:
         "aiosqlite>=0.20,<1",
         "pyyaml>=6,<7",
     ]
-    extras = project["optional-dependencies"]
-    assert set(extras) == {"docker", "api", "treesitter", "dev"}
+    assert project["optional-dependencies"] == {
+        "docker": ["docker>=7,<8"],
+        "api": ["fastapi>=0.115,<1"],
+        "treesitter": [
+            "tree-sitter>=0.25,<0.26",
+            "tree-sitter-go>=0.25,<0.26",
+            "tree-sitter-javascript>=0.25,<0.26",
+            "tree-sitter-rust>=0.24,<0.25",
+            "tree-sitter-typescript>=0.23,<0.24",
+        ],
+        "dev": [
+            "fastapi>=0.115,<1",
+            "pytest>=8.0",
+            "pytest-asyncio>=0.25.0",
+            "pytest-cov>=6.0",
+            "ruff>=0.9.0",
+        ],
+    }

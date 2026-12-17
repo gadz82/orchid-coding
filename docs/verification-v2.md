@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-17
 - **Environment:** macOS 27.2.1 (darwin), Python 3.13.15 (shared `workspace-py/orchid-coding/.venv`), pytest 9.2.0, Ruff 0.17.6; Docker available for the recorded benchmark integration checks.
-- **Commits:** root repository `f8bbbf3` on `feat/coding-v2-preset-cli-ux`; `workspace-py/orchid-coding` integration branch `feat/coding-v2-preset-cli-ux` at base `c1b7ec3`. P-142 adds tests and documentation on that base; the P-142 merge commit and outbox report are recorded under `.knowledge/iterations/2026-12-16-ship-orchid-coding-v2-default-agent-preset-cli-r/plan/prompts/_bus/outbox/P-142/`.
+- **Commits:** root repository `f8bbbf3` on `feat/coding-v2-preset-cli-ux`; `workspace-py/orchid-coding` integration branch `feat/coding-v2-preset-cli-ux` at base `c1b7ec3`. P-142 adds tests and documentation on a prompt branch over that base; the final P-142 commit/merge SHA and outbox report are recorded at merge/closure under `.knowledge/iterations/2026-12-16-ship-orchid-coding-v2-default-agent-preset-cli-r/plan/prompts/_bus/outbox/P-142/`.
 - **Scope:** final compatibility/boundary tests and documentation alignment only; no source, benchmark fixture, threshold or P-127 live evidence changes.
 
 ## Commands and observed results
@@ -14,7 +14,7 @@ cd workspace-py/orchid-coding
 PYTHONPATH=src .venv/bin/python -m pytest tests -q --no-cov
 ```
 
-Observed: **1912 passed, 1 skipped in 162.03s**.
+Observed: **1914 passed, 1 skipped in 150.23s**.
 
 ### 2. Ruff
 
@@ -33,7 +33,7 @@ cd workspace-py/orchid-coding
 PYTHONPATH=src .venv/bin/python -m pytest tests/test_boundaries.py tests/test_v1_compatibility.py tests/test_v2_contracts.py -q --no-cov
 ```
 
-Observed: **26 passed in 4.00s**. These cover static package/provider/FastAPI/Docker/dependency boundaries, v0/v1 compatibility defaults, preset/model fail-closed resolution, decision-point validation, CLI JSON/exit-code/additive command matrix, v001–v006 ordered/idempotent migrations with legacy rows and redacted additive store methods, router event/report registration/tenant contract, opt-out council/review/cache/promotion paths and unsigned report digest verification.
+Observed: **28 passed in 4.00s**. These cover static package/provider/FastAPI/Docker/dependency boundaries, v0/v1 compatibility defaults, preset/model fail-closed composition (`model_not_configured` exit 2 and no worktree), decision-point validation, CLI JSON/exit-code/additive command matrix, v001–v006 ordered/idempotent migrations with legacy rows and redacted additive store methods, router event/report registration/tenant contract, opt-out paths (council absent, review off and single-reviewer `pool=None`, incremental cache corrupt-row fallback, promotion gate/defaults) and unsigned report digest verification.
 
 ### 4. Recorded benchmark gate
 
@@ -61,7 +61,7 @@ node node_modules/orchid-sdd/bin/orchid-sdd.mjs lint --check
 node node_modules/orchid-sdd/bin/orchid-sdd.mjs dependencies check
 ```
 
-Observed lint: **97 error(s), 4 warning(s)** (exit 1), all pre-existing and outside P-142: infrastructure comment-length errors under `workspace-py/orchid-infrastructure`, duplicate-anchor errors between `orchid-website/` and `workspace-py/orchid/` copies, one pre-existing missing docblock target (`orchid-website/src/nav.ts`), and 4 CodeUnit warnings (1 pre-existing + 3 stray P-136 CodeUnits). The run contains no error for `workspace-py/orchid-coding`, the P-142 tests/docs, or the P-141 docblock/anchor (`01a2832e-a5fb-7ccf-88df-7462be260918`); this is the same pre-existing 97/4 debt baseline noted before P-142. The prompt's expected 25 infra comment-length errors are a subset of this broader workspace lint debt; no new lint errors were introduced here.
+Observed lint: **97 error(s), 4 warning(s)** (exit 1), all pre-existing and outside P-142: infrastructure comment-length errors under `workspace-py/orchid-infrastructure`, duplicate-anchor errors between `orchid-website/` and `workspace-py/orchid/` copies, one pre-existing missing docblock target (`orchid-website/src/nav.ts`), and 4 CodeUnit warnings (1 pre-existing + 3 stray P-136 CodeUnits). The run contains no error for `workspace-py/orchid-coding`, the P-142 tests/docs, or the P-141 docblock/anchor (`01a2832e-a5fb-7ccf-88df-7462be260918`). The prompt's expected 25 infra comment-length errors are a subset of this broader pre-existing workspace lint debt; no new lint errors were introduced by P-142.
 
 Observed dependencies:
 
@@ -74,10 +74,19 @@ Dependencies: 50 row(s)
 
 ```bash
 cd workspace-py/orchid-coding
-PYTHONPATH=src .venv/bin/python -c "import sys; import orchid_coding; ..."
+PYTHONPATH=src .venv/bin/python - <<'PYCHECK'
+import sys
+import orchid_coding
+
+for name in ("fastapi", "docker", "litellm"):
+    assert name not in sys.modules, name
+assert "orchid_coding.api.router" not in sys.modules
+assert "orchid_coding.cli.app" not in sys.modules
+print("import-ok")
+PYCHECK
 ```
 
-Observed: **`import-ok False False False`** (`fastapi`, `docker`, `litellm` not loaded by `import orchid_coding`); `orchid_coding.api.router` and `orchid_coding.cli.app` are not loaded. `tests/test_boundaries.py` statically enforces no provider/vendor SDK imports, FastAPI/Starlette only in `api/`, no `orchid_api`/`orchid_cli`/storage plugin/core/private imports, stdlib-only `report/integrity.py`/`run/events.py`/`symbols/incremental.py`/`cli/theme.py`/`cli/progress.py`, and unchanged runtime dependencies/optional extras.
+Observed: **`import-ok`**, exit `0` (`fastapi`, `docker`, `litellm` not loaded by `import orchid_coding`; `orchid_coding.api.router` and `orchid_coding.cli.app` are not loaded). `tests/test_boundaries.py` statically enforces no provider/vendor SDK or `langchain_*` (except `langchain_core`) imports, FastAPI/Starlette only in `api/`, no `orchid_api`/`orchid_cli`/storage plugin/core/private imports, resolved relative/alias imports (including `from .. import cli`), dynamic import targets (constant and variable), stdlib-only `report/integrity.py`/`run/events.py`/`symbols/incremental.py`/`cli/theme.py`/`cli/progress.py`, and exact unchanged `requires-python`, runtime dependencies and optional-extra contents.
 
 ## Residual known risks
 

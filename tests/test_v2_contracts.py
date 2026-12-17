@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +15,7 @@ import pytest
 from langchain_core.messages import AIMessage
 from typer.testing import CliRunner
 
+from orchid_coding.agents import CodingRole
 from orchid_coding.cli.app import build_app
 from orchid_coding.config.loader import CodingConfigError, load_coding_config
 from orchid_coding.config.schema import (
@@ -21,6 +24,8 @@ from orchid_coding.config.schema import (
     PromotionRubricConfig,
     ReviewConfig,
 )
+from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
+from orchid_coding.memory import EvidenceRef, MemoryGate, PromotionProposal
 from orchid_coding.report import (
     HMACReportSigner,
     ReportBuilder,
@@ -158,13 +163,16 @@ def test_v1_explicit_config_validates_unchanged_and_v2_defaults_are_off(tmp_path
     assert loaded.missing_models == ()
 
 
-def test_v2_preset_supplies_omitted_roles_and_fails_closed_without_a_model(tmp_path: Path) -> None:
+def test_v2_preset_supplies_omitted_roles_and_fails_closed_without_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
 
-    missing = load_coding_config(repository=repository, home=home, validate_targets=False)
+    missing = load_coding_config(repository=repository, home=home, env={}, validate_targets=False)
     assert missing.config.roles is not None
     assert missing.config.roles.planner.agent == "planner"
     assert missing.config.roles.implementer.agent == "implementer"
@@ -186,6 +194,12 @@ def test_v2_preset_supplies_omitted_roles_and_fails_closed_without_a_model(tmp_p
         "verifier": "test/v2-model",
     }
     assert resolved.config.report.integrity.sign is False
+
+    with pytest.raises(CodingFacadeError) as fail_closed:
+        OrchidCodingAgent.from_config_path(None, repository=repository, home=home)
+    assert fail_closed.value.code == "model_not_configured"
+    assert fail_closed.value.exit_code == 2
+    assert not (home / ".orchid").exists()
 
 
 def test_decisions_valid_points_load_and_unknown_or_spurious_options_fail(tmp_path: Path) -> None:
@@ -390,12 +404,14 @@ async def test_migrations_v001_v006_are_ordered_idempotent_and_keep_old_rows(tmp
     await store.open()
     try:
         run = await store.get_run("run-legacy")
-        versions = [
-            row[0]
-            for row in sqlite3.connect(path)
-            .execute("SELECT version FROM _coding_migrations ORDER BY version")
-            .fetchall()
-        ]
+        connection = sqlite3.connect(path)
+        try:
+            versions = [
+                row[0]
+                for row in connection.execute("SELECT version FROM _coding_migrations ORDER BY version").fetchall()
+            ]
+        finally:
+            connection.close()
         assert versions == ["001", "002", "003", "004", "005", "006"]
         assert run is not None and run.goal == "Legacy goal"
         assert run.tenant_key is None
@@ -527,6 +543,49 @@ async def test_council_absent_and_review_off_keep_the_v1_single_implementer_flow
 
 
 @pytest.mark.asyncio
+async def test_single_reviewer_pool_absent_keeps_v1_review_behavior(tmp_path: Path) -> None:
+    root = tmp_path / "repository"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("def build():\n    return 0\n", encoding="utf-8")
+    reviewed_roles = replace(
+        _roles(),
+        reviewer=CodingRole(
+            name="reviewer",
+            agent="reviewer-agent",
+            model="reviewer-model",
+            prompt="Review the applied change.",
+        ),
+    )
+    factory = FakeModelFactory(
+        {
+            IMPLEMENTER_MODEL: [AIMessage(content=_implementer_json())],
+            "reviewer-model": [AIMessage(content=json.dumps({"decision": "approve", "rationale": "ok"}))],
+        }
+    )
+    store = FakeStore()
+    orchestrator = CodingOrchestrator(
+        roles=reviewed_roles,
+        model_factory=factory,
+        store=store,
+        sandbox=FakeSandbox([_ok()]),
+        applier_factory=FakeApplierFactory(),
+        limits=LimitsConfig(),
+        clock=FakeClock(),
+        assembler_factory=_real_assembler,
+        review_config=ReviewConfig(mode="always", pool=None),
+    )
+
+    outcome = await orchestrator.execute(_task(), _context(root))
+
+    assert outcome.status == "committed"
+    assert len(factory.calls(IMPLEMENTER_MODEL)) == 1
+    assert len(factory.calls("reviewer-model")) == 1
+    assert outcome.payload["review"][0]["decision"] == "approve"
+    assert outcome.payload["review"][0]["model"] == "reviewer-model"
+    assert not [decision for decision in store.decisions if decision.point == "diff_risk"]
+
+
+@pytest.mark.asyncio
 async def test_incremental_cache_warm_builds_match_no_cache_and_fallback_is_deterministic(tmp_path: Path) -> None:
     root = tmp_path / "repository"
     _write_text(root, "src/app.py", "def build() -> int:\n    return 1\n")
@@ -549,6 +608,20 @@ async def test_incremental_cache_warm_builds_match_no_cache_and_fallback_is_dete
         assert warm_stats["parsed"] == 0
         assert warm_stats["hits"] == 2
         assert warm.render(token_budget=10_000) == first.render(token_budget=10_000)
+
+        connection = sqlite3.connect(store.path)
+        try:
+            connection.execute(
+                "UPDATE coding_symbol_cache SET symbols = ? WHERE path = ?",
+                ("{not-json", "src/app.py"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        recovered, recovered_stats = await RepoMapBuilder(root).build_with_cache(cache=cache)
+        assert _serialized_map(recovered) == _serialized_map(first)
+        assert recovered.render(token_budget=10_000) == first.render(token_budget=10_000)
+        assert recovered_stats["parsed"] == 2
     finally:
         await store.close()
 
@@ -570,6 +643,21 @@ async def test_promotion_defaults_retained_and_unsigned_report_digest_valid() ->
     assert promotion.dedup_threshold == 0.92
     assert promotion.expiry_days == 90
     assert promotion.rubric == PromotionRubricConfig()
+
+    proposal = PromotionProposal(
+        kind="convention",
+        statement="The repository builds with make -C workspace-py.",
+        evidence=(EvidenceRef("path", "Makefile", run_id="run-1"),),
+        source_scope="run",
+        proposed_scope="tenant",
+        confidence=0.9,
+    )
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+    disabled = MemoryGate(PromotionConfig()).evaluate(proposal, now=now)
+    assert disabled.action == "reject"
+    assert "disabled" in disabled.reason
+    enabled = MemoryGate(PromotionConfig(enabled=True)).evaluate(proposal, now=now)
+    assert enabled.action == "promote"
 
     report = await ReportBuilder(clock=fixed_clock).build(make_report_store(), REPORT_RUN_ID)
 

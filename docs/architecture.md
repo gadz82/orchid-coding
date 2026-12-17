@@ -173,8 +173,11 @@ a task closing itself) before closing the store. Routes: `POST /coding/runs` (as
 capped `?format=md` Markdown; `503` when the facade is closed or signing key unavailable),
 `POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and
 `POST /coding/runs/{id}/abort`. Every run read/decision/stream is tenant-filtered by the durable
-`tenant_key`; missing, foreign or queued runs return 404 on reads, approval, diff, report or SSE
-until a durable run exists. `orchid-api` passes a request-shaped auth adapter that extracts
+`tenant_key`. Missing or foreign runs return `404`. Queued in-memory submissions appear as
+`queued` rows on `GET /coding/runs/{id}`/`GET /coding/runs` and stream a synthetic `run.queued`
+SSE event for the owning tenant until the durable row exists; approval, diff, report and abort
+require a durable run and return `404` until then. `orchid-api` passes a request-shaped auth
+adapter that extracts
 `Authorization`/`x-auth-domain` and calls `get_auth_context`; missing/bad auth never returns 500.
 See [`events.md`](events.md) for the SSE frame/cursor/fallback contract and
 [`report-integrity.md`](report-integrity.md) for the report route.

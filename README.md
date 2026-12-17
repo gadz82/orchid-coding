@@ -70,8 +70,9 @@ MCP HTTP/SSE configs and suites keep working, and every v2 block is opt-in or of
 - **Incremental symbol cache and repo map:** migration v006 version/scope metadata, content-hash
   reconciliation with byte-identical full/incremental maps, `map --stats [--json]` and measured
   1,000-file evidence; see [`docs/repo-map.md`](docs/repo-map.md).
-- **Promotion rubric calibration:** recorded 8-case calibration evidence retaining the default
-  rubric weights/thresholds; see [`docs/memory-promotion.md`](docs/memory-promotion.md).
+- **Promotion rubric calibration:** retained the P-127 8-case calibration baseline and defaults,
+  added the versioned 40-case v2 calibration dataset with offline threshold/candidate sweep evidence
+  and the `ORCHID_PROMOTION_MODEL` CLI; see [`docs/memory-promotion.md`](docs/memory-promotion.md).
 - **Report integrity:** canonical `orchid-coding-report-v1` SHA-256 footer/summary on every report,
   opt-in HMAC-SHA256 signing with key file/env and detached sidecar, `orchid coding verify`, facade
   `verify_report` and tenant-scoped `GET /coding/runs/{id}/report`; see
@@ -507,11 +508,13 @@ an approval/workspace conflict.
   existing report fields, CLI commands and configs without the block are unchanged. See
   [`docs/report-integrity.md`](docs/report-integrity.md).
 - **Additive migrations:** v001 schema is preserved; v002 adds skill-activation/memory metadata
-  columns, v003 adds `tenant_key` to `coding_runs` and v004 adds `coding_memory.tenant_key` plus
-  its index. v0 rows load unchanged and no row is rewritten. `v0` YAML fixtures validate without
-  new keys; `compat.read_agents_md`,
+  columns, v003 adds `tenant_key` to `coding_runs`, v004 adds `coding_memory.tenant_key` plus its
+  index, v005 adds the durable `coding_run_events` table and v006 adds symbol-cache
+  version/scope metadata plus its pruning index. v0 rows load unchanged and no row is rewritten.
+  `v0`/`v1` YAML fixtures validate without new keys; `compat.read_agents_md`,
   `compat.read_skill_md`, `compat.allow_skill_workspace_management`, `coding.memory`,
-  `coding.rag.enabled` and the reviewer role stay off/absent by default.
+  `coding.rag.enabled`, the reviewer role and the v2 council/reviewer-pool/cache/events/report
+  signing blocks stay off/absent by default (report digest footer always present).
 - **v0 contracts:** `run()` remains blocking and refuses live feedback with `feedback_not_active`;
   existing CLI commands, exit codes, MCP HTTP/SSE configs and suites remain valid. New exit-3
   `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
@@ -567,7 +570,6 @@ src/orchid_coding/
   security/    secret redaction policy
   report/      audit report, counters and integrity digest/signing
   cli/         Typer app, REPL, semantic theme, live progress and inline approvals
-  bloom/       job runner, heartbeat and reconciliation
 ```
 
 ## License
