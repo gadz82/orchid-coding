@@ -462,3 +462,45 @@ async def test_the_same_inputs_render_the_same_markdown() -> None:
 
     assert first.markdown == second.markdown
     assert first.to_json() == second.to_json()
+
+
+@pytest.mark.asyncio
+async def test_report_renders_council_summary_and_redacts_rationale() -> None:
+    base = make_task()
+    council = {
+        "enabled": True,
+        "selected": True,
+        "outcome": "selected",
+        "invocation": {"value": True, "source": "rule", "rule": "always", "fallback": False},
+        "proposers": [
+            {"index": 0, "agent": "council_a", "model": "council-a", "usage": {"total_tokens": 10}},
+            {"index": 1, "agent": "council_b", "model": "council-b", "usage": {"total_tokens": 12}},
+        ],
+        "judge": {
+            "agent": "council_judge",
+            "model": "council-judge",
+            "label": "proposal_1",
+            "confidence": 0.9,
+            "rationale": "approved api_key=sk-secret1234567890abcdef",
+            "usage": {"total_tokens": 5},
+        },
+        "usage": {"calls": 3, "prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27},
+        "fallbacks": 0,
+        "failures": [],
+    }
+    task = replace(base, payload={**base.payload, "council": council})
+    store = make_store(tasks=(task,))
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert "## Council" in report.markdown
+    assert "council-a" in report.markdown
+    assert "council-b" in report.markdown
+    assert "proposal_1" in report.markdown
+    assert "calls=3, tokens=27" in report.markdown
+    assert "sk-secret" not in report.markdown
+    assert report.summary["council"][0]["task_id"] == TASK_ID
+    assert report.summary["council"][0]["outcome"] == "selected"
+    assert report.summary["council"][0]["judge"]["label"] == "proposal_1"
+    assert "sk-secret" not in json.dumps(report.summary)
+    assert report.summary["council"][0]["usage"]["calls"] == 3

@@ -45,6 +45,8 @@ from .compat.context_write import (
 )
 from .config.loader import CodingConfigError, load_coding_config
 from .config.schema import CodingConfig, PromotionConfig
+from .council.agents import CouncilError, CouncilRoles
+from .council.pipeline import CompiledCouncil
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
 from .mcp.manager import CodingMcpManager
@@ -334,6 +336,10 @@ class OrchidCodingAgent:
         memory_evaluator: MemoryPromotionEvaluator | None = None,
         event_notifier: Any | None = None,
         event_recorder: Any | None = None,
+        council_compiled: CompiledCouncil | None = None,
+        council_roles: CouncilRoles | None = None,
+        decision_models: Mapping[str, Any] | None = None,
+        decision_agents_config: Any | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -369,6 +375,10 @@ class OrchidCodingAgent:
         self._vector_writer = vector_writer
         self._code_rag = code_rag
         self._memory_evaluator = memory_evaluator
+        self._council_compiled = council_compiled
+        self._council_roles = council_roles
+        self._decision_models = dict(decision_models or {})
+        self._decision_agents_config = decision_agents_config
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
         self._run_sandboxes: dict[str, OrchidSandbox] = {}
         self._mcp_locks: dict[str, asyncio.Lock] = {}
@@ -431,8 +441,34 @@ class OrchidCodingAgent:
                 base_ref=loaded.config.workspace.base_ref,
             )
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
+            council_compiled: CompiledCouncil | None = None
+            council_roles: CouncilRoles | None = None
+            decision_models: dict[str, Any] = {}
+            if loaded.config.council is not None and loaded.config.council.enabled:
+                from .council.agents import resolve_council_roles
+                from .council.pipeline import compile_council_pipeline
+
+                quota_models = loaded.config.quota.models if loaded.config.quota.models else None
+                council_roles = resolve_council_roles(
+                    loaded.config.council,
+                    agents.agents,
+                    quota_models=quota_models,
+                )
+                council_compiled = compile_council_pipeline(
+                    loaded.merged_document,
+                    loaded.config.council,
+                    council_roles,
+                    pipelines=agents.pipelines,
+                )
+                binding = agents.decisions.resolve("council_invocation")
+                if binding is not None and binding.model:
+                    from orchid_ai.decision import build_decision_models
+
+                    decision_models = dict(build_decision_models(agents, chat_model_factory=build_chat_model))
         except CodingFacadeError:
             raise
+        except CouncilError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except CodingConfigError as exc:
             raise CodingFacadeError(exc.code, str(exc)) from exc
         except ReviewerIndependenceError as exc:
@@ -455,6 +491,10 @@ class OrchidCodingAgent:
             memory_evaluator=memory_evaluator,
             event_notifier=event_notifier,
             event_recorder=event_recorder,
+            council_compiled=council_compiled,
+            council_roles=council_roles,
+            decision_models=decision_models,
+            decision_agents_config=agents,
         )
 
     @property
@@ -1438,6 +1478,11 @@ class OrchidCodingAgent:
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
             recorder=self._event_recorder,
             event_retention_limit=self._config.events.retention_events,
+            council_config=self._config.council,
+            council_roles=self._council_roles,
+            council_compiled=self._council_compiled,
+            decision_models=self._decision_models,
+            decision_agents_config=self._decision_agents_config,
         )
 
     def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:

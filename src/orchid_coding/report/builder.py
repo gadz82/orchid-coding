@@ -363,6 +363,51 @@ def _markdown(
                 f"{_cell(redact(str(record.get('rationale', ''))))} |"
             )
 
+    council_rows = _council_rows(data.tasks)
+    lines.extend(["", "## Council", ""])
+    if not council_rows:
+        lines.append("(no council records)")
+    else:
+        lines.extend(
+            [
+                "| Task | Outcome | Selected | Proposers | Judge | Label | Rationale | Usage | Fallbacks | Failures |",
+                "|---|---|---|---|---|---|---|---:|---:|---|",
+            ]
+        )
+        for task, record in council_rows:
+            proposers = record.get("proposers")
+            proposer_text = (
+                ", ".join(
+                    f"{item.get('agent', '?')} ({item.get('model', '?')})"
+                    for item in proposers
+                    if isinstance(item, Mapping)
+                )
+                if isinstance(proposers, list)
+                else ""
+            )
+            judge = record.get("judge") if isinstance(record.get("judge"), Mapping) else {}
+            usage = record.get("usage") if isinstance(record.get("usage"), Mapping) else {}
+            usage_text = f"calls={usage.get('calls', 0)}, tokens={usage.get('total_tokens', 0)}" if usage else "-"
+            failures = record.get("failures")
+            failure_text = (
+                "; ".join(
+                    f"{failure.get('reason', '')}: {failure.get('detail', '')}"
+                    for failure in failures
+                    if isinstance(failure, Mapping)
+                )
+                if isinstance(failures, list)
+                else ""
+            )
+            lines.append(
+                f"| {task.id} | {_cell(redact(str(record.get('outcome', ''))))} | "
+                f"{'yes' if record.get('selected') else 'no'} | "
+                f"{_cell(redact(proposer_text))} | "
+                f"{_cell(redact(str(judge.get('agent', ''))))} / {_cell(redact(str(judge.get('model', ''))))} | "
+                f"{_cell(redact(str(judge.get('label', ''))))} | "
+                f"{_cell(redact(str(judge.get('rationale', ''))))} | {_cell(usage_text)} | "
+                f"{record.get('fallbacks', 0)} | {_cell(redact(failure_text))} |"
+            )
+
     lines.extend(["", "## Edits", ""])
     if not code_edits:
         lines.append("(no edits recorded)")
@@ -611,6 +656,7 @@ def _summary(
             }
             for task, record in _review_rows(data.tasks)
         ],
+        "council": [_council_summary(task, record, redact) for task, record in _council_rows(data.tasks)],
         "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
         "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
         "skill_activations": [_skill_summary(activation, redact) for activation in data.activations],
@@ -647,6 +693,34 @@ def _review_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[
             if isinstance(record, Mapping):
                 rows.append((task, record))
     return rows
+
+
+def _council_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[str, Any]]]:
+    rows: list[tuple[CodingTask, Mapping[str, Any]]] = []
+    for task in tasks:
+        record = task.payload.get("council")
+        if isinstance(record, Mapping):
+            rows.append((task, record))
+    return rows
+
+
+def _council_summary(
+    task: CodingTask,
+    record: Mapping[str, Any],
+    redact: _Redactor,
+) -> dict[str, Any]:
+    def redacted(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, Mapping):
+            return {str(key): redacted(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redacted(item) for item in value]
+        return value
+
+    summary = redacted(dict(record))
+    summary["task_id"] = task.id
+    return summary
 
 
 def _task_summary(task: CodingTask, redact: _Redactor) -> dict[str, Any]:
