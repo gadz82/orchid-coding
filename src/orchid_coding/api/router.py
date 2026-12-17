@@ -10,25 +10,126 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
-from collections.abc import Callable, Mapping
+import math
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..facade import CodingFacadeError
+from ..run.events import RUN_QUEUED, TERMINAL_EVENT_TYPES
 from ..run.pause import CodingApprovalDecision
 from ..run.task import CodingTaskSpec
-from ..security.redaction import redact_value
+from ..security.redaction import redact_secrets, redact_value
 
-__all__ = ["CodingDecisionBody", "CodingRunCreate", "build_router"]
+__all__ = [
+    "CodingDecisionBody",
+    "CodingRunCreate",
+    "build_router",
+    "format_sse_event",
+    "parse_event_cursor",
+]
 
 _DEFAULT_DIFF_CAP = 200_000
+_DEFAULT_REPORT_CAP = 200_000
+_DEFAULT_EVENT_POLL = 0.25
+_DEFAULT_EVENT_HEARTBEAT = 15.0
+_EVENT_PAGE_SIZE = 200
+_SQLITE_MAX_INT = 2**63 - 1
+_CURSOR_DIGITS = re.compile(r"[0-9]+")
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
 logger = logging.getLogger(__name__)
+
+
+# ORCHID-MEM: 01a27fe1-d763-7852-81cc-2dbefba9191c — Run-event SSE helpers and tenant-scoped streaming route with cursor replay, heartbeats and terminal closure.
+def parse_event_cursor(value: str | None) -> int | None:
+    """Parse a cursor/Last-Event-ID value into a non-negative integer."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str) or _CURSOR_DIGITS.fullmatch(value) is None:
+        raise HTTPException(status_code=422, detail="cursor must be a non-negative integer")
+    try:
+        cursor = int(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="cursor must be a non-negative integer") from exc
+    if cursor > _SQLITE_MAX_INT:
+        raise HTTPException(status_code=422, detail="cursor is out of range")
+    return cursor
+
+
+def format_sse_event(envelope: Mapping[str, Any]) -> str:
+    """Format one event envelope as an SSE frame (id/event/data)."""
+
+    data = json.dumps(
+        dict(envelope),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    )
+    return f"id: {envelope.get('seq')}\nevent: {envelope.get('type')}\ndata: {data}\n\n"
+
+
+def _event_envelope(event: Any) -> dict[str, Any]:
+    if isinstance(event, Mapping):
+        payload = event.get("payload", {})
+        raw_seq = event.get("seq", 0)
+        try:
+            seq = int(raw_seq)
+        except (TypeError, ValueError):
+            seq = 0
+        return {
+            "run_id": event.get("run_id"),
+            "seq": seq,
+            "type": event.get("type", event.get("event_type")),
+            "timestamp": event.get("timestamp", event.get("created_at")),
+            "payload": dict(payload) if isinstance(payload, Mapping) else {},
+        }
+    payload = getattr(event, "payload", {}) or {}
+    if not isinstance(payload, Mapping):
+        payload = {}
+    return {
+        "run_id": getattr(event, "run_id", None),
+        "seq": int(getattr(event, "seq", 0)),
+        "type": getattr(event, "event_type", getattr(event, "type", None)),
+        "timestamp": getattr(event, "created_at", getattr(event, "timestamp", None)),
+        "payload": dict(payload),
+    }
+
+
+async def _call_source(source: Callable[..., Any], run_id: str, after_seq: int, limit: int | None) -> tuple[Any, ...]:
+    try:
+        parameters = [
+            parameter
+            for parameter in inspect.signature(source).parameters.values()
+            if parameter.kind in {parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD}
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+    if len(parameters) >= 3:
+        result = source(run_id, after_seq, limit)
+    elif len(parameters) == 2:
+        result = source(run_id, after_seq)
+    elif len(parameters) == 1:
+        result = source(run_id)
+    else:
+        result = source()
+    if inspect.isawaitable(result):
+        result = await result
+    if result is None:
+        return ()
+    if isinstance(result, Mapping):
+        return (result,)
+    return tuple(result)
 
 
 class CodingRunCreate(BaseModel):
@@ -139,6 +240,8 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
                 if exc.code == "facade_closed":
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
                 run = None
+            except Exception:  # noqa: BLE001 - a storeless status read falling through may be queued
+                run = None
         if run is None:
             pending = queued.get(run_id)
             if pending is not None and pending.get("tenant") == tenant_of(auth):
@@ -155,6 +258,360 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         if run is queued_marker:
             raise HTTPException(status_code=404, detail="coding run not found")
         return run
+
+    def nested_value(container: Any, name: str) -> Any:
+        if isinstance(container, Mapping):
+            return container.get(name)
+        return getattr(container, name, None)
+
+    def config_value(*names: str) -> Any:
+        for name in names:
+            if isinstance(config, Mapping):
+                if name in config and config[name] is not None:
+                    return config[name]
+            else:
+                value = getattr(config, name, None)
+                if value is not None:
+                    return value
+        return None
+
+    async def assert_facade_open(run_id: str) -> None:
+        try:
+            closed = getattr(facade, "_closed", False)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"coding facade is not available: {exc}") from exc
+        if closed:
+            raise HTTPException(status_code=503, detail="the coding facade is closed")
+        status = getattr(facade, "status", None)
+        if callable(status):
+            try:
+                result = status(run_id)
+                if inspect.isawaitable(result):
+                    await result
+            except HTTPException:
+                raise
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except Exception:  # noqa: BLE001, S110 - run_not_found from a queued/missing run is handled later
+                pass
+
+    raw_heartbeat = config_value("heartbeat_seconds", "events_heartbeat_seconds", "sse_heartbeat_seconds")
+    if raw_heartbeat is None:
+        events_config = config_value("events")
+        if events_config is not None:
+            raw_heartbeat = nested_value(events_config, "heartbeat_seconds")
+    if raw_heartbeat is None:
+        try:
+            facade_config = getattr(facade, "config", None)
+        except Exception:  # noqa: BLE001 - lazy facade configuration is optional for heartbeat defaults
+            facade_config = None
+        events_config = nested_value(facade_config, "events") if facade_config is not None else None
+        raw_heartbeat = nested_value(events_config, "heartbeat_seconds") if events_config is not None else None
+    try:
+        heartbeat_seconds = float(raw_heartbeat) if raw_heartbeat is not None else _DEFAULT_EVENT_HEARTBEAT
+    except (TypeError, ValueError):
+        heartbeat_seconds = _DEFAULT_EVENT_HEARTBEAT
+    if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
+        heartbeat_seconds = _DEFAULT_EVENT_HEARTBEAT
+    raw_poll = config_value("poll_interval", "event_poll_interval", "sse_poll_interval")
+    try:
+        poll_interval = float(raw_poll) if raw_poll is not None else _DEFAULT_EVENT_POLL
+    except (TypeError, ValueError):
+        poll_interval = _DEFAULT_EVENT_POLL
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        poll_interval = _DEFAULT_EVENT_POLL
+    sleep_source = config_value("sleep", "event_sleep", "sleeper")
+    clock_source = config_value("clock", "event_clock", "time_source")
+    configured_source = config_value("event_source", "run_event_source")
+
+    def now_seconds() -> float:
+        if clock_source is None:
+            return time.monotonic()
+        try:
+            if hasattr(clock_source, "now") and callable(clock_source.now):
+                value = clock_source.now()
+            elif callable(clock_source):
+                value = clock_source()
+            else:
+                value = clock_source
+        except Exception:  # noqa: BLE001 - a broken test clock falls back to monotonic time
+            return time.monotonic()
+        if isinstance(value, datetime):
+            return value.timestamp()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return time.monotonic()
+
+    async def await_sleep(delay: float) -> None:
+        if callable(sleep_source):
+            try:
+                result = sleep_source(delay)
+            except Exception:  # noqa: BLE001 - a failing injected sleeper must not break streaming
+                return
+            if inspect.isawaitable(result):
+                await result
+            return
+        await asyncio.sleep(delay)
+
+    async def fetch_events(run_id: str, after_seq: int, limit: int | None) -> list[dict[str, Any]]:
+        if configured_source is not None:
+            try:
+                if hasattr(configured_source, "list_run_events"):
+                    result = configured_source.list_run_events(run_id, after_seq=after_seq, limit=limit)
+                elif hasattr(configured_source, "run_events"):
+                    result = configured_source.run_events(run_id, after=after_seq, limit=limit)
+                elif callable(configured_source):
+                    result = await _call_source(configured_source, run_id, after_seq, limit)
+                else:
+                    result = ()
+                if inspect.isawaitable(result):
+                    result = await result
+                return [_event_envelope(item) for item in (result or [])]
+            except HTTPException:
+                raise
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+                raise
+            except Exception as exc:
+                logger.warning("coding event source failed: %s", redact_value(f"{type(exc).__name__}: {exc}"))
+                raise HTTPException(status_code=503, detail="coding event source unavailable") from exc
+        facade_events = getattr(facade, "run_events", None)
+        if callable(facade_events):
+            try:
+                result = facade_events(run_id, after=after_seq, limit=limit)
+                if inspect.isawaitable(result):
+                    result = await result
+                return [_event_envelope(item) for item in (result or [])]
+            except HTTPException:
+                raise
+            except CodingFacadeError as exc:
+                if exc.code == "facade_closed":
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail="coding event facade unavailable") from exc
+        try:
+            store = await open_store()
+            if store is None:
+                return []
+            lister = getattr(store, "list_run_events", None)
+            if not callable(lister):
+                return []
+            result = lister(run_id, after_seq=after_seq, limit=limit)
+            if inspect.isawaitable(result):
+                result = await result
+            return [_event_envelope(item) for item in (result or [])]
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="coding event store unavailable") from exc
+
+    async def fetch_bounds(run_id: str) -> tuple[int, int, int] | None:
+        for candidate in (configured_source, facade):
+            if candidate is None:
+                continue
+            method = getattr(candidate, "run_event_bounds", None)
+            if callable(method):
+                try:
+                    result = method(run_id)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if isinstance(result, Sequence) and not isinstance(result, (str, bytes)) and len(result) == 3:
+                        return int(result[0]), int(result[1]), int(result[2])
+                except HTTPException:
+                    raise
+                except Exception:  # noqa: BLE001, S112 - try the store/fallback source next
+                    continue
+        store = await open_store()
+        if store is None:
+            return None
+        method = getattr(store, "run_event_bounds", None)
+        if not callable(method):
+            return None
+        result = method(run_id)
+        if inspect.isawaitable(result):
+            result = await result
+        if isinstance(result, Sequence) and not isinstance(result, (str, bytes)) and len(result) == 3:
+            return int(result[0]), int(result[1]), int(result[2])
+        return None
+
+    async def current_run(run_id: str) -> Any:
+        try:
+            store = await open_store()
+            if store is not None:
+                getter = getattr(store, "get_run", None)
+                if callable(getter):
+                    result = getter(run_id)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if result is not None:
+                        return result
+            status = getattr(facade, "status", None)
+            if callable(status):
+                result = status(run_id)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+        except Exception:  # noqa: BLE001 - mid-stream status checks are best effort
+            return None
+        return None
+
+    def queued_envelope(run_id: str, entry: Mapping[str, Any] | None) -> dict[str, Any]:
+        accepted = entry.get("accepted_at") if isinstance(entry, Mapping) else None
+        timestamp = accepted if isinstance(accepted, str) and accepted else datetime.now(UTC).isoformat()
+        return {
+            "run_id": run_id,
+            "seq": 1,
+            "type": RUN_QUEUED,
+            "timestamp": timestamp,
+            "payload": {"status": "queued"},
+        }
+
+    @router.get("/runs/{run_id}/events")
+    async def stream_run_events(
+        run_id: str,
+        request: Request,
+        after: str | None = Query(default=None),
+        auth: Any = Depends(auth_dependency),  # noqa: B008
+    ) -> StreamingResponse:
+        tenant_of(auth)
+        await assert_facade_open(run_id)
+        header_cursor = request.headers.get("Last-Event-ID")
+        if header_cursor is not None:
+            cursor = parse_event_cursor(header_cursor)
+        else:
+            parsed_query = parse_event_cursor(after)
+            cursor = parsed_query if parsed_query is not None else 0
+        try:
+            ensured = await ensure_run(run_id, auth)
+        except HTTPException:
+            raise
+        except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if exc.code == "run_not_found":
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            if "store is not open" in str(exc).lower() or "closed" in str(exc).lower():
+                raise HTTPException(status_code=503, detail="the coding facade is closed") from exc
+            raise
+        queued_mode = ensured is queued_marker
+        queued_entry = queued.get(run_id, {}) if queued_mode else {}
+        try:
+            bounds = await fetch_bounds(run_id)
+        except HTTPException:
+            raise
+        except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if bounds is not None:
+            min_seq, max_seq, count = bounds
+            if count > 0 and min_seq > 1 and cursor < min_seq - 1:
+                raise HTTPException(
+                    status_code=410,
+                    detail={
+                        "code": "cursor_expired",
+                        "cursor": cursor,
+                        "min_seq": min_seq,
+                        "max_seq": max_seq,
+                    },
+                )
+        try:
+            initial_events = await fetch_events(run_id, cursor, _EVENT_PAGE_SIZE)
+        except HTTPException:
+            raise
+        except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if exc.code == "run_not_found" and queued_mode:
+                initial_events = []
+            elif exc.code == "run_not_found":
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            else:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not queued_mode and configured_source is None:
+            no_history = bounds is not None and bounds[2] == 0
+            if bounds is None and not initial_events:
+                try:
+                    history = await fetch_events(run_id, 0, 1)
+                except (HTTPException, CodingFacadeError):
+                    history = []
+                no_history = not history
+            if no_history:
+                return StreamingResponse(iter(()), media_type="text/event-stream")
+
+        async def event_stream():
+            current_cursor = cursor
+            synthetic_queued_sent = False
+            last_heartbeat = now_seconds()
+            events = initial_events
+            first_loop = True
+            while True:
+                if not first_loop:
+                    try:
+                        events = await fetch_events(run_id, current_cursor, _EVENT_PAGE_SIZE)
+                    except HTTPException:
+                        return
+                    except CodingFacadeError as exc:
+                        if exc.code == "run_not_found" and queued_mode:
+                            events = []
+                        else:
+                            return
+                first_loop = False
+                if queued_mode and not synthetic_queued_sent and current_cursor == 0 and not events:
+                    yield format_sse_event(queued_envelope(run_id, queued_entry))
+                    synthetic_queued_sent = True
+                terminal_seen = False
+                new_event_seen = False
+                for envelope in events:
+                    raw_seq = envelope.get("seq")
+                    try:
+                        seq = int(raw_seq)
+                    except (TypeError, ValueError):
+                        continue
+                    if seq <= current_cursor:
+                        continue
+                    if synthetic_queued_sent and current_cursor == 0 and envelope.get("type") == RUN_QUEUED:
+                        current_cursor = seq
+                        continue
+                    current_cursor = seq
+                    new_event_seen = True
+                    yield format_sse_event(envelope)
+                    if envelope.get("type") in TERMINAL_EVENT_TYPES:
+                        terminal_seen = True
+                        break
+                if terminal_seen:
+                    return
+                if len(events) >= _EVENT_PAGE_SIZE and new_event_seen:
+                    continue
+                run_state = await current_run(run_id)
+                if run_state is not None:
+                    status = getattr(run_state, "status", None)
+                    if status in _TERMINAL_RUN_STATUSES and (configured_source is None or not new_event_seen):
+                        return
+                elif not queued_mode and not new_event_seen:
+                    return
+                now = now_seconds()
+                if heartbeat_seconds > 0 and now - last_heartbeat >= heartbeat_seconds:
+                    yield ": keepalive\n\n"
+                    last_heartbeat = now
+                delay = poll_interval
+                if heartbeat_seconds > 0:
+                    remaining = heartbeat_seconds - (now_seconds() - last_heartbeat)
+                    delay = 0.0 if remaining <= 0 else min(delay, remaining)
+                await await_sleep(delay)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @router.post("/runs", status_code=202)
     async def submit_run(body: CodingRunCreate, auth: Any = Depends(auth_dependency)) -> JSONResponse:  # noqa: B008
@@ -279,6 +736,46 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
             cap = _DEFAULT_DIFF_CAP
         return PlainTextResponse(str(diff)[:cap], media_type="text/plain")
+
+    @router.get("/runs/{run_id}/report")
+    async def get_report(
+        run_id: str,
+        auth: Any = Depends(auth_dependency),  # noqa: B008
+        response_format: str = Query(default="json", alias="format"),
+    ) -> Any:
+        await ensure_durable_run(run_id, auth)
+        chosen = response_format.strip().lower()
+        if chosen not in {"json", "md"}:
+            raise HTTPException(status_code=422, detail="format must be 'json' or 'md'")
+        try:
+            report = await facade.report(run_id)
+        except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if exc.code in {"run_not_found", "approval_not_found"}:
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            if exc.code in {"report_signing_key_missing", "report_signing_key_invalid"}:
+                raise HTTPException(status_code=503, detail="report signing key is unavailable") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if code == "run_not_found":
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            raise HTTPException(status_code=500, detail=f"report generation failed: {exc}") from exc
+        if chosen == "md":
+            raw_cap = config_value("max_report_chars", "report_max_chars")
+            cap = (
+                raw_cap
+                if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0
+                else _DEFAULT_REPORT_CAP
+            )
+            text = redact_secrets(str(report.markdown))[0][:cap]
+            return PlainTextResponse(text, media_type="text/markdown")
+        raw_summary = getattr(report, "summary", None)
+        payload = dict(raw_summary) if isinstance(raw_summary, Mapping) else json.loads(report.to_json())
+        return redact_value(payload)
 
     @router.post("/runs/{run_id}/approve")
     async def decide_run(

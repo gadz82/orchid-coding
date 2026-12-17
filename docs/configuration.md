@@ -4,25 +4,92 @@ The `coding:` block is optional. Every key below is validated by a strict Pydant
 unknown key, a wrong type or an out-of-range value fails before a run starts, and the error names
 the rejected key and the accepted shape. v1 adds the optional `review`, `compat`, `memory` and
 `rag` blocks; a v0 configuration with none of them validates unchanged and every v1 feature stays
-off/absent by default. A top-level `decisions:` block is rejected by the loader with
-`config_invalid` (as in v0) and is not part of the `coding:` schema.
+off/absent by default. A top-level `decisions:` block remains outside the `coding:` schema, but v2
+accepts it for the registered coding decision points (`council_invocation`, `diff_risk`) and
+validates it through the framework `OrchidAgentsConfig` schema; unknown points, providers, or
+spurious point options still fail `config_invalid`. See `docs/decisions.md`.
+
+v2 adds the versioned built-in agent preset (`v2`: planner/implementer/verifier prompt templates
+and default role bindings; the reviewer stays optional). A repository with no config files, or a
+config that omits role bindings or agent prompts, inherits the preset; explicit values win per
+key. The preset never supplies a model: model selection is explicit and fails closed with
+`model_not_configured` (exit 2) before worktree creation or any model call.
 
 ## Resolution order
 
-The loader searches, nearest-first:
+With an explicit `--config PATH` (or `load_coding_config(path=...)`), that file is the only config
+source (no repository/user discovery), merged per key over the built-in preset; explicit values
+win over the environment. Without a path the loader resolves, lowest to highest precedence:
 
-1. the repository file: `.orchid-coding.yaml` or `.orchid-coding.yml` in the target repository;
+1. built-in preset (`v2`) for omitted agent prompts, agent fields and role bindings;
 2. the user file: `~/.orchid/coding/agents.yaml` or `~/.orchid/coding/agents.yml`;
-3. built-in defaults for omitted keys.
+3. the repository file: `.orchid-coding.yaml` or `.orchid-coding.yml` in the target repository.
 
-A repository layer overrides the user layer. Relative paths are resolved against the file that
-declared them before the layers merge, so a user-layer path never inherits the repository
-directory. `~` is expanded. Environment interpolation runs on the non-`coding` sections of the
-document; the `coding:` block stays literal so `host_tools[].argv_prefix` keeps `${VAR}` syntax.
-`coding.enabled: false` validates the structure only and refuses to start a run.
+A repository layer overrides the user layer per key; if both layers are absent the preset alone is
+used (zero-config run). Relative paths are resolved against the file that declared them before
+the layers merge, so a user-layer path never inherits the repository directory. `~` is expanded.
+Environment interpolation runs on the non-`coding` sections of the document; the `coding:` block
+stays literal so `host_tools[].argv_prefix` keeps `${VAR}` syntax. `coding.enabled: false`
+validates the structure only and refuses to start a run.
 
-The interactive startup prints the effective source, the repository and user candidates, and the
-effective values so the operator can see which layer supplied what.
+Model resolution for each role agent is:
+
+1. `agents.<role>.llm.model` (or `defaults.llm.model`) from the selected config layer(s);
+2. the user layer (when the repository layer did not set that model);
+3. `ORCHID_CODING_MODEL` as the last resort;
+4. fail closed with `model_not_configured` naming the missing role(s) and selectors.
+
+The framework default model is never chosen implicitly for a run. `load_coding_config` may still
+return a config with `missing_models` diagnostics so the deterministic ask lane can start without a
+model; `from_config_path`, `run`, `submit`, `resume` and any task path fail before a worktree or
+model call. The interactive startup prints the effective source, candidates, effective values and
+role models/missing-model note so the operator can see which layer supplied what.
+
+### Built-in preset templates (`v2`) and migration notes
+
+Preset version `v2` ships these default prompts (`agents.<name>.prompt`, overridable per field)
+and role bindings (`coding.roles.<role>.agent`):
+
+| Role/agent | Default binding | Prompt template purpose |
+|---|---|---|
+| `planner` | `planner` | Decompose the operator goal into the smallest ordered task list with an executable acceptance command per task. |
+| `implementer` | `implementer` | Emit the smallest set of symbol-anchored edits that completes the current task. |
+| `verifier` | `verifier` | Check the current task against its acceptance command and report a precise verdict. |
+
+Reviewer remains optional and has no preset binding. Templates are versioned by `PRESET_VERSION`
+in `orchid_coding.config.preset` and documented here; overriding a model, prompt, temperature or
+limit keeps the other preset fields. Migration notes: existing v0/v1 YAML remains valid and
+explicit values are unchanged, but a config/agent that previously relied on the framework default
+model now fails closed with `model_not_configured`; add `agents.<role>.llm.model` (or
+`defaults.llm.model`) or set `ORCHID_CODING_MODEL` before starting a task. `--config PATH` works on
+`run`, `interactive`, and all read-only commands that load configuration; when passed it disables
+repository/user discovery and wins over the environment.
+
+## Top-level decision bindings
+
+The `coding:` schema stays strict; framework decision points are bound in the separate top-level
+`decisions:` and `decision_models:` blocks. `orchid-coding` registers `council_invocation`
+(fleet scope, fallback `single_implementer`) and `diff_risk` (agent scope, fallback `high`) before
+validating the merged document, so this is accepted:
+
+```yaml
+decision_models:
+  risk_stub:
+    protocol: stub
+    stub:
+      answers:
+        diff_risk: {choice: medium}
+
+decisions:
+  points:
+    council_invocation: {model: risk_stub, confidence_threshold: 0.8}
+    diff_risk: {model: risk_stub}
+```
+
+An absent `decisions:` block is unchanged (zero decision calls). Point options are currently
+rejected (`does not accept options`) so typos fail before a run; `enabled: false` disables a
+point. Binding semantics, deterministic rules, fallbacks, audit rows and counting are documented
+in `docs/decisions.md`.
 
 ## Top level
 
@@ -31,12 +98,14 @@ effective values so the operator can see which layer supplied what.
 | `enabled` | bool | `true` | `false` validates only; a run is refused. |
 | `workspace` | object | — | Where the code lives and where the worktree is created. |
 | `target` | object | — | The edit scope. |
-| `roles` | object | required when enabled | Planner, implementer and verifier agent bindings; the reviewer is optional. |
-| `review` | object | — | Independent reviewer cost policy (`mode`). |
+| `roles` | object | optional with preset | Planner, implementer and verifier agent bindings default from preset `v2`; explicit/partial bindings override per role; reviewer is optional. |
+| `review` | object | — | Independent reviewer cost policy (`mode`, `risky_min_risk`, optional risk-tiered `pool`). |
+| `council` | object | absent (disabled) | Opt-in council topology: named pipeline, proposer/judge agents, invocation/fallback policy and budgets; see `docs/council.md`. |
 | `limits` | object | — | Per-run and per-task ceilings. |
 | `sandbox` | object | — | Docker policy. |
 | `quota` | object | — | Window limits and the downgrade/stop policy. |
 | `context` | object | — | Token budget and segment shares. |
+| `events` | object | — | Durable run-event retention and heartbeat settings. |
 | `store` | object | — | The coding database path. |
 | `runtime` | object | — | Cancellation and heartbeat preferences. |
 | `interactive` | object | — | REPL lane, confirmation and editor. |
@@ -44,6 +113,8 @@ effective values so the operator can see which layer supplied what.
 | `compat` | object | — | `AGENTS.md`/`SKILL.md` loading, byte caps and skill paths. |
 | `memory` | object or null | `null` | Explicit memory promotion policy; disabled unless configured. |
 | `rag` | object | — | Opt-in code RAG symbol chunker settings. |
+| `report` | object | — | Report integrity digest and optional HMAC-SHA256 signing (`integrity.sign`, `key_file`, `key_env`, `key_id`); see `docs/report-integrity.md`. |
+| `cache` | object | — | Bounded symbol-cache retention (`max_entries`). |
 | `mcp_servers` | list | `[]` | Declared local stdio MCP servers for coding runs. |
 
 ## `workspace`
@@ -71,28 +142,66 @@ file stays in scope.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `roles.planner.agent` | string | required | An agent declared in the `agents:` section. |
-| `roles.implementer.agent` | string | required | The agent that emits edits. |
-| `roles.verifier.agent` | string | required | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
-| `roles.reviewer.agent` | string | optional | Independent reviewer agent; must resolve to a primary/fallback model distinct from every implementer model. |
+| `roles.planner.agent` | string | preset `planner` | An agent declared in the `agents:` section; defaults from preset `v2` when omitted. |
+| `roles.implementer.agent` | string | preset `implementer` | The agent that emits edits; overridable per role. |
+| `roles.verifier.agent` | string | preset `verifier` | Required; quota-validated when `quota.models` is configured; the verifier step remains the acceptance command, not a model call. |
+| `roles.reviewer.agent` | string | `null` (absent) | Optional independent single reviewer agent; must resolve to a primary/fallback model distinct from every implementer and council model. Cannot be combined with `review.pool`. |
 
-The agent supplies its prompt, model, fallback model, temperature and retry policy. A missing
-agent, an empty prompt or an unresolved model fails at load time. The quota matrix must contain
-every resolved primary and fallback model. Binding a reviewer to the implementer's model fails at
-load with `reviewer_not_independent` (exit 2).
+The agent supplies its prompt, model, fallback model, temperature and retry policy. Built-in
+prompts for `planner`, `implementer` and `verifier` come from preset `v2`; overriding only a model
+or only a prompt keeps the other preset fields. A missing agent, an empty prompt, an invalid model
+string, an unresolved model (`model_not_configured`) or a quota mismatch fails before worktree
+creation/model calls. The quota matrix must contain every resolved primary and fallback model, and
+quota validation runs against preset-resolved agents too. Binding a reviewer to the implementer's
+model fails at load with `reviewer_not_independent` (exit 2). The deterministic ask lane remains
+usable without a model selection.
+
+## `council`
+
+Council is optional and disabled unless a `coding.council` block with `enabled: true` is present.
+It binds a named top-level `pipelines.definitions` entry (map `propose` + deterministic
+`propose_one` + decision `judge`) to at least two unique proposer agents and one judge agent;
+models must be explicit, independent and present in `coding.quota.models` when configured. Budgets
+fit `coding.limits` and effective pipeline limits. The loader validates the contract, resolves
+roles and synthesizes `decision_models.council_judge` when omitted for framework validation only;
+runtime always injects the coding judge adapter. See `docs/council.md` for the full example, table
+of rules and adapters.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `enabled` | bool | `false` | Off unless the block opts in; disabled configs skip council validation. |
+| `pipeline` | string | required | Name under `pipelines.definitions` matching the locked contract. |
+| `proposers` | list[string] | required (>=2) | Unique agent names in top-level `agents:`; distinct normalized primary models. |
+| `judge` | string | required | Agent name distinct from every proposer; primary/fallback differ from all proposer models. |
+| `invocation` | `"decision"`, `"always"`, `"risky"` | `"decision"` | Used by the `council_invocation` decision point at task time. |
+| `on_failure` | `"single_implementer"`, `"pause"` | `"single_implementer"` | Safe fallback when council fails/no_valid. |
+| `max_concurrency` | int >=1 | `2` | Validated against effective pipeline `max_parallel` and map concurrency. |
+| `timeout_seconds` | float >0 finite | `180` | Validated against effective pipeline timeout when set. |
+| `max_calls` | int >=1 | `6` | Fits `coding.limits.max_llm_calls_per_task` and pipeline `max_llm_calls`. |
+| `max_tokens_per_task` | int >=1 | `80000` | Fits `coding.limits.max_tokens_per_task`. |
 
 ## `review`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `mode` | `"off"`, `"always"`, `"risky"` or `"sample"` | `"always"` | Only runs when `roles.reviewer` is bound; without a reviewer the flow stays implement → verify. |
+| `mode` | `"off"`, `"always"`, `"risky"` or `"sample"` | `"always"` | Review policy; requires either `roles.reviewer` (single reviewer) or `review.pool`. |
+| `risky_min_risk` | `"low"`, `"medium"`, `"high"` | `"medium"` | Pool threshold for `mode: risky` (`high` always triggers; ignored without a pool). |
+| `pool` | object or `null` | absent | Risk-tiered reviewer pool with required `low`, `medium`, `high` tiers; each tier has non-blank `primary` and optional `fallback` agent names declared in `agents:`. Mutually exclusive with `roles.reviewer`. |
 
-`always` reviews every applied change; `risky` reviews changes touching auth/security/token-like
-paths or diffs over 100 lines; `sample` selects a deterministic 25% of tasks keyed by run/task;
-`off` disables the reviewer. A reviewer approval commits; `request_changes` feeds the rationale to
-the next implementer attempt, bounded by the attempt/call ceilings. Reviewer model calls are
-counted in the usage ledger and report; exhaustion pauses with an approval and preserves applied
-edits.
+Without `pool`, `always` reviews every applied change; `risky` reviews changes touching
+auth/security/token-like paths or diffs over 100 lines; `sample` selects a deterministic 25% of
+tasks keyed by run/task; `off` disables the reviewer. With `pool`, the orchestrator evaluates the
+`diff_risk` decision point (deterministic out-of-scope/deletion/approval/empty rules first, bound
+decision model only when inconclusive, conservative `high` fallback), routes the risk tier to its
+primary reviewer and optional fallback agent, and preserves the same review prompt/parser/retry
+loop. `always` reviews every diff using the tier; `risky` reviews when risk >= `risky_min_risk`;
+`sample` selects the deterministic 25% before computing risk; `off` and unselected paths make zero
+`diff_risk`/reviewer calls. Pool reviewer models must be independent of implementer and council
+models (including fallbacks/aliases) and present in `quota.models` when configured; load or
+runtime collisions fail closed (`reviewer_not_independent`). Reviewer and `diff_risk` calls are
+counted in the task counter/quota ledger and report; exhaustion follows the tier fallback or
+pauses safely with an approval and preserves applied edits. See `docs/reviewer.md` for the pool
+YAML example, risk rules and audit fields.
 
 ## `limits`
 
@@ -161,6 +270,17 @@ matrix when the cost audit matters.
 
 The shares must sum to `1.0`. A symbol that does not fit is omitted and recorded in the context
 manifest instead of being silently truncated.
+
+## `events`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `retention_events` | int `1..100000` | `5000` | Per-run durable event row cap; appends prune oldest rows beyond the limit atomically. |
+| `heartbeat_seconds` | float `> 0` (finite) | `15.0` | Heartbeat/poll interval for event consumers. |
+
+The additive v005 migration creates `coding_run_events`; see [`docs/events.md`](events.md) for the
+event envelope, types, redaction, retention and cursor contract. Existing configs without the
+block validate unchanged.
 
 ## `store`
 
@@ -325,13 +445,47 @@ excluded; without a reader/writer (or with `rag.enabled=false`) no RAG calls are
 fingerprinting runs only when a writer is configured.
 
 
+## `cache`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `max_entries` | int >= 1 | `50000` | Maximum cached symbol entries retained per repository after eviction; oldest entries by recorded `last_used_at` (set at put) falling back to `updated_at` are pruned deterministically. Reads do not rewrite timestamps. |
+
+The SQLite symbol cache (`coding_symbol_cache`) is extended additively by migration v006 with
+versioned/scope metadata: `backend_version`, `scope_hash`, `target_include_hash`,
+`target_exclude_hash` and `last_used_at`, plus index
+`coding_symbol_cache_repo_scope_idx (repo_root, scope_hash, backend_version)`. Existing rows load
+with empty/default metadata; versioned or scoped lookups treat legacy empty-metadata rows as
+misses and reparse/repopulate safely. `SymbolCache` accepts optional backend/scope/target-hash
+keys, `max_entries` and a clock, exposes bounded eviction (`evicted`/`entries`/`parsed` counters
+and metadata-only `stats()`) and batch list/delete/prune helpers. Key metadata, symbols payload
+and redaction boundaries are unchanged: no source bodies are stored and `RedactingCodingStore`
+still redacts writes.
+
+## `report.integrity`
+
+Reports always carry a canonical SHA-256 digest (`orchid-coding-report-v1`); signing is opt-in.
+The block is additive and strict; old configs default to unsigned.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `integrity.sign` | bool | `false` | `true` requires a valid key at report build/write and fails closed with `report_signing_key_missing` or `report_signing_key_invalid` before writing. |
+| `integrity.key_file` | path or null | `null` | Key bytes file; relative paths resolve against the file that declared them like other config paths. Wins over `key_env`; a missing/invalid file never falls back to the environment. |
+| `integrity.key_env` | env var name | `ORCHID_CODING_REPORT_SIGNING_KEY` | Identifier matching `[A-Za-z_][A-Za-z0-9_]*`; the value is read at signing time and never logged/stored. |
+| `integrity.key_id` | string or null | `null` | Optional non-blank operator key label; defaults to the key fingerprint `sha256(key)[:16]`. |
+
+Canonicalization (`content_sha256`, `summary_sha256`, `manifest_sha256`), the `<run_id>.sig.json`
+sidecar, verification failure codes, rotation/symmetric limits and `orchid coding verify` examples
+are documented in [`docs/report-integrity.md`](report-integrity.md).
+
 ## Integration surfaces (outside the `coding:` block)
 
 - **HTTP router:** optional FastAPI package extra `orchid-coding[api]`. The entry point
   `orchid_api.routers` exposes `coding = orchid_coding.api:build_router`. `build_router(config,
   get_auth)` returns a router under `/coding`: `POST /coding/runs` (async submit, 202),
   `GET /coding/runs`, `GET /coding/runs/{id}`, `GET /coding/runs/{id}/diff`,
-  `POST /coding/runs/{id}/approve`, `POST /coding/runs/{id}/abort`. Auth is injected; tenant
+  `GET /coding/runs/{id}/report` (`?format=json|md`, redacted summary with integrity or capped
+  Markdown), `POST /coding/runs/{id}/approve`, `POST /coding/runs/{id}/abort`. Auth is injected; tenant
   ownership is durable (`coding_runs.tenant_key`) and cross-tenant/missing runs return 404, approval
   conflicts return 409 and malformed edit decisions return 422. Diff output is capped. `orchid-api`
   discovers and mounts the router with its request-shaped auth adapter; `orchid-coding` never
@@ -378,4 +532,6 @@ fingerprinting runs only when a writer is configured.
   `promotion_invalid`; a missing tree-sitter grammar falls back to the text backend (no typed
   refusal), and memory conflicts are `escalate` decisions rather than an error code.
   `mcp_stdio_refused` also maps to exit 3 in the coding facade; `mcp_transport_invalid` lives in
-  `orchid-ai` (mapped as exit 2 on the coding boundary).
+  `orchid-ai` (mapped as exit 2 on the coding boundary). Report verification codes map to
+  `report_signing_key_missing`/`report_signing_key_invalid` (exit 2),
+  `report_integrity_invalid`/`report_signature_invalid` (exit 3) and `report_not_found` (exit 5).

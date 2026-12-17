@@ -10,7 +10,14 @@ from typing import Any
 
 import pytest
 
-from orchid_coding.report import ReportBuilder, ReportError
+from orchid_coding.report import (
+    INTEGRITY_BEGIN,
+    INTEGRITY_END,
+    ReportBuilder,
+    ReportError,
+    ReportIntegrityVerifier,
+    extract_integrity,
+)
 from orchid_coding.store.base import (
     CodingApproval,
     CodingContextManifest,
@@ -300,6 +307,12 @@ async def test_the_report_carries_the_audit_answers() -> None:
     assert TASK_ID in report.markdown
     assert "included [src/parser.py:parse]; dropped []" in report.markdown
     assert "1 file changed, +1 -1" in report.markdown
+    assert INTEGRITY_BEGIN in report.markdown and INTEGRITY_END in report.markdown
+    assert report.summary["integrity"] == report.integrity
+    assert report.integrity["version"] == "orchid-coding-report-v1"
+    assert report.integrity["signed"] is False
+    assert extract_integrity(report.markdown) == report.integrity
+    assert ReportIntegrityVerifier().verify_markdown(report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -369,6 +382,11 @@ async def test_the_json_summary_is_machine_readable() -> None:
     assert summary["decisions"][0]["fallback"] is True
     assert summary["counters"]["edits"]["applied"] == 2
     assert summary["diff"]["truncated"] is False
+    assert summary["integrity"]["version"] == "orchid-coding-report-v1"
+    assert summary["integrity"]["run_id"] == RUN_ID
+    assert summary["integrity"]["signed"] is False
+    assert len(summary["integrity"]["content_sha256"]) == 64
+    assert ReportIntegrityVerifier().verify_summary(summary, markdown=report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -396,6 +414,10 @@ async def test_secret_material_is_redacted_and_counted() -> None:
     assert report.redactions >= 2
     assert "redaction operation(s)" in report.markdown
     assert report.summary["redactions"] == report.redactions
+    assert secret not in json.dumps(dict(report.integrity))
+    # Integrity is computed over the redacted canonical body/summary.
+    assert ReportIntegrityVerifier().verify_markdown(report.markdown).valid is True
+    assert ReportIntegrityVerifier().verify_summary(report.summary, markdown=report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -430,6 +452,8 @@ async def test_write_creates_the_file_and_records_the_path(tmp_path: Path) -> No
     assert path == tmp_path / "reports" / f"{RUN_ID}.md"
     assert path.read_text(encoding="utf-8") == expected.markdown
     assert store.updates == [(RUN_ID, expected.generated_at, {"report_path": str(path)})]
+    assert not (tmp_path / "reports" / f"{RUN_ID}.sig.json").exists()
+    assert ReportIntegrityVerifier().verify_file(path).valid is True
 
 
 @pytest.mark.asyncio
@@ -462,3 +486,81 @@ async def test_the_same_inputs_render_the_same_markdown() -> None:
 
     assert first.markdown == second.markdown
     assert first.to_json() == second.to_json()
+    assert first.integrity == second.integrity
+    assert first.integrity["content_sha256"] == second.integrity["content_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_report_renders_council_summary_and_redacts_rationale() -> None:
+    base = make_task()
+    council = {
+        "enabled": True,
+        "selected": True,
+        "outcome": "selected",
+        "invocation": {"value": True, "source": "rule", "rule": "always", "fallback": False},
+        "proposers": [
+            {"index": 0, "agent": "council_a", "model": "council-a", "usage": {"total_tokens": 10}},
+            {"index": 1, "agent": "council_b", "model": "council-b", "usage": {"total_tokens": 12}},
+        ],
+        "judge": {
+            "agent": "council_judge",
+            "model": "council-judge",
+            "label": "proposal_1",
+            "confidence": 0.9,
+            "rationale": "approved api_key=sk-secret1234567890abcdef",
+            "usage": {"total_tokens": 5},
+        },
+        "usage": {"calls": 3, "prompt_tokens": 20, "completion_tokens": 7, "total_tokens": 27},
+        "fallbacks": 0,
+        "failures": [],
+    }
+    task = replace(base, payload={**base.payload, "council": council})
+    store = make_store(tasks=(task,))
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert "## Council" in report.markdown
+    assert "council-a" in report.markdown
+    assert "council-b" in report.markdown
+    assert "proposal_1" in report.markdown
+    assert "calls=3, tokens=27" in report.markdown
+    assert "sk-secret" not in report.markdown
+    assert report.summary["council"][0]["task_id"] == TASK_ID
+    assert report.summary["council"][0]["outcome"] == "selected"
+    assert report.summary["council"][0]["judge"]["label"] == "proposal_1"
+    assert "sk-secret" not in json.dumps(report.summary)
+    assert report.summary["council"][0]["usage"]["calls"] == 3
+
+
+@pytest.mark.asyncio
+async def test_report_renders_reviewer_pool_risk_fields_and_redacts() -> None:
+    base = make_task()
+    review = {
+        "attempt": 1,
+        "model": "reviewer-high-model",
+        "reviewer_agent": "reviewer_high",
+        "risk": "high",
+        "risk_source": "model",
+        "fallback": True,
+        "decision": "approve",
+        "rationale": "approved api_key=sk-secret1234567890abcdef",
+        "retry_count": 0,
+    }
+    task = replace(base, payload={**base.payload, "review": [review]})
+    store = make_store(tasks=(task,))
+
+    report = await ReportBuilder(clock=fixed_clock).build(store, RUN_ID)
+
+    assert "## Reviews" in report.markdown
+    assert "reviewer_high" in report.markdown
+    assert "reviewer-high-model" in report.markdown
+    assert "| high |" in report.markdown
+    assert "| model |" in report.markdown
+    assert "| yes |" in report.markdown
+    assert "sk-secret" not in report.markdown
+    summary_review = report.summary["reviews"][0]
+    assert summary_review["reviewer_agent"] == "reviewer_high"
+    assert summary_review["risk"] == "high"
+    assert summary_review["risk_source"] == "model"
+    assert summary_review["fallback"] is True
+    assert "sk-secret" not in json.dumps(report.summary)

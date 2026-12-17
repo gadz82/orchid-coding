@@ -24,6 +24,7 @@ from .base import (
     CodingJobBinding,
     CodingMemory,
     CodingRun,
+    CodingRunEvent,
     CodingSession,
     CodingSkillActivation,
     CodingSymbolCache,
@@ -63,6 +64,35 @@ class RedactingCodingStore(OrchidCodingStore):
 
     async def list_runs(self, *, status: str | None = None, limit: int | None = None) -> list[CodingRun]:
         return await self._inner.list_runs(status=status, limit=limit)
+
+    async def append_run_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        at: str,
+        retention_limit: int,
+    ) -> CodingRunEvent:
+        return await self._inner.append_run_event(
+            run_id,
+            redact_value(event_type),
+            redact_value(payload),
+            at=at,
+            retention_limit=retention_limit,
+        )
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[CodingRunEvent]:
+        return await self._inner.list_run_events(run_id, after_seq=after_seq, limit=limit)
+
+    async def run_event_bounds(self, run_id: str) -> tuple[int, int, int]:
+        return await self._inner.run_event_bounds(run_id)
 
     async def create_run(self, run: CodingRun) -> CodingRun:
         return await self._inner.create_run(replace(run, goal=redact_value(run.goal)))
@@ -203,8 +233,63 @@ class RedactingCodingStore(OrchidCodingStore):
     async def list_skill_activations(self, run_id: str) -> list[CodingSkillActivation]:
         return await self._inner.list_skill_activations(run_id)
 
-    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
-        return await self._inner.get_symbol_cache(repo_root, path, sha256)
+    async def get_symbol_cache(
+        self,
+        repo_root: str,
+        path: str,
+        sha256: str,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> CodingSymbolCache | None:
+        return await self._inner.get_symbol_cache(
+            repo_root,
+            path,
+            sha256,
+            backend_version=backend_version,
+            scope_hash=scope_hash,
+            target_include_hash=target_include_hash,
+            target_exclude_hash=target_exclude_hash,
+        )
+
+    async def list_symbol_cache(
+        self,
+        repo_root: str,
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> list[CodingSymbolCache]:
+        return await self._inner.list_symbol_cache(
+            repo_root,
+            scope_hash=scope_hash,
+            backend_version=backend_version,
+        )
+
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        return await self._inner.list_symbol_cache_paths(repo_root)
+
+    async def delete_symbol_cache(
+        self,
+        repo_root: str,
+        paths: Sequence[str],
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> int:
+        return await self._inner.delete_symbol_cache(
+            repo_root,
+            paths,
+            scope_hash=scope_hash,
+            backend_version=backend_version,
+        )
+
+    async def prune_symbol_cache(self, repo_root: str, max_entries: int) -> int:
+        return await self._inner.prune_symbol_cache(repo_root, max_entries)
+
+    async def symbol_cache_stats(self, repo_root: str | None = None) -> dict[str, int]:
+        return await self._inner.symbol_cache_stats(repo_root)
 
     async def list_decisions(self, run_id: str) -> list[CodingDecision]:
         return await self._inner.list_decisions(run_id)

@@ -98,9 +98,10 @@ async def test_migrations_create_every_table_and_are_idempotent(store: OrchidSQL
         "coding_sessions",
         "coding_skill_activations",
         "coding_memory",
+        "coding_run_events",
     }
     assert expected <= tables
-    assert versions == [("001",), ("002",), ("003",), ("004",)]
+    assert versions == [("001",), ("002",), ("003",), ("004",), ("005",), ("006",)]
     assert skill_rows == 0
     assert memory_rows == 0
 
@@ -156,7 +157,7 @@ async def test_a_v001_database_is_upgraded_additively(tmp_path: Path) -> None:
         versions = connection.execute("SELECT version FROM _coding_migrations ORDER BY version").fetchall()
     finally:
         connection.close()
-    assert versions == [("001",), ("002",), ("003",), ("004",)]
+    assert versions == [("001",), ("002",), ("003",), ("004",), ("005",), ("006",)]
 
 
 async def test_a_run_tenant_is_persisted_and_filtered(store: OrchidSQLiteCodingStore) -> None:

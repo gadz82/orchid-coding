@@ -32,6 +32,14 @@ from ..edit.registry import backend_for, backend_selector
 from ..run.pause import CodingApprovalDecision, CodingApprovalRequest
 from ..run.session import Clock, CodingRunResult, SystemClock
 from ..store.base import CodingEdit, OrchidCodingStore
+from .render import (
+    ColorMode,
+    render_diff,
+    render_heading,
+    render_metadata,
+    render_prompt,
+    render_risk,
+)
 
 __all__ = [
     "EditorRunner",
@@ -60,28 +68,29 @@ class _ResumePort(Protocol):
     async def resume(self, run_id: str, decision: CodingApprovalDecision) -> CodingRunResult: ...
 
 
-def render_request(request: CodingApprovalRequest) -> str:
-    """Render the rich request as deterministic plain text."""
+def render_request(request: CodingApprovalRequest, *, mode: ColorMode = "plain") -> str:
+    """Render the approval request with semantic tokens and non-colour cues."""
 
     lines = [
-        f"approval required: {request.kind}",
-        f"task: {request.task_id}",
-        f"risk: {request.risk}",
-        f"summary: {request.summary}",
+        render_heading(f"approval required: {request.kind}", mode=mode),
+        render_metadata(f"task: {request.task_id}", mode=mode),
+        render_risk(request.risk, mode=mode),
+        render_metadata(f"summary: {request.summary}", mode=mode),
     ]
     if request.edits:
-        lines.append("edits:")
+        lines.append(render_heading("edits:", mode=mode))
         for edit in request.edits:
             symbol = edit.anchor.symbol or "<module>"
-            lines.append(f"- {edit.anchor.file}: {edit.op} {symbol} ({edit.anchor.kind})")
+            lines.append(render_metadata(f"- {edit.anchor.file}: {edit.op} {symbol} ({edit.anchor.kind})", mode=mode))
             if edit.rationale:
-                lines.append(f"  rationale: {edit.rationale}")
+                lines.append(render_metadata(f"  rationale: {edit.rationale}", mode=mode))
     else:
-        lines.append("edits: (none; this approval is not an edit)")
+        lines.append(render_metadata("edits: (none; this approval is not an edit)", mode=mode))
     if request.diff.strip():
-        lines.extend(["proposed diff:", request.diff.rstrip()])
+        lines.append(render_heading("proposed diff:", mode=mode))
+        lines.append(render_diff(request.diff.rstrip(), mode=mode))
     else:
-        lines.append("proposed diff: (no diff)")
+        lines.append(render_metadata("proposed diff: (no diff)", mode=mode))
     return "\n".join(lines)
 
 
@@ -100,6 +109,7 @@ class InlineApprovals:
         output: Output = print,
         prompt: Prompt = input,
         clock: Clock | None = None,
+        color_mode: ColorMode = "plain",
     ) -> None:
         self._store = store
         self._editor = editor
@@ -109,9 +119,13 @@ class InlineApprovals:
         self._output = output
         self._prompt = prompt
         self._clock = clock or SystemClock()
+        self._color_mode = color_mode
+
+    def render_request(self, request: CodingApprovalRequest, *, mode: ColorMode | None = None) -> str:
+        return render_request(request, mode=mode or self._color_mode)
 
     def render(self, request: CodingApprovalRequest) -> str:
-        return render_request(request)
+        return self.render_request(request)
 
     async def handle(
         self,
@@ -126,7 +140,12 @@ class InlineApprovals:
         self._output(self.render(request))
         while True:
             try:
-                answer = self._prompt("approval: [a]pprove, [r]eject, [e]dit, [q]uiet (leave paused): ")
+                answer = self._prompt(
+                    render_prompt(
+                        "approval: [a]pprove, [r]eject, [e]dit, [q]uiet (leave paused): ",
+                        mode=self._color_mode,
+                    )
+                )
             except (EOFError, KeyboardInterrupt):
                 self._output("no approval answer was read; the run stays paused")
                 return None
@@ -160,7 +179,9 @@ class InlineApprovals:
     def _read_feedback(self) -> str | None:
         while True:
             try:
-                feedback = self._prompt("feedback for the next attempt (q cancels): ")
+                feedback = self._prompt(
+                    render_prompt("feedback for the next attempt (q cancels): ", mode=self._color_mode)
+                )
             except (EOFError, KeyboardInterrupt):
                 self._output("no feedback was read; the run stays paused")
                 return None

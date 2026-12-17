@@ -41,13 +41,16 @@ src/orchid_coding/
   run/         session, scheduler, orchestrator, pause manager, live feedback
   bloom/       coding job runner, heartbeat, reconciliation, feedback signals
   agents/      roles, strict prompts/parsers, independent reviewer
+  council/     opt-in council roles, pipeline contract, steps, judge and runtime adapters
+  decisions/   registered council_invocation/diff_risk decision points and runner
+  review/      risk-tiered reviewer pool resolution and selection
   memory/      proposals, evaluator, gates, service composition
   rag/         opt-in symbol chunker and tenant-scoped code RAG index
   api/         optional FastAPI router (`orchid_coding.api:build_router`)
   mcp/         declared stdio server manager and sandbox launch boundary
-  report/      audit report, JSON summary, counters, redaction
+  report/      audit report, JSON summary, counters, redaction and integrity signing/verification
   security/    shared secret detector
-  cli/         Typer app, ask/task REPL, inline approvals, feedback/memory commands
+  cli/         Typer app, ask/task REPL, semantic theme, live progress, watch/verify and inline approvals
 ```
 
 ## Commands
@@ -75,7 +78,7 @@ directory.
 |---|---|
 | Store | `~/.orchid/coding/coding.db` (override `coding.store.path`) |
 | Worktrees | `~/.orchid/coding/worktrees/<run_id>` |
-| Reports | `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path) |
+| Reports | `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path); signed sidecar `<run_id>.sig.json` mode 0600 |
 | Branch | `orchid-coding/<run_id>`; kept after the run |
 | Merge | Never automatic |
 
@@ -118,11 +121,59 @@ executables, initialized-session audit and coordinated teardown. The facade expo
 activation inert; v0 YAML/store/CLI/MCP HTTP-SSE contracts remain valid and migrations v001→v004
 are additive.
 
+## v2 additions (P-128..P-142, branch `feat/coding-v2-preset-cli-ux`)
+
+All v2 additions are additive/opt-in (default off/absent) and keep v0/v1 YAML/store/CLI JSON/
+exit codes/MCP HTTP-SSE contracts valid:
+
+- **Config:** built-in preset `v2` (`config/preset.py`, planner/implementer/verifier templates and
+  role bindings, no model; missing model fails `model_not_configured` before worktree/model);
+  additive blocks `coding.events` (`retention_events=5000`, `heartbeat_seconds=15.0`),
+  `coding.council` (opt-in, named top-level `pipelines.definitions` entry; `on_failure`
+  `single_implementer|pause`), `coding.review.pool` (`low/medium/high` primary+fallback, conflict
+  with `roles.reviewer` rejected), `coding.cache.max_entries=50000`, `coding.report.integrity`
+  (`sign=false`, `key_file`, `key_env=ORCHID_CODING_REPORT_SIGNING_KEY`, `key_id`); top-level
+  `decisions:`/`decision_models:` accepted for registered `council_invocation`/`diff_risk`.
+- **Modules:** `council/` (roles/independence, pipeline contract compile, proposers/judge/runtime),
+  `decisions/` (registered points + decision runner/rules/audit/usage), `review/pool.py`
+  (risk-tier select + alias-aware independence), `run/events.py` (bounded redacted events,
+  best-effort recorder/notifier), `cli/{theme,progress}.py` (semantic tokens/colour controls, live
+  progress/watch), `symbols/incremental.py` + `symbols/cache.py` (versioned/scope-keyed
+  content-hash incremental refresh parity), `report/integrity.py` (stdlib canonical SHA-256
+  digest, HMAC-SHA256 signer/key providers/verifier).
+- **Migrations:** additive v005 `coding_run_events`; v006 symbol-cache version/scope metadata,
+  `last_used_at` and scope/version index; v0/v1 databases upgrade in place without rewriting rows.
+- **CLI/API:** additive `orchid coding watch RUN_ID [--after] [--json]`, `verify PATH [--json]
+  [--key-file] [--key-env] [--key-id]`, `--color auto|always|never` on human commands (ANSI-free
+  `--json`, exit codes/JSON keys frozen), `report --output json` carries `integrity`; optional
+  router adds `GET /coding/runs/{id}/events` (SSE) and `GET /coding/runs/{id}/report`
+  (`?format=json|md`, tenant 404/401/503) plus same routes/queued semantics as v1.
+- **Invariants/tests:** no provider/vendor SDK, Docker or FastAPI at package import;
+  `report/integrity.py`/`run/events.py`/`symbols/incremental.py`/`cli/theme.py`/`cli/progress.py`
+  stay stdlib+local; `tests/test_boundaries.py` enforces imports/alias/dynamic forms and exact
+  pyproject deps/extras; `tests/test_v2_contracts.py` covers opt-out paths/CLI/migrations/SSE;
+  report signing fails closed with typed codes (`report_signing_key_missing/invalid`,
+  `report_integrity_invalid`, `report_signature_invalid`), never leaks keys, HMAC symmetric.
+- **Docs/evidence:** `docs/{verification-v2,events,council,reviewer,decisions,repo-map,memory-promotion,report-integrity,cli-ux}.md`
+  and updated README/configuration/architecture/benchmark; P-142 verification at `dd9c0ff`:
+  1914 passed/1 skipped, Ruff 221 files, benchmark 33 passed/1 deselected (20/20/0 recorded),
+  root e2e 300/12 under ADR-039 local-only waiver, deps 50/0, pre-existing workspace lint 97/4.
+- **Commands:** use shared `.venv` with `PYTHONPATH=src` in prompt worktrees; manual prompt
+  branches `feat/coding-v2-preset-cli-ux-pNNN` (never `wave start`), removed after CR/merge. Fresh
+  context CR and logic review PASS at P-142; residual docs/events list `council.*`/`diff_risk.decided`
+  and `docs/cli-ux.md` `verify --color` note tracked in iteration logic review, not blocking.
+
 ## Docs and tests to read first
 
-- `README.md` — install, quick start, exit codes, v0/v1 table.
-- `docs/configuration.md` — every `coding:` key and default.
-- `docs/architecture.md` — component map, ports/adapters, heartbeat, store CAS, v1 seams.
+- `README.md` — install, quick start, exit codes, v0/v1/v2 feature/links tables.
+- `docs/configuration.md` — every `coding:` key and default (including v2 preset/events/council/
+  review pool/cache/report integrity).
+- `docs/architecture.md` — component map, ports/adapters, heartbeat, store CAS, v1/v2 seams.
+- `docs/verification-v2.md` — v2 verification commands/results/environment/residual risks.
+- `docs/events.md`, `docs/council.md`, `docs/reviewer.md`, `docs/decisions.md`, `docs/repo-map.md`,
+  `docs/report-integrity.md`, `docs/memory-promotion.md`, `docs/cli-ux.md` — v2 feature contracts.
+- `tests/test_boundaries.py` and `tests/test_v2_contracts.py` — import/dependency guards and
+  cross-feature compatibility contracts.
 - `tests/conftest.py` and `tests/run/test_session.py` — the fake workspace/sandbox/store seams.
 - `tests/benchmark/` — the three-profile benchmark gate and the live model mode.
 

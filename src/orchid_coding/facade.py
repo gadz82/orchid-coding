@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
+import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,7 +30,7 @@ from typing import Any, ClassVar, Protocol, Self
 from orchid_ai.config import OrchidAgentsConfig
 from orchid_ai.llm_factory import build_chat_model
 
-from .agents.roles import CodingRoles, ReviewerIndependenceError, resolve_roles
+from .agents.roles import CodingRoles, ReviewerIndependenceError, assert_reviewer_independence, resolve_roles
 from .compat.context_write import (
     ContextWriteError,
     ContextWriteProposal,
@@ -41,8 +43,10 @@ from .compat.context_write import (
 from .compat.context_write import (
     plan_context_write as _plan_context_write,
 )
-from .config.loader import load_coding_config
+from .config.loader import CodingConfigError, load_coding_config
 from .config.schema import CodingConfig, PromotionConfig
+from .council.agents import CouncilError, CouncilRoles
+from .council.pipeline import CompiledCouncil
 from .edit.applier import EditApplier
 from .edit.registry import backend_selector
 from .mcp.manager import CodingMcpManager
@@ -50,10 +54,25 @@ from .memory.evaluator import MemoryPromotionEvaluator
 from .memory.gates import MemoryGate
 from .memory.proposal import PromotionProposal
 from .memory.service import MemoryDecisionError, MemoryPromotionService, PromotionOutcome
-from .quota.ledger import QuotaLedger
+from .quota.ledger import QuotaLedger, QuotaRoute
 from .quota.policy import QuotaPolicy, validate_quota_policy
 from .rag.chunker import CodeRagIndex, build_code_rag
-from .report import ReportBuilder, RunReport
+from .report import (
+    EnvSigningKeyProvider,
+    FileSigningKeyProvider,
+    ReportBuilder,
+    ReportIntegrityVerifier,
+    RunReport,
+    VerificationResult,
+)
+from .review.pool import ReviewerPool, resolve_reviewer_pool
+from .run.events import (
+    RUN_FAILED,
+    RUN_QUEUED,
+    TERMINAL_EVENT_TYPES,
+    RunEventRecorder,
+    run_event_payload,
+)
 from .run.orchestrator import CodingOrchestrator
 from .run.pause import (
     CodingApprovalDecision,
@@ -130,6 +149,11 @@ EXIT_CODES: dict[str, int] = {
     "sandbox_unavailable": 4,
     "run_not_found": 5,
     "approval_not_found": 5,
+    "report_not_found": 5,
+    "report_signing_key_missing": 2,
+    "report_signing_key_invalid": 2,
+    "report_integrity_invalid": 3,
+    "report_signature_invalid": 3,
     "internal_error": 1,
     "run_error": 1,
     "run_execution_error": 1,
@@ -147,6 +171,7 @@ EXIT_CODES: dict[str, int] = {
     "role_invalid": 2,
     "role_config_invalid": 2,
     "role_agent_missing": 2,
+    "model_not_configured": 2,
     "reviewer_not_independent": 2,
     "workspace_git_failed": 1,
     "coding_runner_invalid": 1,
@@ -322,6 +347,16 @@ class OrchidCodingAgent:
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
         memory_evaluator: MemoryPromotionEvaluator | None = None,
+        event_notifier: Any | None = None,
+        event_recorder: Any | None = None,
+        council_compiled: CompiledCouncil | None = None,
+        council_roles: CouncilRoles | None = None,
+        decision_models: Mapping[str, Any] | None = None,
+        decision_agents_config: Any | None = None,
+        reviewer_pool: ReviewerPool | None = None,
+        report_signer: Any | None = None,
+        report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -330,11 +365,28 @@ class OrchidCodingAgent:
         self._sandbox = sandbox
         self._signal_emitter = signal_emitter
         self._clock = clock or SystemClock()
+        self._event_recorder = (
+            event_recorder
+            if event_recorder is not None
+            else RunEventRecorder(
+                self._store,
+                retention_limit=config.events.retention_events,
+                notifier=event_notifier,
+                clock=self._clock,
+            )
+        )
         self._quota_policy = quota_policy
         self._ledger: QuotaLedger | None = quota_policy.ledger(self._store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
         self._reports_dir_override = Path(reports_dir).expanduser() if reports_dir is not None else None
-        self._report_builder = ReportBuilder()
+        self._report_signer = report_signer
+        self._report_key_provider = report_key_provider
+        self._report_verifier = report_verifier or ReportIntegrityVerifier()
+        self._report_builder = ReportBuilder(
+            integrity_config=config.report.integrity,
+            signer=report_signer,
+            key_provider=report_key_provider,
+        )
         self._config_hash = hashlib.sha256(config.model_dump_json().encode("utf-8")).hexdigest()
         self._opened = False
         self._closed = False
@@ -347,6 +399,11 @@ class OrchidCodingAgent:
         self._vector_writer = vector_writer
         self._code_rag = code_rag
         self._memory_evaluator = memory_evaluator
+        self._council_compiled = council_compiled
+        self._council_roles = council_roles
+        self._decision_models = dict(decision_models or {})
+        self._decision_agents_config = decision_agents_config
+        self._reviewer_pool = reviewer_pool
         self._mcp_sandboxes: dict[str, OrchidSandbox] = {}
         self._run_sandboxes: dict[str, OrchidSandbox] = {}
         self._mcp_locks: dict[str, asyncio.Lock] = {}
@@ -354,6 +411,8 @@ class OrchidCodingAgent:
             self._store,
             clock=self._clock,
             resumer_factory=self._resumer_for,
+            recorder=self._event_recorder,
+            event_retention_limit=config.events.retention_events,
         )
 
     # ── Construction ──────────────────────────────────────────────────────
@@ -373,6 +432,11 @@ class OrchidCodingAgent:
         vector_writer: Any | None = None,
         code_rag: CodeRagIndex | None = None,
         memory_evaluator: MemoryPromotionEvaluator | None = None,
+        event_notifier: Any | None = None,
+        event_recorder: Any | None = None,
+        report_signer: Any | None = None,
+        report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -387,6 +451,13 @@ class OrchidCodingAgent:
                     "config_invalid",
                     "coding.enabled is false; enable the coding block before starting a run",
                 )
+            if loaded.missing_models:
+                missing = ", ".join(loaded.missing_models)
+                raise CodingFacadeError(
+                    "model_not_configured",
+                    f"no model configured for coding role(s): {missing}; set "
+                    "agents.<role>.llm.model (or defaults.llm.model) or ORCHID_CODING_MODEL",
+                )
             agents = OrchidAgentsConfig.model_validate(dict(loaded.merged_document))
             roles = resolve_roles(loaded.config, agents.agents)
             policy = None
@@ -398,8 +469,60 @@ class OrchidCodingAgent:
                 base_ref=loaded.config.workspace.base_ref,
             )
             coding_store = store or OrchidSQLiteCodingStore(loaded.config.store.path)
+            quota_models = loaded.config.quota.models if loaded.config.quota.models else None
+            council_compiled: CompiledCouncil | None = None
+            council_roles: CouncilRoles | None = None
+            if loaded.config.council is not None and loaded.config.council.enabled:
+                from .council.agents import resolve_council_roles
+                from .council.pipeline import compile_council_pipeline
+
+                council_roles = resolve_council_roles(
+                    loaded.config.council,
+                    agents.agents,
+                    quota_models=quota_models,
+                )
+                council_compiled = compile_council_pipeline(
+                    loaded.merged_document,
+                    loaded.config.council,
+                    council_roles,
+                    pipelines=agents.pipelines,
+                )
+            reviewer_pool: ReviewerPool | None = None
+            if loaded.config.review.pool is not None:
+                reviewer_pool = resolve_reviewer_pool(
+                    loaded.config.review,
+                    agents.agents,
+                    quota_models=quota_models,
+                    implementer=roles.implementer,
+                    council_roles=council_roles,
+                )
+            elif roles.reviewer is not None and council_roles is not None:
+                assert_reviewer_independence(roles.reviewer, roles.implementer, council_roles=council_roles)
+            if policy is not None and reviewer_pool is not None:
+                routes = dict(policy.routes)
+                for route in reviewer_pool.routes():
+                    fallback_model = (
+                        route.fallback.model if route.fallback is not None else route.primary.fallback_model
+                    )
+                    route_name = f"reviewer_{route.risk}"
+                    routes[route_name] = QuotaRoute(
+                        role=route_name,
+                        primary=route.primary.model,
+                        fallback=fallback_model,
+                    )
+                policy = replace(policy, routes=routes)
+            decision_models: dict[str, Any] = {}
+            decision_bindings = [agents.decisions.resolve(point) for point in ("council_invocation", "diff_risk")]
+            if any(binding is not None and binding.model for binding in decision_bindings):
+                from orchid_ai.decision import build_decision_models
+
+                decision_models = dict(build_decision_models(agents, chat_model_factory=build_chat_model))
         except CodingFacadeError:
             raise
+        except CouncilError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
+        except CodingConfigError as exc:
+            raise CodingFacadeError(exc.code, str(exc)) from exc
         except ReviewerIndependenceError as exc:
             raise CodingFacadeError(exc.code, str(exc)) from exc
         except Exception as exc:
@@ -418,6 +541,16 @@ class OrchidCodingAgent:
             vector_writer=vector_writer,
             code_rag=code_rag,
             memory_evaluator=memory_evaluator,
+            event_notifier=event_notifier,
+            event_recorder=event_recorder,
+            council_compiled=council_compiled,
+            council_roles=council_roles,
+            decision_models=decision_models,
+            decision_agents_config=agents,
+            reviewer_pool=reviewer_pool,
+            report_signer=report_signer,
+            report_key_provider=report_key_provider,
+            report_verifier=report_verifier,
         )
 
     @property
@@ -538,6 +671,12 @@ class OrchidCodingAgent:
         task.add_done_callback(lambda _task, rid=run_id: self._live_sessions.discard(rid))
         return run_id, task
 
+    async def _emit_run_event(self, run_id: str, event_type: str, payload: Mapping[str, Any]) -> None:
+        try:
+            await self._event_recorder.emit(run_id, event_type, payload)
+        except Exception:  # noqa: BLE001 - observability never changes the facade operation
+            return
+
     async def record_submission_failure(
         self,
         run_id: str,
@@ -583,6 +722,7 @@ class OrchidCodingAgent:
                 created_at=now,
             )
         )
+        await self._emit_run_event(run_id, RUN_FAILED, run_event_payload("failed", detail=detail))
 
     async def submit(self, spec: CodingTaskSpec, *, tenant_key: str | None = None) -> str:
         """Commit ``coding.task.requested`` and return its run id without running."""
@@ -616,6 +756,7 @@ class OrchidCodingAgent:
             await self._signal_emitter.emit(envelope)
         except Exception as exc:
             raise _facade_error(exc) from exc
+        await self._emit_run_event(run_id, RUN_QUEUED, run_event_payload("queued"))
         return run_id
 
     # ── Reads and human decisions ─────────────────────────────────────────
@@ -1054,6 +1195,119 @@ class OrchidCodingAgent:
             except Exception as exc:
                 raise _facade_error(exc) from exc
 
+    async def run_events(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return durable event envelopes after ``after`` for an existing/queued run."""
+
+        await self._ensure_open()
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise CodingFacadeError("config_invalid", "limit must be positive")
+        try:
+            run = await self._store.get_run(run_id)
+            events = await self._store.list_run_events(run_id, after_seq=after, limit=limit)
+            if run is None and not events:
+                existing = await self._store.list_run_events(run_id, after_seq=0, limit=1)
+                if not existing:
+                    raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+        except CodingFacadeError:
+            raise
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        return [_event_envelope(event) for event in events]
+
+    # ORCHID-MEM: 01a27fe1-d731-74a4-b861-434ae9adb79f — Facade run-event read/watch API: cursor replay, pre-v2 fallback, terminal stop and injectable polling seam.
+    async def watch_events(
+        self,
+        run_id: str,
+        *,
+        after: int = 0,
+        poll_interval: float = 0.25,
+        heartbeat_seconds: float | None = None,
+        sleep: Callable[[float], Any] | None = None,
+        event_source: Callable[..., Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield new durable event envelopes until a terminal event or run end.
+
+        Pre-v2 runs with no event rows yield nothing (callers use the run status as
+        the explicit fallback). Unknown runs raise ``CodingFacadeError('run_not_found')``.
+        """
+
+        await self._ensure_open()
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0 or after > _MAX_CURSOR:
+            raise CodingFacadeError("config_invalid", "after must be a non-negative integer within range")
+        if isinstance(poll_interval, bool) or not isinstance(poll_interval, (int, float)):
+            raise CodingFacadeError("config_invalid", "poll_interval must be a positive number")
+        poll_interval = float(poll_interval)
+        if not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise CodingFacadeError("config_invalid", "poll_interval must be a positive finite number")
+        if heartbeat_seconds is not None:
+            if isinstance(heartbeat_seconds, bool) or not isinstance(heartbeat_seconds, (int, float)):
+                raise CodingFacadeError("config_invalid", "heartbeat_seconds must be positive")
+            heartbeat_seconds = float(heartbeat_seconds)
+            if not math.isfinite(heartbeat_seconds) or heartbeat_seconds <= 0:
+                raise CodingFacadeError("config_invalid", "heartbeat_seconds must be a positive finite number")
+        sleep_fn = sleep or asyncio.sleep
+        effective_poll = poll_interval if heartbeat_seconds is None else min(poll_interval, heartbeat_seconds)
+        cursor = after
+        try:
+            run = await self._store.get_run(run_id)
+            existing = await self._store.list_run_events(run_id, after_seq=0, limit=1)
+        except Exception as exc:
+            raise _facade_error(exc) from exc
+        if run is None and not existing:
+            raise CodingFacadeError("run_not_found", f"coding run {run_id!r} was not found")
+        if event_source is None and run is not None and not existing:
+            return
+        queued_only = run is None and bool(existing)
+
+        async def fetch(after_seq: int) -> list[dict[str, Any]]:
+            if event_source is not None:
+                try:
+                    raw = await _call_event_source(event_source, run_id, after_seq)
+                except Exception as exc:
+                    raise _facade_error(exc) from exc
+                return [_event_envelope(item) for item in raw]
+            try:
+                events = await self._store.list_run_events(run_id, after_seq=after_seq)
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+            return [_event_envelope(item) for item in events]
+
+        while True:
+            batch = await fetch(cursor)
+            for envelope in batch:
+                seq = _envelope_seq(envelope)
+                if seq is None or seq <= cursor:
+                    continue
+                cursor = seq
+                yield envelope
+                if envelope.get("type") in TERMINAL_EVENT_TYPES:
+                    return
+            try:
+                current = await self._store.get_run(run_id)
+            except Exception as exc:
+                raise _facade_error(exc) from exc
+            if event_source is None:
+                if current is None:
+                    if not queued_only and not batch:
+                        return
+                else:
+                    queued_only = False
+                    if getattr(current, "status", None) in _TERMINAL_RUN_STATUSES:
+                        return
+            elif current is not None and getattr(current, "status", None) in _TERMINAL_RUN_STATUSES and not batch:
+                return
+            result = sleep_fn(effective_poll)
+            if inspect.isawaitable(result):
+                await result
+
     async def report(self, run_id: str) -> RunReport:
         """Build the audit report from the store without starting a run."""
 
@@ -1062,6 +1316,59 @@ class OrchidCodingAgent:
             return await self._report_builder.build(self._store, run_id)
         except Exception as exc:
             raise _facade_error(exc) from exc
+
+    async def verify_report(
+        self,
+        path_or_run_id: str | Path,
+        *,
+        key_provider: Any | None = None,
+        key_file: str | Path | None = None,
+        key_env: str | None = None,
+        key_id: str | None = None,
+        sidecar_path: str | Path | None = None,
+    ) -> VerificationResult:
+        """Verify a written report file, or a run's stored report by run id."""
+
+        await self._ensure_open()
+        candidate = str(path_or_run_id)
+        target = Path(path_or_run_id).expanduser()
+        if not target.exists():
+            if target.suffix or "/" in candidate or "\\" in candidate:
+                raise CodingFacadeError("report_not_found", f"report file {target} was not found")
+            run = await self._store.get_run(candidate)
+            if run is None:
+                raise CodingFacadeError("run_not_found", f"coding run {candidate!r} was not found")
+            report_path = getattr(run, "report_path", None)
+            if not report_path:
+                raise CodingFacadeError("report_not_found", f"coding run {candidate!r} has no written report")
+            target = Path(report_path).expanduser()
+            if not target.is_file():
+                raise CodingFacadeError("report_not_found", f"report file {target} is missing")
+        provider = key_provider
+        if provider is None:
+            if key_file is not None:
+                provider = FileSigningKeyProvider(key_file)
+            elif key_env is not None:
+                provider = EnvSigningKeyProvider(key_env)
+            elif self._report_key_provider is not None:
+                provider = self._report_key_provider
+            elif getattr(self._report_signer, "key_provider", None) is not None:
+                provider = self._report_signer.key_provider
+            elif self._config.report.integrity.key_file is not None:
+                provider = FileSigningKeyProvider(self._config.report.integrity.key_file)
+            else:
+                provider = EnvSigningKeyProvider(self._config.report.integrity.key_env)
+        try:
+            return self._report_verifier.verify_file(
+                target,
+                key_provider=provider,
+                key_id=key_id,
+                sidecar_path=sidecar_path,
+            )
+        except FileNotFoundError as exc:
+            raise CodingFacadeError("report_not_found", f"report file {target} was not found") from exc
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CodingFacadeError("report_integrity_invalid", f"cannot read report file {target}: {exc}") from exc
 
     # ── Session construction ──────────────────────────────────────────────
 
@@ -1182,7 +1489,9 @@ class OrchidCodingAgent:
         try:
             path = await self._report_builder.write(self._store, result.run_id, directory=self._reports_directory())
         except Exception as exc:  # noqa: BLE001 - a report failure must not hide a finished run
-            message = f"report write failed: {type(exc).__name__}: {exc}"
+            code = getattr(exc, "code", None)
+            label = f"{code}: {exc}" if isinstance(code, str) and code else f"{type(exc).__name__}: {exc}"
+            message = f"report write failed: {label}"
             detail = f"{result.detail}; {message}" if result.detail else message
             return replace(result, detail=detail)
         return replace(result, report_path=path)
@@ -1237,6 +1546,8 @@ class OrchidCodingAgent:
             config_hash=config_hash,
             tenant_key=tenant_key,
             live_feedback=live_feedback,
+            recorder=self._event_recorder,
+            event_retention_limit=self._config.events.retention_events,
         )
 
     def _build_orchestrator(
@@ -1276,6 +1587,14 @@ class OrchidCodingAgent:
             code_rag=code_rag,
             dispose_lock=dispose_lock,
             command_timeout_seconds=float(self._config.sandbox.command_timeout_seconds),
+            recorder=self._event_recorder,
+            event_retention_limit=self._config.events.retention_events,
+            council_config=self._config.council,
+            council_roles=self._council_roles,
+            council_compiled=self._council_compiled,
+            decision_models=self._decision_models,
+            decision_agents_config=self._decision_agents_config,
+            reviewer_pool=self._reviewer_pool,
         )
 
     def _register_run_sandbox(self, run_id: str, sandbox: OrchidSandbox) -> OrchidSandbox:
@@ -1329,6 +1648,65 @@ class OrchidCodingAgent:
         except Exception as exc:
             raise _facade_error(exc) from exc
         self._opened = True
+
+
+_TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed", "aborted", "cancelled"})
+_MAX_CURSOR = 2**63 - 1
+
+
+def _event_envelope(event: Any) -> dict[str, Any]:
+    if isinstance(event, Mapping):
+        payload = event.get("payload", {})
+        return {
+            "run_id": event.get("run_id"),
+            "seq": int(event.get("seq", 0)) if str(event.get("seq", "")).lstrip("-").isdigit() else event.get("seq"),
+            "type": event.get("type", event.get("event_type")),
+            "timestamp": event.get("timestamp", event.get("created_at")),
+            "payload": dict(payload) if isinstance(payload, Mapping) else {},
+        }
+    payload = getattr(event, "payload", {}) or {}
+    if not isinstance(payload, Mapping):
+        payload = {}
+    return {
+        "run_id": getattr(event, "run_id", None),
+        "seq": int(getattr(event, "seq", 0)),
+        "type": getattr(event, "event_type", getattr(event, "type", None)),
+        "timestamp": getattr(event, "created_at", getattr(event, "timestamp", None)),
+        "payload": dict(payload),
+    }
+
+
+def _envelope_seq(envelope: Mapping[str, Any]) -> int | None:
+    value = envelope.get("seq")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+async def _call_event_source(source: Callable[..., Any], run_id: str, after_seq: int) -> Sequence[Any]:
+    try:
+        parameters = [
+            parameter
+            for parameter in inspect.signature(source).parameters.values()
+            if parameter.kind in {parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD}
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+    if len(parameters) >= 3:
+        result = source(run_id, after_seq, None)
+    elif len(parameters) == 2:
+        result = source(run_id, after_seq)
+    elif len(parameters) == 1:
+        result = source(run_id)
+    else:
+        result = source()
+    if inspect.isawaitable(result):
+        result = await result
+    if result is None:
+        return ()
+    if isinstance(result, Mapping):
+        return (result,)
+    return tuple(result)
 
 
 def _require_spec(spec: CodingTaskSpec) -> None:

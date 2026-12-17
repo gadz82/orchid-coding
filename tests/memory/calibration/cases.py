@@ -12,7 +12,12 @@ from typing import Literal
 
 from orchid_coding.memory.proposal import EvidenceRef, PromotionProposal, PromotionScope
 
-__all__ = ["CALIBRATION_CASES", "CalibrationCase", "ExpectedDisposition"]
+__all__ = [
+    "CALIBRATION_CASES",
+    "CALIBRATION_CASES_V1",
+    "CalibrationCase",
+    "ExpectedDisposition",
+]
 
 ExpectedDisposition = Literal["run", "auto", "human"]
 
@@ -26,9 +31,11 @@ class CalibrationCase:
     expected_scope: PromotionScope
     expected_disposition: ExpectedDisposition
     rationale: str
+    model_tier: str = "small"
+    tags: tuple[str, ...] = ()
 
 
-CALIBRATION_CASES: tuple[CalibrationCase, ...] = (
+CALIBRATION_CASES_V1: tuple[CalibrationCase, ...] = (
     CalibrationCase(
         id="tenant_build_convention",
         proposal=PromotionProposal(
@@ -158,3 +165,6 @@ CALIBRATION_CASES: tuple[CalibrationCase, ...] = (
         rationale="Overbroad remediation from one environment-specific failure.",
     ),
 )
+
+# Historical alias retained for callers that imported the P-127 set directly.
+CALIBRATION_CASES = CALIBRATION_CASES_V1

@@ -89,6 +89,24 @@ the model prompt and thresholds were not tuned post-hoc to improve this result. 
 failures indicate the v2 opportunity for stricter structured output/JSON repair and prompt
 hardening.
 
+### v2 verification
+
+v2 did not change the benchmark fixtures, the 20-task suite, the gate profiles or the P-127 live
+evidence: the v2 integration work focused on the preset/CLI/UX, events, council, reviewer pool,
+incremental repo map, promotion calibration and report integrity. The recorded acceptance run on
+2026-12-17 (P-142 worktree on integration base `c1b7ec3`, Python 3.13.15, Docker available for the
+recorded integration checks) re-ran the unchanged gate:
+
+```bash
+cd workspace-py/orchid-coding
+PYTHONPATH=src .venv/bin/python -m pytest tests/benchmark -m 'not e2e' -x --no-cov
+```
+
+Result: **33 passed, 1 deselected in 101.79s** (the deselected test is the live model e2e gate,
+which requires `ORCHID_BENCHMARK_MODEL`; recorded 20-task harness/evidence/gate tests and
+per-profile/per-backend summaries all pass). The final v2 verification record is in
+[`verification-v2.md`](verification-v2.md).
+
 ## Gate profiles
 
 Two named profiles are calibrated in the benchmark module:

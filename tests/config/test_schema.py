@@ -93,6 +93,9 @@ def test_minimal_config_uses_documented_defaults() -> None:
         "tool_output": 0.10,
     }
 
+    assert config.events.retention_events == 5000
+    assert config.events.heartbeat_seconds == 15.0
+
     assert config.store.path == Path("~/.orchid/coding/coding.db")
     assert config.runtime.mode == "auto"
     assert config.runtime.sync_threshold_minutes == 10
@@ -187,6 +190,26 @@ def test_compat_validates_and_carries_a_v1_marker() -> None:
     described = config.compat.describe()
     assert described["v1_marker"] == "v1"
     assert described["agents_md_max_bytes"] == 1024
+
+
+def test_events_block_is_additive_strict_and_bounded() -> None:
+    config = CodingConfig.model_validate(coding(events={"retention_events": 40, "heartbeat_seconds": 2.5}))
+
+    assert config.events.retention_events == 40
+    assert config.events.heartbeat_seconds == 2.5
+
+    for invalid in (
+        {"retention_events": 0},
+        {"retention_events": 100_001},
+        {"retention_events": 1.5},
+        {"heartbeat_seconds": 0},
+        {"heartbeat_seconds": -1},
+        {"heartbeat_seconds": float("inf")},
+        {"heartbeat_seconds": float("nan")},
+        {"bogus": True},
+    ):
+        with pytest.raises(ValidationError):
+            CodingConfig.model_validate(coding(events=invalid))
 
 
 def test_limits_must_be_positive() -> None:
@@ -399,18 +422,130 @@ def test_loader_reports_a_missing_file(tmp_path: Path) -> None:
         load_coding_config(tmp_path / "absent.yaml")
 
 
-def test_loader_rejects_a_root_level_decisions_block(tmp_path: Path) -> None:
-    config_path = write_yaml(
-        tmp_path / "coding.yaml",
-        {"decisions": {"route": {}}, "coding": coding()},
+FULL_AGENTS = {
+    name: {"description": f"{name} description", "prompt": f"{name} prompt", **config}
+    for name, config in AGENTS.items()
+}
+
+
+def _decisions_document(decisions: object, *, decision_models: object | None = None) -> dict[str, object]:
+    document: dict[str, object] = {"agents": FULL_AGENTS, "coding": coding(), "decisions": decisions}
+    if decision_models is not None:
+        document["decision_models"] = decision_models
+    return document
+
+
+def test_loader_accepts_registered_decision_points_with_stub_provider(tmp_path: Path) -> None:
+    from orchid_ai.config import OrchidAgentsConfig
+
+    document = _decisions_document(
+        {
+            "points": {
+                "council_invocation": {"model": "decision_stub", "confidence_threshold": 0.8},
+                "diff_risk": {"model": "decision_stub"},
+            }
+        },
+        decision_models={
+            "decision_stub": {
+                "protocol": "stub",
+                "stub": {"answers": {"diff_risk": {"choice": "medium"}}},
+            }
+        },
     )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    loaded = load_coding_config(config_path, validate_targets=False)
+
+    assert loaded.merged_document["decisions"] == document["decisions"]
+    parsed = OrchidAgentsConfig.model_validate(loaded.merged_document)
+    assert parsed.decisions.resolve("council_invocation").model == "decision_stub"
+    assert parsed.decisions.resolve("council_invocation").confidence_threshold == 0.8
+    assert parsed.decisions.resolve("diff_risk").model == "decision_stub"
+
+
+def test_loader_accepts_registered_decision_point_with_llm_provider(tmp_path: Path) -> None:
+    document = _decisions_document(
+        {"points": {"diff_risk": {"model": "decision_llm"}}},
+        decision_models={"decision_llm": {"protocol": "llm", "model": "gpt-4o-mini"}},
+    )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    loaded = load_coding_config(config_path, validate_targets=False)
+
+    assert loaded.merged_document["decision_models"]["decision_llm"]["protocol"] == "llm"
+
+
+@pytest.mark.parametrize(
+    ("decisions", "expected"),
+    [
+        ({"points": {"unknown_point": {"model": "decision_stub"}}}, "unknown decision point"),
+        ({"points": {"diff_risk": {"model": "missing_provider"}}}, "unknown decision provider"),
+        (
+            {"points": {"diff_risk": {"model": "decision_stub", "options": {"threshold": 1}}}},
+            "does not accept options",
+        ),
+        (
+            {"points": {"council_invocation": {"model": "decision_stub", "options": {"mode": "always"}}}},
+            "does not accept options",
+        ),
+        ({"points": {"council_invocation": {}}}, "no provider is selected"),
+        ({"points": {"diff_risk": {"model": "decision_stub", "mode": "filter"}}}, "only valid for rag"),
+    ],
+)
+def test_loader_rejects_invalid_decisions_configuration(tmp_path: Path, decisions: object, expected: str) -> None:
+    document = _decisions_document(
+        decisions,
+        decision_models={"decision_stub": {"protocol": "stub"}},
+    )
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
 
     with pytest.raises(CodingConfigError) as caught:
-        load_coding_config(config_path, agent_names=AGENT_NAMES)
+        load_coding_config(config_path, validate_targets=False)
 
     assert caught.value.code == "config_invalid"
     assert "decisions" in str(caught.value)
-    assert "v1 contract" in str(caught.value)
+    assert expected in str(caught.value)
+
+
+def test_loader_accepts_decision_models_only_without_decisions_block(tmp_path: Path) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": coding(), "decision_models": {"decision_stub": {"protocol": "stub"}}},
+    )
+    loaded = load_coding_config(config_path, agent_names=AGENT_NAMES, validate_targets=False)
+    assert loaded.merged_document["decision_models"]["decision_stub"]["protocol"] == "stub"
+
+
+@pytest.mark.parametrize(
+    ("decision_models", "expected"),
+    [
+        ({"bad": {"protocol": "llm"}}, "requires a chat model"),
+        ({"bad": {"protocol": "stub", "nope": 1}}, "Extra inputs are not permitted"),
+        ({"bad": {"protocol": "state-questions", "model": "m", "base_url": "http://insecure"}}, "https"),
+    ],
+)
+def test_loader_rejects_invalid_decision_models_without_decisions_block(
+    tmp_path: Path, decision_models: object, expected: str
+) -> None:
+    config_path = write_yaml(
+        tmp_path / "coding.yaml",
+        {"coding": {"enabled": False}, "decision_models": decision_models},
+    )
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path, validate_targets=False)
+    assert caught.value.code == "config_invalid"
+    assert expected in str(caught.value)
+
+
+def test_loader_rejects_a_non_mapping_decisions_block(tmp_path: Path) -> None:
+    document = _decisions_document(["not", "a", "mapping"])
+    config_path = write_yaml(tmp_path / "coding.yaml", document)
+
+    with pytest.raises(CodingConfigError) as caught:
+        load_coding_config(config_path, validate_targets=False)
+
+    assert caught.value.code == "config_invalid"
+    assert "decisions" in str(caught.value)
 
 
 def test_loader_requires_agents_when_agent_names_are_not_supplied(tmp_path: Path) -> None:
@@ -891,7 +1026,10 @@ def test_loader_quota_requires_agents_to_resolve_models(tmp_path: Path) -> None:
     assert "requires an agents: section" in str(caught.value)
 
 
-def test_loader_quota_resolves_the_framework_default_model(tmp_path: Path) -> None:
+def test_loader_does_not_implicitly_use_the_framework_default_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
     default_model = OrchidLLMConfig().model
     agents = {name: {} for name in AGENT_NAMES}
     quota = {"models": {default_model: {"role": "complex", "limits": {"5h": 100}}}}
@@ -903,8 +1041,35 @@ def test_loader_quota_resolves_the_framework_default_model(tmp_path: Path) -> No
     loaded = load_coding_config(config_path)
 
     assert default_model in loaded.config.quota.models
+    assert loaded.missing_models == ("planner", "implementer", "verifier")
+    assert default_model not in loaded.resolved_models.values()
 
 
-def test_loader_fails_when_no_configuration_exists(tmp_path: Path) -> None:
-    with pytest.raises(CodingConfigError, match="no coding configuration found"):
-        load_coding_config(repository=tmp_path / "empty-repo", home=tmp_path / "empty-home")
+def test_loader_uses_preset_and_reports_missing_models_when_no_files_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCHID_CODING_MODEL", raising=False)
+    repo = tmp_path / "empty-repo"
+    home = tmp_path / "empty-home"
+    repo.mkdir()
+    home.mkdir()
+
+    loaded = load_coding_config(repository=repo, home=home)
+
+    assert loaded.source_path is None
+    assert loaded.config.roles is not None
+    assert loaded.config.workspace.repository == repo.resolve()
+    assert loaded.missing_models == ("planner", "implementer", "verifier")
+    assert loaded.resolved_models == {}
+
+
+def test_cache_block_defaults_and_validation() -> None:
+    config = CodingConfig.model_validate(coding())
+    assert config.cache.max_entries == 50_000
+
+    configured = CodingConfig.model_validate(coding(cache={"max_entries": 10}))
+    assert configured.cache.max_entries == 10
+
+    for bad in ({"max_entries": 0}, {"max_entries": -1}, {"max_entries": "many"}, {"bogus": 1}):
+        with pytest.raises(ValidationError):
+            CodingConfig.model_validate(coding(cache=bad))

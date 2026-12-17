@@ -6,11 +6,11 @@ symbol-anchored edits, a verifier runs the acceptance command in a Docker sandbo
 approves the risky moments. The run persists its own store, keeps its branch, and writes an audit
 report; merging stays a human decision.
 
-Status: **v1** integration (package metadata remains `0.1.0` until the release tag). The package is
-a separate repository published at
-[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). v1 is additive over
-the reviewed v0 contracts: existing YAML, store rows, CLI commands, MCP HTTP/SSE configs and suites
-keep working, and every v1 feature is opt-in or off by default.
+Status: **v2** integration (package metadata is currently `1.2.0`; release tag/PR are separate
+steps). The package is a separate repository published at
+[`github.com/gadz82/orchid-coding`](https://github.com/gadz82/orchid-coding). v2 builds additively
+over the reviewed v0/v1 contracts: existing YAML, store rows, CLI commands, JSON keys, exit codes,
+MCP HTTP/SSE configs and suites keep working, and every v2 block is opt-in or off by default.
 
 ## What v1 does
 
@@ -24,7 +24,9 @@ keep working, and every v1 feature is opt-in or off by default.
   are counted per quota window when `coding.quota.models` is configured.
 - Writes a deterministic Markdown report and a JSON summary with edit, call, latency, sandbox and
   host counters.
-- Offers a scriptable Typer CLI and an interactive ask/task REPL.
+- Offers a scriptable Typer CLI and an interactive ask/task REPL with an accessible semantic
+  human-output theme (colour controls, plain/non-TTY fallback, ANSI-free JSON and clear approval
+  rendering; see [`docs/cli-ux.md`](docs/cli-ux.md)).
 - Injects directory-scoped `AGENTS.md` instructions (nearest file wins, byte cap, untrusted
   delimiters) and, with `compat.read_skill_md`, a body-free `SKILL.md` index into the task prompt;
   a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer
@@ -45,6 +47,53 @@ keep working, and every v1 feature is opt-in or off by default.
   plugin discovery with injected auth, tenant-filtered reads and store-CAS approvals; the v003
   migration adds durable tenant ownership.
 - Keeps the v0 blocking `run()` semantics; sync runs refuse live feedback with a typed error.
+
+## What v2 adds
+
+- **Default agent preset and explicit model selection:** built-in preset `v2` supplies
+  planner/implementer/verifier prompts and role bindings for zero-config runs while model selection
+  stays explicit and fails closed with `model_not_configured`; see
+  [`docs/configuration.md`](docs/configuration.md).
+- **CLI/REPL UX and live progress:** semantic colour tokens with non-colour cues, `/help` and
+  completion, background interactive runs, bounded live progress, `watch` with cursor reconnect and
+  ANSI-free JSON-lines; see [`docs/cli-ux.md`](docs/cli-ux.md).
+- **Durable run events and SSE:** bounded, redacted per-run events (migration v005), facade
+  `run_events`/`watch_events`, tenant-scoped `GET /coding/runs/{id}/events` with `after`/
+  `Last-Event-ID` replay, `410 cursor_expired`, heartbeats and, when configured, council event
+  payloads; see [`docs/events.md`](docs/events.md).
+- **Council deliberation:** opt-in `coding.council` over the framework pipeline runtime (`map` +
+  `decision` jobs) with independent proposer/judge roles, invocation decisions, budgets, fallback,
+  report summary and events; see [`docs/council.md`](docs/council.md).
+- **Risk-based reviewer pool:** opt-in `coding.review.pool` with `low`/`medium`/`high` reviewer
+  tiers, deterministic `diff_risk` classification/fallback, independence and quota checks and audit
+  fields; see [`docs/reviewer.md`](docs/reviewer.md) and [`docs/decisions.md`](docs/decisions.md).
+- **Incremental symbol cache and repo map:** migration v006 version/scope metadata, content-hash
+  reconciliation with byte-identical full/incremental maps, `map --stats [--json]` and measured
+  1,000-file evidence; see [`docs/repo-map.md`](docs/repo-map.md).
+- **Promotion rubric calibration:** retained the P-127 8-case calibration baseline and defaults,
+  added the versioned 40-case v2 calibration dataset with offline threshold/candidate sweep evidence
+  and the `ORCHID_PROMOTION_MODEL` CLI; see [`docs/memory-promotion.md`](docs/memory-promotion.md).
+- **Report integrity:** canonical `orchid-coding-report-v1` SHA-256 footer/summary on every report,
+  opt-in HMAC-SHA256 signing with key file/env and detached sidecar, `orchid coding verify`, facade
+  `verify_report` and tenant-scoped `GET /coding/runs/{id}/report`; see
+  [`docs/report-integrity.md`](docs/report-integrity.md).
+
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [`docs/configuration.md`](docs/configuration.md) | Strict `coding:` schema, preset `v2`, model resolution, v1/v2 blocks and path resolution. |
+| [`docs/cli-ux.md`](docs/cli-ux.md) | CLI commands, colour/accessibility, JSON contracts, REPL help/completion and live progress. |
+| [`docs/events.md`](docs/events.md) | Durable run events, payload bounds/redaction, watch API and SSE endpoint. |
+| [`docs/council.md`](docs/council.md) | Council pipeline contract, roles, invocation decision, budgets, fallback and events. |
+| [`docs/reviewer.md`](docs/reviewer.md) | Single reviewer and risk-tiered reviewer pool, independence, `diff_risk` and audit fields. |
+| [`docs/decisions.md`](docs/decisions.md) | `council_invocation` and `diff_risk` decision points, bindings, fallbacks and accounting. |
+| [`docs/repo-map.md`](docs/repo-map.md) | Incremental cache key/scope metadata, parity rules, `map --stats` and performance evidence. |
+| [`docs/memory-promotion.md`](docs/memory-promotion.md) | Promotion rubric defaults and calibration evidence. |
+| [`docs/report-integrity.md`](docs/report-integrity.md) | Canonicalization, HMAC signing/key handling, sidecar, verification CLI/API and failure codes. |
+| [`docs/benchmark.md`](docs/benchmark.md) | Fixed 20-task benchmark, gate profiles and recorded/live evidence. |
+| [`docs/architecture.md`](docs/architecture.md) | Component map, migrations, flows, ports, boundaries and invariants. |
+| [`docs/verification-v2.md`](docs/verification-v2.md) | Final v2 verification commands, observed results, environment and residual risks. |
 
 ## Install
 
@@ -70,6 +119,26 @@ pip install -e ".[docker,dev]"
 ```
 
 ## Quick start
+
+### Zero-config preset and explicit model selection
+
+`orchid coding run` and `orchid coding interactive` no longer require a full YAML file. The
+versioned built-in preset (`v2`) supplies planner/implementer/verifier prompts and role bindings;
+a repository or user file only needs to override the fields it cares about. Model selection is
+always explicit and fails closed with `model_not_configured` (exit 2) before a worktree or model
+call when nothing selects one:
+
+```bash
+ORCHID_CODING_MODEL=ollama_chat/qwen2.5-coder:7b orchid coding run --goal "Fix the parser." --accept "pytest -q"
+```
+
+Model precedence: selected config layer `agents.<role>.llm.model` / `defaults.llm.model`, then
+user layer, then `ORCHID_CODING_MODEL`; the framework default hosted model is never chosen
+implicitly. The deterministic ask lane in `orchid coding interactive` loads and answers without a
+model; its task lane prints a clear `model_not_configured` hint until one is configured.
+`orchid coding interactive --config agents.yaml` (and the no-subcommand form) accepts an explicit
+authoritative config file too. See [`docs/configuration.md`](docs/configuration.md) for the preset
+templates, version, partial per-key merge, migration notes and interactive `--config` behavior.
 
 ### 1. Configure the roles and the coding block
 
@@ -130,6 +199,17 @@ Optional v1 blocks are documented in [`docs/configuration.md`](docs/configuratio
 `coding.memory.promotion` (disabled by default), `coding.rag` (disabled by default), and
 `coding.review.mode`. Existing v0 YAML validates unchanged and all v1 flags stay off unless set.
 
+v2 blocks are additive and off/absent by default: `coding.council` (disabled unless
+`enabled: true`, with a top-level `pipelines:` definition; see [`docs/council.md`](docs/council.md)),
+`coding.review.pool` (risk-tiered reviewer routes below `coding.review`; see
+[`docs/reviewer.md`](docs/reviewer.md)), `coding.events` (durable event retention/heartbeat; see
+[`docs/events.md`](docs/events.md)), `coding.cache` (`max_entries`; see
+[`docs/repo-map.md`](docs/repo-map.md)) and `coding.report.integrity` (opt-in HMAC signing while
+every report always carries the digest footer; see
+[`docs/report-integrity.md`](docs/report-integrity.md)). Top-level `decisions:`/`decision_models:`
+bindings for `council_invocation` and `diff_risk` are validated through the framework schema and
+documented in [`docs/decisions.md`](docs/decisions.md).
+
 `coding.quota.models` is optional. Without it the facade composes no quota ledger, so no
 `coding_llm_usage` rows are written and the report's usage section is empty. The example above
 enables the cost audit for the two models the roles resolve.
@@ -160,12 +240,26 @@ orchid coding status RUN_ID
 orchid coding show RUN_ID --diff
 orchid coding report RUN_ID
 orchid coding report RUN_ID --output json
+orchid coding verify ~/.orchid/coding/reports/RUN_ID.md --json
 orchid coding approve RUN_ID --decision approve
 orchid coding reject RUN_ID --feedback "use the existing helper"
 orchid coding approve RUN_ID --decision edit --edits corrected-edits.json
 orchid coding abort RUN_ID
 orchid coding feedback RUN_ID "use the existing helper" --idempotency-key retry-1
+orchid coding watch RUN_ID                    # attach/reconnect to live progress
+orchid coding watch RUN_ID --after 4 --json   # cursor + JSON-lines for scripts
 ```
+
+Human `run` prints concise live progress while the run executes; `run --json` remains the stable
+final JSON record. `watch` renders bounded human progress lines plus final status/report path, or
+canonical ANSI-free JSON-lines `{run_id, seq, type, timestamp, payload}` with `--json`. For a
+pre-v2 run with no recorded events it prints `no events recorded` plus current status/report path
+(human) or one `run.status` fallback line with `payload: {status, report_path, events: []}`
+(JSON), without fabricating history. `--after` resumes from a cursor; transient read errors
+reconnect from the last seen sequence with bounded backoff and no duplicates. `watch` is
+read-only (never aborts the run); exit codes follow the run result (completed 0, paused 0,
+failed/partial 3, deadline/timeout 4), unknown run 5, validation/config 2, internal 1. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the exact contract.
 
 The full report is written to `~/.orchid/coding/reports/<run_id>.md` (next to a custom store path)
 and its path is returned on the run result. `orchid coding report` renders the same Markdown; the
@@ -174,11 +268,43 @@ memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`, `s
 framework-initiated-call gauge (expected `0`), plus a separate Reviews section carrying reviewer
 model, decision, rationale and retry count.
 
+Every report also carries a canonical `orchid-coding-report-v1` SHA-256 integrity footer (and
+`integrity` object in the JSON summary); `coding.report.integrity` can opt into HMAC-SHA256
+signing with an operator key file or environment variable, writing a detached
+`<run_id>.sig.json` sidecar. `orchid coding verify PATH [--json] [--key-file PATH] [--key-env NAME]
+[--key-id ID]` verifies unsigned digests or signed reports (exit 0 valid, 3 tampered/wrong key or
+signature, 2 missing/invalid key, 5 missing file), and `GET /coding/runs/{run_id}/report`
+serves the tenant-scoped summary or `?format=md`. Canonicalization, key handling/rotation and
+failure codes are in [`docs/report-integrity.md`](docs/report-integrity.md).
+
 `orchid coding feedback` sends typed steering to an active asynchronous run without starting a
 second run: live in-process runs receive it at the current task's next role turn, while a CLI
 process can reach a run in another process through the durable store (fresh heartbeat + polling).
 Sync `run()` keeps v0 blocking semantics and refuses feedback with `feedback_not_active` (exit 3);
 blank feedback is `feedback_invalid` (exit 2).
+
+### CLI colour, accessibility and JSON
+
+Human CLI/REPL output uses a semantic theme with non-colour cues (status/risk labels and symbols,
+diff prefixes, explicit approval kind/summary/edits/diff) and no new runtime dependency. Every
+human-output command (`run`, `watch`, `status`, `show`, `report`, `verify`, `approve`, `reject`,
+`abort`, `feedback`, `map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color
+auto|always|never`:
+
+```bash
+orchid coding status RUN_ID --color always   # force semantic colour
+orchid coding status RUN_ID --color never    # plain, no ANSI
+NO_COLOR=1 orchid coding status RUN_ID       # auto falls back to plain
+orchid coding status RUN_ID --json           # machine output: always ANSI-free JSON
+```
+
+`--color auto` (default) is plain when `NO_COLOR` is set non-empty or the stream is not a TTY.
+`--json` and `report --output json` never contain ANSI or Rich markup and keep the v1 keys;
+command names, exit codes, lane semantics and approval keys `a`/`r`/`e`/`q` are unchanged.
+Human formatting may include semantic symbols/colour in v2; scripts should use `--json` for
+machine data or `--color never`/`NO_COLOR` for plain human text. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the token palette, contrast/accessibility rationale and
+migration notes.
 
 ### 4. Work interactively
 
@@ -190,12 +316,19 @@ orchid coding interactive --workspace /path/to/repository
 
 The ask lane answers from the repository map and file reads without a worktree, sandbox or model
 call. `/task <goal> --accept "pytest -q"` shows the goal, acceptance, target and diff cap, asks one
-confirmation and only then starts a run. `/approvals`, `/status`, `/diff`, `/resume`, `/quota`,
-`/workspace`, `/model` and `/quit` are available; `/quit` asks whether to keep or discard the
-session. Runs execute in the background while the REPL keeps reading input: typed text while a run
-is active (including a resumed run) is delivered as live feedback, and `/status` shows the current
-status and any pending approval. A pause is reported as `paused`, never as failed; a failed resume
-keeps the run paused and resumable for `/approvals`.
+confirmation and only then starts a run. `/help [command]` shows contextual usage and examples for
+every slash command; `/approvals`, `/status`, `/diff`, `/resume`, `/quota`, `/workspace`, `/model`
+and `/quit` are available; `/quit` asks whether to keep or discard the session. Unknown commands
+list the known commands with an unambiguous suggestion, and invalid slash arguments return a
+concise stable `invalid_argument` message (no traceback). Prompt prefixes show the lane and active
+run (`[task RUN_ID] `). When stdin is a TTY and stdlib `readline` is available, Tab completion
+covers slash commands, `/help`/`/model` arguments and repository-relative file paths; non-TTY,
+scripted-input and CI runs skip completion deterministically. See
+[`docs/cli-ux.md`](docs/cli-ux.md) for the help table, validation rules and completion seams. Runs
+execute in the background while the REPL keeps reading input: typed text while a run is active
+(including a resumed run) is delivered as live feedback, and `/status` shows the current status and
+any pending approval. A pause is reported as `paused`, never as failed; a failed resume keeps the
+run paused and resumable for `/approvals`.
 
 With `compat.read_agents_md: true`, scoped `AGENTS.md` files from the repository root to the target
 directory are injected into the instructions segment as untrusted data (nearest file wins under
@@ -301,7 +434,7 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `verify_report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
 | `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
 | `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
 | `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |
@@ -317,6 +450,7 @@ builder from one validated configuration. It never imports the HTTP API or the C
 | Worktrees | `~/.orchid/coding/worktrees` (override with `coding.workspace.worktree_root`). |
 | Branch | `orchid-coding/<run_id>`; kept after a run. |
 | Report | `~/.orchid/coding/reports/<run_id>.md`; the path is recorded on the run. |
+| Report signature sidecar | `~/.orchid/coding/reports/<run_id>.sig.json` (mode `0600`), only when signing is enabled; no key material. |
 | Merge | Never automatic; the operator merges the branch. |
 
 ## Exit codes
@@ -325,10 +459,10 @@ builder from one validated configuration. It never imports the HTTP API or the C
 |---:|---|
 | 0 | Success. |
 | 1 | Internal error. |
-| 2 | Validation, configuration, reviewer not independent, invalid feedback or an unavailable async emitter. |
-| 3 | Failed/partial run, an approval/workspace conflict or feedback with no active channel. |
+| 2 | Validation, configuration, reviewer not independent, invalid feedback, unavailable async emitter or missing/invalid report signing key. |
+| 3 | Failed/partial run, an approval/workspace conflict, feedback with no active channel or invalid report digest/signature. |
 | 4 | Deadline exceeded. |
-| 5 | Run or approval not found. |
+| 5 | Run, approval or report not found. |
 
 A paused run (approval, call ceiling, sandbox or verifier timeout, spec gap) exits `0` because it is
 resumable; `status` and `report` name the pause point. Exit `3` is a terminal failed/partial run or
@@ -356,15 +490,31 @@ an approval/workspace conflict.
 - Code RAG retrieval rehashes the worktree file and excludes stale documents, cross-tenant rows and
   paths that leave the repository root.
 - The report redacts detected credentials before rendering and records that redaction occurred.
+- Report integrity is computed over the redacted canonical body/summary; signing keys are read
+  only through an injected provider, never written to reports/summaries/sidecars/logs/events and
+  never echoed in errors. HMAC-SHA256 is symmetric (the verifier holds the signing key).
 
-## v1 compatibility and release notes
+## Compatibility and release notes
 
+- **v2 CLI/UX migration:** human CLI text may add semantic symbols/colour, progress lines and
+  `watch`; `--color auto|always|never` and `NO_COLOR` control colour, while `--json` and
+  `report --output json` stay ANSI-free and preserve v1 keys/exit codes. `watch` and `verify` are
+  additive commands; `GET /coding/runs/{id}/events` and `GET /coding/runs/{id}/report` HTTP routes
+  are additive and tenant-filtered. Human approval prompts keep the `a`/`r`/`e`/`q` keys and lane
+  semantics.
+- **Report integrity:** every new report adds a canonical `orchid-coding-report-v1` digest footer
+  and JSON `integrity` object; signing/HMAC sidecars are opt-in via `coding.report.integrity`
+  (default off). Pre-integrity reports remain readable and fail verification until regenerated;
+  existing report fields, CLI commands and configs without the block are unchanged. See
+  [`docs/report-integrity.md`](docs/report-integrity.md).
 - **Additive migrations:** v001 schema is preserved; v002 adds skill-activation/memory metadata
-  columns, v003 adds `tenant_key` to `coding_runs` and v004 adds `coding_memory.tenant_key` plus
-  its index. v0 rows load unchanged and no row is rewritten. `v0` YAML fixtures validate without
-  new keys; `compat.read_agents_md`,
+  columns, v003 adds `tenant_key` to `coding_runs`, v004 adds `coding_memory.tenant_key` plus its
+  index, v005 adds the durable `coding_run_events` table and v006 adds symbol-cache
+  version/scope metadata plus its pruning index. v0 rows load unchanged and no row is rewritten.
+  `v0`/`v1` YAML fixtures validate without new keys; `compat.read_agents_md`,
   `compat.read_skill_md`, `compat.allow_skill_workspace_management`, `coding.memory`,
-  `coding.rag.enabled` and the reviewer role stay off/absent by default.
+  `coding.rag.enabled`, the reviewer role and the v2 council/reviewer-pool/cache/events/report
+  signing blocks stay off/absent by default (report digest footer always present).
 - **v0 contracts:** `run()` remains blocking and refuses live feedback with `feedback_not_active`;
   existing CLI commands, exit codes, MCP HTTP/SSE configs and suites remain valid. New exit-3
   `feedback_not_active`/reviewer/approval conflicts and exit-2 `reviewer_not_independent`/
@@ -373,8 +523,8 @@ an approval/workspace conflict.
   `fe6cf9c` and P-116/P-119 fixes); the HTTP router discovery/auth adapter requires an
   `orchid-api` build after `v1.10.0` (the next release containing P-109 `24e248f`; `v1.10.0`
   itself does not include it). Optional extras `docker`,
-  `treesitter`, `api`. Package metadata stays `0.1.0` until
-  the release tag. No automatic merge to `main`.
+  `treesitter`, `api`. Package metadata is currently `1.2.0`; no release bump or automatic merge
+  to `main` is performed by build prompts.
 - **Context updates:** project and development `AGENTS.md` guidance is maintained outside build
   prompts by the iteration close/handover flow.
 
@@ -392,7 +542,8 @@ ruff format --check src tests
 The fixed 20-task benchmark, its per-profile/per-backend report and the calibrated `release`
 (70/98/0) and `target` (85/98/0) gates are documented in [`docs/benchmark.md`](docs/benchmark.md);
 the task suite lives under `tests/benchmark/`. The design and component map are in
-[`docs/architecture.md`](docs/architecture.md).
+[`docs/architecture.md`](docs/architecture.md). Final v2 verification commands/results, environment
+and residual risks are recorded in [`docs/verification-v2.md`](docs/verification-v2.md).
 
 ## Layout
 
@@ -410,8 +561,15 @@ src/orchid_coding/
   run/         session, scheduler, orchestrator, pause manager
   bloom/       job runner, heartbeat and reconciliation
   agents/      roles, prompts and parsers
-  report/      audit report and counters
-  cli/         Typer app, REPL and inline approvals
+  council/     opt-in council roles, pipeline contract, steps, judge and runtime adapters
+  decisions/   registered council_invocation/diff_risk points and decision runner
+  review/      risk-tiered reviewer pool resolution, independence and selection
+  api/         optional FastAPI router (tenant reads, events/SSE, approvals, report)
+  compat/      AGENTS.md/SKILL.md loading and managed context writes
+  skills/      SKILL.md index and lazy activation
+  security/    secret redaction policy
+  report/      audit report, counters and integrity digest/signing
+  cli/         Typer app, REPL, semantic theme, live progress and inline approvals
 ```
 
 ## License

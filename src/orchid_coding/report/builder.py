@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..config.schema import ReportIntegrityConfig
 from ..security.redaction import RedactionPattern, redact_secrets, redaction_markers
 from ..store.base import (
     CodingApproval,
@@ -38,6 +39,11 @@ from ..store.base import (
     HostToolInvocation,
     OrchidCodingStore,
     UsageWindow,
+)
+from .integrity import (
+    HMACReportSigner,
+    compute_report_integrity,
+    render_markdown_with_integrity,
 )
 
 __all__ = [
@@ -139,6 +145,7 @@ class RunReport:
     counters: RunCounters
     redactions: int
     diff_truncated: bool
+    integrity: Mapping[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:
         return json.dumps(self.summary, indent=2, sort_keys=True)
@@ -161,7 +168,7 @@ class _ReportData:
 
 # ORCHID-MEM: 01a26996-0247-7302-b2a1-8e868441de24 — Deterministic audit report, JSON summary, secret redaction and run counters.
 class ReportBuilder:
-    """Read one run and render a deterministic report; no model, no environment."""
+    """Read one run and render a deterministic report; no model, no implicit environment."""
 
     def __init__(
         self,
@@ -169,12 +176,36 @@ class ReportBuilder:
         max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
         clock: Callable[[], datetime] | None = None,
         extra_secret_patterns: Sequence[RedactionPattern] = (),
+        integrity_config: ReportIntegrityConfig | None = None,
+        key_provider: Any | None = None,
+        signer: HMACReportSigner | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         if isinstance(max_diff_chars, bool) or not isinstance(max_diff_chars, int) or max_diff_chars < 1:
             raise ValueError("max_diff_chars must be a positive integer")
         self._max_diff_chars = max_diff_chars
         self._clock = clock or (lambda: datetime.now(UTC))
         self._extra = tuple(extra_secret_patterns)
+        config = integrity_config or ReportIntegrityConfig()
+        self._integrity_config = config
+        if signer is not None:
+            self._signer = signer
+        elif config.sign:
+            from .integrity import FileOrEnvSigningKeyProvider, FileSigningKeyProvider
+
+            if key_provider is not None:
+                provider: Any = key_provider
+            elif config.key_file is not None:
+                provider = FileSigningKeyProvider(config.key_file)
+            else:
+                provider = FileOrEnvSigningKeyProvider(
+                    key_file=None,
+                    key_env=config.key_env,
+                    environ=env,
+                )
+            self._signer = HMACReportSigner(provider, key_id=config.key_id)
+        else:
+            self._signer = None
 
     async def build(self, store: OrchidCodingStore, run_id: str) -> RunReport:
         """Read one run and return its report; a missing run is a typed error."""
@@ -200,7 +231,13 @@ class ReportBuilder:
             memory=memory,
             heartbeat=await store.latest_heartbeat(run_id),
         )
-        return _render(data, generated_at=_now(self._clock), max_diff_chars=self._max_diff_chars, extra=self._extra)
+        return _render(
+            data,
+            generated_at=_now(self._clock),
+            max_diff_chars=self._max_diff_chars,
+            extra=self._extra,
+            signer=self._signer,
+        )
 
     async def write(
         self,
@@ -217,9 +254,28 @@ class ReportBuilder:
         _chmod(target_dir, 0o700)
         path = target_dir / f"{run_id}.md"
         temporary = target_dir / f".{run_id}.md.tmp"
-        temporary.write_text(report.markdown, encoding="utf-8")
-        _chmod(temporary, 0o600)
-        temporary.replace(path)
+        sidecar = target_dir / f"{run_id}.sig.json"
+        sidecar_temp = target_dir / f".{run_id}.sig.json.tmp"
+        signed = report.integrity.get("signed") is True
+        try:
+            temporary.write_text(report.markdown, encoding="utf-8")
+            _chmod(temporary, 0o600)
+            if signed:
+                sidecar_temp.write_text(
+                    json.dumps(dict(report.integrity), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                _chmod(sidecar_temp, 0o600)
+            temporary.replace(path)
+            if signed:
+                sidecar_temp.replace(sidecar)
+            elif sidecar.exists():
+                sidecar.unlink(missing_ok=True)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            sidecar_temp.unlink(missing_ok=True)
+            raise
         await store.update_run(run_id, at=report.generated_at, report_path=str(path))
         return path
 
@@ -230,6 +286,7 @@ def _render(
     generated_at: str,
     max_diff_chars: int,
     extra: Sequence[RedactionPattern],
+    signer: HMACReportSigner | None = None,
 ) -> RunReport:
     redact = _Redactor(extra)
     counters = _counters(data)
@@ -272,7 +329,15 @@ def _render(
         lines.append(f"{redactions} redaction operation(s) were applied before rendering.")
     else:
         lines.append("No secret material was detected.")
-    markdown = "\n".join(lines).rstrip() + "\n"
+    markdown_body = "\n".join(lines).rstrip() + "\n"
+    integrity = compute_report_integrity(
+        run_id=data.run.id,
+        markdown_body=markdown_body,
+        summary=summary,
+        signer=signer,
+    )
+    summary["integrity"] = dict(integrity)
+    markdown = render_markdown_with_integrity(markdown_body, integrity)
     return RunReport(
         run_id=data.run.id,
         generated_at=generated_at,
@@ -281,6 +346,7 @@ def _render(
         counters=counters,
         redactions=redactions,
         diff_truncated=truncated,
+        integrity=integrity,
     )
 
 
@@ -350,17 +416,87 @@ def _markdown(
     if not review_rows:
         lines.append("(no reviews recorded)")
     else:
+        has_pool_fields = any(
+            any(key in record for key in ("risk", "reviewer_agent", "fallback", "risk_source"))
+            for _, record in review_rows
+        )
+        if has_pool_fields:
+            lines.extend(
+                [
+                    "| Task | Attempt | Model | Agent | Risk | Risk source | Fallback | Decision | Retry | Rationale |",
+                    "|---|---:|---|---|---|---|---|---|---:|---|",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "| Task | Attempt | Model | Decision | Retry | Rationale |",
+                    "|---|---:|---|---|---:|---|",
+                ]
+            )
+        for task, record in review_rows:
+            if has_pool_fields:
+                fallback_value = record.get("fallback")
+                fallback_text = "yes" if fallback_value is True else ("no" if "fallback" in record else "-")
+                lines.append(
+                    f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                    f"{_cell(redact(str(record.get('reviewer_agent', '-'))))} | "
+                    f"{_cell(redact(str(record.get('risk', '-'))))} | "
+                    f"{_cell(redact(str(record.get('risk_source', '-'))))} | "
+                    f"{fallback_text} | "
+                    f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                    f"{_cell(redact(str(record.get('rationale', ''))))} |"
+                )
+            else:
+                lines.append(
+                    f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
+                    f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
+                    f"{_cell(redact(str(record.get('rationale', ''))))} |"
+                )
+
+    council_rows = _council_rows(data.tasks)
+    lines.extend(["", "## Council", ""])
+    if not council_rows:
+        lines.append("(no council records)")
+    else:
         lines.extend(
             [
-                "| Task | Attempt | Model | Decision | Retry | Rationale |",
-                "|---|---:|---|---|---:|---|",
+                "| Task | Outcome | Selected | Proposers | Judge | Label | Rationale | Usage | Fallbacks | Failures |",
+                "|---|---|---|---|---|---|---|---:|---:|---|",
             ]
         )
-        for task, record in review_rows:
+        for task, record in council_rows:
+            proposers = record.get("proposers")
+            proposer_text = (
+                ", ".join(
+                    f"{item.get('agent', '?')} ({item.get('model', '?')})"
+                    for item in proposers
+                    if isinstance(item, Mapping)
+                )
+                if isinstance(proposers, list)
+                else ""
+            )
+            judge = record.get("judge") if isinstance(record.get("judge"), Mapping) else {}
+            usage = record.get("usage") if isinstance(record.get("usage"), Mapping) else {}
+            usage_text = f"calls={usage.get('calls', 0)}, tokens={usage.get('total_tokens', 0)}" if usage else "-"
+            failures = record.get("failures")
+            failure_text = (
+                "; ".join(
+                    f"{failure.get('reason', '')}: {failure.get('detail', '')}"
+                    for failure in failures
+                    if isinstance(failure, Mapping)
+                )
+                if isinstance(failures, list)
+                else ""
+            )
             lines.append(
-                f"| {task.id} | {record.get('attempt', '-')} | {_cell(redact(str(record.get('model', ''))))} | "
-                f"{_cell(redact(str(record.get('decision', ''))))} | {record.get('retry_count', 0)} | "
-                f"{_cell(redact(str(record.get('rationale', ''))))} |"
+                f"| {task.id} | {_cell(redact(str(record.get('outcome', ''))))} | "
+                f"{'yes' if record.get('selected') else 'no'} | "
+                f"{_cell(redact(proposer_text))} | "
+                f"{_cell(redact(str(judge.get('agent', ''))))} / {_cell(redact(str(judge.get('model', ''))))} | "
+                f"{_cell(redact(str(judge.get('label', ''))))} | "
+                f"{_cell(redact(str(judge.get('rationale', ''))))} | {_cell(usage_text)} | "
+                f"{record.get('fallbacks', 0)} | {_cell(redact(failure_text))} |"
             )
 
     lines.extend(["", "## Edits", ""])
@@ -600,17 +736,8 @@ def _summary(
         },
         "tasks": [_task_summary(task, redact) for task in data.tasks],
         "memory": [_memory_summary(item, redact) for item in data.memory],
-        "reviews": [
-            {
-                "task_id": task.id,
-                "attempt": record.get("attempt"),
-                "model": redact(str(record.get("model", ""))),
-                "decision": redact(str(record.get("decision", ""))),
-                "rationale": redact(str(record.get("rationale", ""))),
-                "retry_count": record.get("retry_count", 0),
-            }
-            for task, record in _review_rows(data.tasks)
-        ],
+        "reviews": [_review_summary(task, record, redact) for task, record in _review_rows(data.tasks)],
+        "council": [_council_summary(task, record, redact) for task, record in _council_rows(data.tasks)],
         "edits": [_edit_summary(edit, redact) for edit in data.edits if edit.op != "context_write"],
         "context_changes": [_edit_summary(edit, redact) for edit in data.edits if edit.op == "context_write"],
         "skill_activations": [_skill_summary(activation, redact) for activation in data.activations],
@@ -647,6 +774,59 @@ def _review_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[
             if isinstance(record, Mapping):
                 rows.append((task, record))
     return rows
+
+
+def _review_summary(
+    task: CodingTask,
+    record: Mapping[str, Any],
+    redact: _Redactor,
+) -> dict[str, Any]:
+    summary = {
+        "task_id": task.id,
+        "attempt": record.get("attempt"),
+        "model": redact(str(record.get("model", ""))),
+        "decision": redact(str(record.get("decision", ""))),
+        "rationale": redact(str(record.get("rationale", ""))),
+        "retry_count": record.get("retry_count", 0),
+    }
+    if any(key in record for key in ("risk", "reviewer_agent", "fallback", "risk_source")):
+        summary["reviewer_agent"] = (
+            redact(str(record.get("reviewer_agent"))) if record.get("reviewer_agent") is not None else None
+        )
+        summary["risk"] = redact(str(record.get("risk"))) if record.get("risk") is not None else None
+        summary["risk_source"] = (
+            redact(str(record.get("risk_source"))) if record.get("risk_source") is not None else None
+        )
+        summary["fallback"] = bool(record.get("fallback", False))
+    return summary
+
+
+def _council_rows(tasks: Sequence[CodingTask]) -> list[tuple[CodingTask, Mapping[str, Any]]]:
+    rows: list[tuple[CodingTask, Mapping[str, Any]]] = []
+    for task in tasks:
+        record = task.payload.get("council")
+        if isinstance(record, Mapping):
+            rows.append((task, record))
+    return rows
+
+
+def _council_summary(
+    task: CodingTask,
+    record: Mapping[str, Any],
+    redact: _Redactor,
+) -> dict[str, Any]:
+    def redacted(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, Mapping):
+            return {str(key): redacted(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redacted(item) for item in value]
+        return value
+
+    summary = redacted(dict(record))
+    summary["task_id"] = task.id
+    return summary
 
 
 def _task_summary(task: CodingTask, redact: _Redactor) -> dict[str, Any]:

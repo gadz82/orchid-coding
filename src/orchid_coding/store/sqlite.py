@@ -27,6 +27,7 @@ from .base import (
     CodingJobBinding,
     CodingMemory,
     CodingRun,
+    CodingRunEvent,
     CodingSession,
     CodingSkillActivation,
     CodingSymbolCache,
@@ -147,6 +148,19 @@ def _run_from_row(row: Any) -> CodingRun:
     )
 
 
+def _run_event_from_row(row: Any) -> CodingRunEvent:
+    payload = _load_json(row["payload"], {})
+    if not isinstance(payload, Mapping):
+        payload = {"value": payload}
+    return CodingRunEvent(
+        run_id=row["run_id"],
+        seq=int(row["seq"]),
+        event_type=row["event_type"],
+        payload=dict(payload),
+        created_at=row["created_at"],
+    )
+
+
 def _task_from_row(row: Any) -> CodingTask:
     return CodingTask(
         id=row["id"],
@@ -232,6 +246,11 @@ def _symbol_cache_from_row(row: Any) -> CodingSymbolCache:
         sha256=row["sha256"],
         symbols=payload if isinstance(payload, Mapping) else {"value": payload},
         updated_at=row["updated_at"],
+        backend_version=_row_optional(row, "backend_version") or "",
+        scope_hash=_row_optional(row, "scope_hash") or "",
+        target_include_hash=_row_optional(row, "target_include_hash") or "",
+        target_exclude_hash=_row_optional(row, "target_exclude_hash") or "",
+        last_used_at=_row_optional(row, "last_used_at"),
     )
 
 
@@ -341,6 +360,8 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
         self._path = Path(path).expanduser()
         self._connection: aiosqlite.Connection | None = None
         self._open_lock = asyncio.Lock()
+        self._event_lock = asyncio.Lock()
+        self._symbol_cache_lock = asyncio.Lock()
 
     @property
     def path(self) -> Path:
@@ -548,6 +569,110 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
             sql += " LIMIT ?"
             parameters.append(limit)
         return [_run_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    # ── Durable run events ────────────────────────────────────────────────
+
+    async def append_run_event(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+        *,
+        at: str,
+        retention_limit: int,
+    ) -> CodingRunEvent:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be non-empty")
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise ValueError("event_type must be non-empty")
+        if not isinstance(payload, Mapping):
+            raise TypeError("event payload must be a mapping")
+        if not isinstance(retention_limit, int) or isinstance(retention_limit, bool) or retention_limit < 1:
+            raise ValueError("retention_limit must be a positive integer")
+        connection = self._conn()
+        payload_text = _dump_json(dict(payload))
+        stored_payload = _load_json(payload_text, {})
+        if not isinstance(stored_payload, Mapping):
+            stored_payload = {"value": stored_payload}
+        async with self._event_lock:
+            await connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (
+                    await connection.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM coding_run_events WHERE run_id = ?",
+                        (run_id,),
+                    )
+                ).fetchone()
+                seq = int(row["max_seq"]) + 1
+                await connection.execute(
+                    """
+                    INSERT INTO coding_run_events (run_id, seq, event_type, payload, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (run_id, seq, event_type, payload_text, at),
+                )
+                count_row = await (
+                    await connection.execute(
+                        "SELECT COUNT(*) AS count FROM coding_run_events WHERE run_id = ?",
+                        (run_id,),
+                    )
+                ).fetchone()
+                excess = int(count_row["count"]) - retention_limit
+                if excess > 0:
+                    await connection.execute(
+                        """
+                        DELETE FROM coding_run_events
+                        WHERE run_id = ? AND seq IN (
+                            SELECT seq FROM coding_run_events
+                            WHERE run_id = ?
+                            ORDER BY seq ASC
+                            LIMIT ?
+                        )
+                        """,
+                        (run_id, run_id, excess),
+                    )
+                await connection.commit()
+            except Exception:
+                await connection.rollback()
+                raise
+        return CodingRunEvent(
+            run_id=run_id,
+            seq=seq,
+            event_type=event_type,
+            payload=dict(stored_payload),
+            created_at=at,
+        )
+
+    async def list_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[CodingRunEvent]:
+        if not isinstance(after_seq, int) or isinstance(after_seq, bool) or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0):
+            raise ValueError("limit must be positive")
+        sql = "SELECT * FROM coding_run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC"
+        parameters: list[Any] = [run_id, after_seq]
+        if limit is not None:
+            sql += " LIMIT ?"
+            parameters.append(limit)
+        return [_run_event_from_row(row) for row in await self._fetchall(sql, parameters)]
+
+    async def run_event_bounds(self, run_id: str) -> tuple[int, int, int]:
+        row = await self._fetchone(
+            """
+            SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS count
+            FROM coding_run_events WHERE run_id = ?
+            """,
+            (run_id,),
+        )
+        count = int(row["count"] or 0)
+        if count == 0:
+            return (0, 0, 0)
+        return (int(row["min_seq"]), int(row["max_seq"]), count)
 
     # ── Tasks ─────────────────────────────────────────────────────────────
 
@@ -986,34 +1111,189 @@ class OrchidSQLiteCodingStore(OrchidCodingStore):
 
     # ── Symbol cache ─────────────────────────────────────────────────────
 
-    async def get_symbol_cache(self, repo_root: str, path: str, sha256: str) -> CodingSymbolCache | None:
+    async def get_symbol_cache(
+        self,
+        repo_root: str,
+        path: str,
+        sha256: str,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> CodingSymbolCache | None:
+        filters = ["repo_root = ?", "path = ?", "sha256 = ?"]
+        parameters: list[Any] = [repo_root, path, sha256]
+        for column, value in (
+            ("backend_version", backend_version),
+            ("scope_hash", scope_hash),
+            ("target_include_hash", target_include_hash),
+            ("target_exclude_hash", target_exclude_hash),
+        ):
+            if not isinstance(value, str):
+                raise ValueError(f"{column} must be a string")  # noqa: TRY004 - public validation
+            if value:
+                filters.append(f"{column} = ?")
+                parameters.append(value)
         row = await self._fetchone(
-            "SELECT * FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 = ?",
-            (repo_root, path, sha256),
+            f"SELECT * FROM coding_symbol_cache WHERE {' AND '.join(filters)}",
+            parameters,
         )
         return None if row is None else _symbol_cache_from_row(row)
 
     async def put_symbol_cache(self, entry: CodingSymbolCache) -> CodingSymbolCache:
+        for field_name in (
+            "repo_root",
+            "path",
+            "sha256",
+            "updated_at",
+            "backend_version",
+            "scope_hash",
+            "target_include_hash",
+            "target_exclude_hash",
+        ):
+            if not isinstance(getattr(entry, field_name), str):
+                raise ValueError(f"symbol cache {field_name} must be a string")  # noqa: TRY004
+        if entry.last_used_at is not None and not isinstance(entry.last_used_at, str):
+            raise ValueError("symbol cache last_used_at must be a string or None")
         connection = self._conn()
-        await connection.execute(
-            "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 <> ?",
-            (entry.repo_root, entry.path, entry.sha256),
-        )
-        await connection.execute(
-            """
-            INSERT OR REPLACE INTO coding_symbol_cache (repo_root, path, sha256, symbols, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                entry.repo_root,
-                entry.path,
-                entry.sha256,
-                _dump_json(dict(entry.symbols)),
-                entry.updated_at,
-            ),
-        )
-        await connection.commit()
+        async with self._symbol_cache_lock:
+            await connection.execute(
+                "DELETE FROM coding_symbol_cache WHERE repo_root = ? AND path = ? AND sha256 <> ?",
+                (entry.repo_root, entry.path, entry.sha256),
+            )
+            await connection.execute(
+                """
+                INSERT OR REPLACE INTO coding_symbol_cache (
+                    repo_root, path, sha256, symbols, updated_at,
+                    backend_version, scope_hash, target_include_hash, target_exclude_hash, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.repo_root,
+                    entry.path,
+                    entry.sha256,
+                    _dump_json(dict(entry.symbols)),
+                    entry.updated_at,
+                    entry.backend_version,
+                    entry.scope_hash,
+                    entry.target_include_hash,
+                    entry.target_exclude_hash,
+                    entry.last_used_at,
+                ),
+            )
+            await connection.commit()
         return entry
+
+    async def list_symbol_cache(
+        self,
+        repo_root: str,
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> list[CodingSymbolCache]:
+        filters = ["repo_root = ?"]
+        parameters: list[Any] = [repo_root]
+        for column, value in (("scope_hash", scope_hash), ("backend_version", backend_version)):
+            if not isinstance(value, str):
+                raise ValueError(f"{column} must be a string")  # noqa: TRY004 - public validation
+            if value:
+                filters.append(f"{column} = ?")
+                parameters.append(value)
+        rows = await self._fetchall(
+            f"SELECT * FROM coding_symbol_cache WHERE {' AND '.join(filters)} ORDER BY path ASC, sha256 ASC",
+            parameters,
+        )
+        return [_symbol_cache_from_row(row) for row in rows]
+
+    async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
+        rows = await self._fetchall(
+            "SELECT path FROM coding_symbol_cache WHERE repo_root = ? ORDER BY path ASC, sha256 ASC",
+            (repo_root,),
+        )
+        return [str(row["path"]) for row in rows]
+
+    async def delete_symbol_cache(
+        self,
+        repo_root: str,
+        paths: Sequence[str],
+        *,
+        scope_hash: str = "",
+        backend_version: str = "",
+    ) -> int:
+        if isinstance(paths, (str, bytes, bytearray)):
+            raise ValueError("paths must be a sequence of repository-relative paths")  # noqa: TRY004
+        materialised = list(paths)
+        for path in materialised:
+            if not isinstance(path, str):
+                raise ValueError("paths entries must be strings")  # noqa: TRY004
+        for column, value in (("scope_hash", scope_hash), ("backend_version", backend_version)):
+            if not isinstance(value, str):
+                raise ValueError(f"{column} must be a string")  # noqa: TRY004 - public validation
+        if not materialised:
+            return 0
+        connection = self._conn()
+        deleted = 0
+        extra_filters: list[str] = []
+        extra_values: list[Any] = []
+        if scope_hash:
+            extra_filters.append("scope_hash = ?")
+            extra_values.append(scope_hash)
+        if backend_version:
+            extra_filters.append("backend_version = ?")
+            extra_values.append(backend_version)
+        async with self._symbol_cache_lock:
+            for start in range(0, len(materialised), 500):
+                chunk = materialised[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                clauses = ["repo_root = ?", f"path IN ({placeholders})", *extra_filters]
+                cursor = await connection.execute(
+                    f"DELETE FROM coding_symbol_cache WHERE {' AND '.join(clauses)}",
+                    [repo_root, *chunk, *extra_values],
+                )
+                deleted += max(0, cursor.rowcount)
+            await connection.commit()
+        return deleted
+
+    async def prune_symbol_cache(self, repo_root: str, max_entries: int) -> int:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
+            raise ValueError("max_entries must be a positive integer")
+        connection = self._conn()
+        async with self._symbol_cache_lock:
+            cursor = await connection.execute(
+                """
+                DELETE FROM coding_symbol_cache
+                WHERE rowid IN (
+                    SELECT rowid FROM coding_symbol_cache
+                    WHERE repo_root = ?
+                    ORDER BY COALESCE(last_used_at, updated_at) ASC, updated_at ASC,
+                             path ASC, sha256 ASC
+                    LIMIT MAX(0, (SELECT COUNT(*) FROM coding_symbol_cache WHERE repo_root = ?) - ?)
+                )
+                """,
+                (repo_root, repo_root, max_entries),
+            )
+            removed = max(0, cursor.rowcount)
+            await connection.commit()
+        return removed
+
+    async def symbol_cache_stats(self, repo_root: str | None = None) -> dict[str, int]:
+        if repo_root is not None and not isinstance(repo_root, str):
+            raise ValueError("repo_root must be a string or None")
+        if repo_root is None:
+            row = await self._fetchone(
+                "SELECT COUNT(*) AS entries, COUNT(DISTINCT scope_hash) AS scopes FROM coding_symbol_cache"
+            )
+        else:
+            row = await self._fetchone(
+                "SELECT COUNT(*) AS entries, COUNT(DISTINCT scope_hash) AS scopes "
+                "FROM coding_symbol_cache WHERE repo_root = ?",
+                (repo_root,),
+            )
+        return {
+            "entries": int(row["entries"] if row is not None else 0),
+            "scopes": int(row["scopes"] if row is not None else 0),
+        }
 
     async def record_decision(self, decision: CodingDecision) -> CodingDecision:
         connection = self._conn()

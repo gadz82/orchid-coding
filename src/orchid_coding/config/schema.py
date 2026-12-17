@@ -13,6 +13,7 @@ and fallback model against those keys.
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -22,10 +23,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .globs import GlobPatternError, compile_pattern
 
 __all__ = [
+    "CacheConfig",
     "CodingConfig",
     "CompatConfig",
     "ContextConfig",
     "ContextSharesConfig",
+    "CouncilConfig",
+    "EventsConfig",
     "HostToolConfig",
     "InteractiveConfig",
     "LimitsConfig",
@@ -37,7 +41,12 @@ __all__ = [
     "QuotaModelConfig",
     "QuotaRole",
     "RagConfig",
+    "ReportConfig",
+    "ReportIntegrityConfig",
     "ReviewConfig",
+    "ReviewPoolConfig",
+    "ReviewRisk",
+    "ReviewerTierConfig",
     "RoleConfig",
     "RolesConfig",
     "RuntimeConfig",
@@ -49,6 +58,7 @@ __all__ = [
 
 QuotaWindow = Literal["5h", "week", "month"]
 QuotaRole = Literal["bulk", "complex", "review", "escalation"]
+ReviewRisk = Literal["low", "medium", "high"]
 DEFAULT_QUOTA_WINDOWS: tuple[QuotaWindow, ...] = ("5h", "week", "month")
 
 _MEMORY_LIMIT = re.compile(r"^\d+(?:\.\d+)?[bkmgBKMG]$")
@@ -227,15 +237,126 @@ class RagConfig(StrictModel):
         return stripped
 
 
+class CouncilConfig(StrictModel):
+    """Opt-in council deliberation over the framework pipeline runtime.
+
+    The block is disabled by default; when declared it must name a pipeline,
+    at least two unique proposer agents and one judge agent. Budgets and
+    concurrency are validated against ``coding.limits`` and the pipeline limits.
+    """
+
+    enabled: bool = False
+    pipeline: str = Field(min_length=1)
+    proposers: list[str] = Field(min_length=2)
+    judge: str = Field(min_length=1)
+    invocation: Literal["decision", "always", "risky"] = "decision"
+    on_failure: Literal["single_implementer", "pause"] = "single_implementer"
+    max_concurrency: int = Field(default=2, ge=1)
+    timeout_seconds: float = Field(default=180.0, gt=0.0, allow_inf_nan=False)
+    max_calls: int = Field(default=6, ge=1)
+    max_tokens_per_task: int = Field(default=80_000, ge=1)
+
+    @field_validator("pipeline", "judge")
+    @classmethod
+    def _name_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("council pipeline/judge names must not be blank")
+        return value.strip()
+
+    @field_validator("proposers")
+    @classmethod
+    def _proposers_are_unique_non_blank(cls, value: list[str]) -> list[str]:
+        stripped = [item.strip() for item in value]
+        if any(not item for item in stripped):
+            raise ValueError("council.proposers entries must not be blank")
+        duplicates = sorted({name for name in stripped if stripped.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"council.proposers must be unique; repeated: {', '.join(duplicates)}")
+        return stripped
+
+
+class ReviewerTierConfig(StrictModel):
+    """Resolved reviewer agents for one risk tier."""
+
+    primary: str = Field(min_length=1)
+    fallback: str | None = None
+
+    @field_validator("primary")
+    @classmethod
+    def _primary_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("reviewer tier primary agent must not be blank")
+        return value.strip()
+
+    @field_validator("fallback")
+    @classmethod
+    def _fallback_is_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("reviewer tier fallback agent must be omitted or non-blank")
+        return value.strip()
+
+
+class ReviewPoolConfig(StrictModel):
+    """Additive risk-tiered reviewer pool; all three risk levels are required."""
+
+    low: ReviewerTierConfig
+    medium: ReviewerTierConfig
+    high: ReviewerTierConfig
+
+
 class ReviewConfig(StrictModel):
     """Reviewer cost policy; the reviewer role is optional for v0 configs.
 
     ``always`` reviews every applied change, ``risky`` reviews diffs touching
-    auth/security-like paths or more than 100 diff lines, and ``sample`` reviews
-    a deterministic 25% sample keyed by run/task. ``off`` keeps the v0 flow.
+    auth/security-like paths or more than 100 diff lines (or uses the risk
+    threshold when a pool is configured), and ``sample`` reviews a deterministic
+    25% sample keyed by run/task. ``off`` keeps the v0 flow. ``pool`` is an
+    additive risk-tiered reviewer pool; it cannot be combined with
+    ``coding.roles.reviewer``.
     """
 
     mode: Literal["off", "always", "risky", "sample"] = "always"
+    risky_min_risk: ReviewRisk = "medium"
+    pool: ReviewPoolConfig | None = None
+
+
+class ReportIntegrityConfig(StrictModel):
+    """Optional report signing policy; unsigned reports always carry a digest."""
+
+    sign: bool = False
+    key_file: Path | None = None
+    key_env: str = "ORCHID_CODING_REPORT_SIGNING_KEY"
+    key_id: str | None = None
+
+    @field_validator("key_env")
+    @classmethod
+    def _key_env_is_identifier(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or not _ENV_NAME.fullmatch(value.strip()):
+            raise ValueError("report.integrity.key_env must be an environment identifier (A-Za-z0-9_)")
+        return value.strip()
+
+    @field_validator("key_id")
+    @classmethod
+    def _key_id_is_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("report.integrity.key_id must be omitted or non-blank")
+        return value.strip()
+
+
+class ReportConfig(StrictModel):
+    """Report integrity/signing configuration."""
+
+    integrity: ReportIntegrityConfig = Field(default_factory=ReportIntegrityConfig)
+
+
+class CacheConfig(StrictModel):
+    """Bounded symbol-cache retention; incremental refresh uses it when configured."""
+
+    max_entries: int = Field(default=50_000, ge=1)
 
 
 class LimitsConfig(StrictModel):
@@ -391,6 +512,20 @@ class ContextConfig(StrictModel):
     shares: ContextSharesConfig = Field(default_factory=ContextSharesConfig)
 
 
+class EventsConfig(StrictModel):
+    """Bounded durable run-event retention and SSE heartbeat configuration."""
+
+    retention_events: int = Field(default=5000, ge=1, le=100_000)
+    heartbeat_seconds: float = Field(default=15.0, gt=0)
+
+    @field_validator("heartbeat_seconds")
+    @classmethod
+    def _heartbeat_is_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("events.heartbeat_seconds must be a finite positive number")
+        return value
+
+
 class StoreConfig(StrictModel):
     """The coding database is separate from every chat/event database."""
 
@@ -504,10 +639,12 @@ class CodingConfig(StrictModel):
     target: TargetConfig = Field(default_factory=TargetConfig)
     roles: RolesConfig | None = None
     review: ReviewConfig = Field(default_factory=ReviewConfig)
+    council: CouncilConfig | None = None
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     quota: QuotaConfig = Field(default_factory=QuotaConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
+    events: EventsConfig = Field(default_factory=EventsConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)
@@ -515,6 +652,8 @@ class CodingConfig(StrictModel):
     compat: CompatConfig = Field(default_factory=CompatConfig)
     memory: MemoryConfig | None = None
     rag: RagConfig = Field(default_factory=RagConfig)
+    report: ReportConfig = Field(default_factory=ReportConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -523,6 +662,30 @@ class CodingConfig(StrictModel):
             raise ValueError(
                 "coding.roles is required when coding.enabled is true; accepted keys: planner, implementer, verifier, reviewer"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _review_pool_conflicts_with_single_reviewer(self) -> CodingConfig:
+        if self.roles is not None and self.roles.reviewer is not None and self.review.pool is not None:
+            raise ValueError(
+                "coding.review.pool cannot be combined with coding.roles.reviewer; "
+                "remove one to avoid ambiguous reviewer selection"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _enabled_council_budgets_fit_limits(self) -> CodingConfig:
+        if self.council is not None and self.council.enabled:
+            if self.council.max_calls > self.limits.max_llm_calls_per_task:
+                raise ValueError(
+                    f"coding.council.max_calls={self.council.max_calls} exceeds "
+                    f"coding.limits.max_llm_calls_per_task={self.limits.max_llm_calls_per_task}"
+                )
+            if self.council.max_tokens_per_task > self.limits.max_tokens_per_task:
+                raise ValueError(
+                    f"coding.council.max_tokens_per_task={self.council.max_tokens_per_task} exceeds "
+                    f"coding.limits.max_tokens_per_task={self.limits.max_tokens_per_task}"
+                )
         return self
 
     @field_validator("mcp_servers")
