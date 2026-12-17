@@ -16,6 +16,7 @@ surface are adapters outside the package.
 | Task values | `run/task.py` | `CodingTaskSpec`, `RunTask`, attempts and outcomes. |
 | Pause manager | `run/pause.py` | Persist an approval, resume exactly once, remember suppressible decisions. |
 | Configuration | `config/schema.py`, `config/loader.py`, `config/globs.py` | Strict schema, nearest-first layers, path resolution, shared glob matcher. |
+| Agent preset | `config/preset.py` | Versioned built-in preset (`v2`) supplying omitted planner/implementer/verifier prompts and role bindings; model selection stays explicit. |
 | Store port | `store/base.py` | The only persistence contract the session sees. |
 | SQLite adapter | `store/sqlite.py`, `store/migrations/` | WAL, foreign keys, idempotent migrations and compare-and-set approvals. |
 | Workspace | `workspace/git.py` | Create, load, snapshot and dispose a git worktree; keep the branch. |
@@ -27,7 +28,11 @@ surface are adapters outside the package.
 | Applier | `edit/applier.py` | Scope, symlink and content-hash checks; atomic write; backend dispatch. |
 | Compatibility | `compat/agents_md.py`, `compat/skill_md.py`, `compat/context_write.py` | Scoped `AGENTS.md` instructions, body-free `SKILL.md` catalog/loader, and approved managed-block context writes. |
 | Skills | `skills/index.py`, `skills/activation.py` | Name/description index, lazy body activation, undeclared-command audit and activation journal. |
-| Repository map | `symbols/repo_map.py`, `symbols/incremental.py`, `symbols/cache.py` | Signature-only ranked map (optional tree-sitter spans), incremental versioned cache refresh and content-hash cache. |
+| Decision points | `decisions/decision_points.py`, `decisions/runner.py` | Registered `council_invocation`/`diff_risk` points, bounded state/questions, deterministic rules/fallback, audit rows and usage accounting. |
+| Council | `council/agents.py`, `council/pipeline.py`, `council/steps.py`, `council/judge.py`, `council/runtime.py` | Opt-in council roles/independence, pipeline contract validation/compilation over the framework runtime, propose/judge adapters and orchestration integration. |
+| Reviewer pool | `review/pool.py` | Risk-tiered reviewer resolution, alias-aware independence and deterministic primary/fallback selection. |
+| Run events | `run/events.py` | Durable event contract, compact redacted payload builders/sanitizers, best-effort recorder and notifier protocol. |
+| Repository map | `symbols/repo_map.py`, `symbols/incremental.py`, `symbols/cache.py` | Signature-only ranked map (optional tree-sitter spans), incremental versioned/scope-keyed cache refresh and content-hash cache. |
 | Context | `context/assembler.py`, `context/budget.py` | Budgeted segments, untrusted delimiters and an honest manifest. |
 | Sandbox port | `sandbox/base.py` | `start`, `execute`, `dispose`, `container_options`. |
 | Docker adapter | `sandbox/docker.py`, `sandbox/policy.py` | Locked-down container, exec-form commands, timeout restart and orphan sweep. |
@@ -37,10 +42,10 @@ surface are adapters outside the package.
 | Memory | `memory/proposal.py`, `memory/evaluator.py`, `memory/gates.py`, `memory/service.py` | Explicit evidence-backed promotion proposal, `memory_promotion` decision-point adapter/rubric, deterministic gates and the composition service that audits, persists, tenant-filters and demotes stale memory on use. Calibration evidence/default decision: [`memory-promotion.md`](memory-promotion.md). |
 | Code RAG | `rag/chunker.py` | Opt-in one-document-per-symbol chunker and tenant-scoped `OrchidVectorWriter`/`Reader` adapter with source-hash revalidation. |
 | Bloom | `bloom/runner.py`, `bloom/heartbeat.py` | `coding` job runner, heartbeat, duplicate-start refusal, reconciliation, idempotent feedback signals and live-session heartbeat/polling. |
-| HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads, capped diff, async submit and store-CAS approvals. |
+| HTTP router | `api/router.py` | Optional FastAPI `/coding` router: injected auth, tenant-filtered reads/submit/approvals, capped diff, durable events + SSE stream, report summary/Markdown and local dispatch fallback. |
 | Coding MCP | `mcp/manager.py`, `sandbox/base.py`, `sandbox/docker.py` | Declared stdio MCP servers launched inside the run sandbox with strict env isolation and launch audit. |
-| Report | `report/builder.py` | Deterministic Markdown, JSON summary, redaction, review sections and v0/v1 counters. |
-| CLI | `cli/app.py`, `cli/repl.py`, `cli/approvals.py` | Typer commands (including `feedback`), ask/task REPL with background/live feedback and resumed-run pumping, and inline approval editing. |
+| Report | `report/builder.py`, `report/integrity.py` | Deterministic Markdown, JSON summary, redaction, review/council sections, v0/v1 counters, canonical SHA-256 integrity and optional HMAC-SHA256 signing/verification. |
+| CLI | `cli/app.py`, `cli/repl.py`, `cli/approvals.py`, `cli/theme.py`, `cli/progress.py`, `cli/render.py` | Typer commands (including `feedback`, `watch`, `verify`), ask/task REPL with background/live feedback, accessible semantic theme, bounded live progress and inline approval editing. |
 
 ## One run
 
@@ -63,9 +68,15 @@ surface are adapters outside the package.
    `coding_skill_activations` + a `skill_activation` decision. The implementer emits edits, the
    applier writes them through the selected backend, and the acceptance commands run in the
    sandbox. A failed verification or reviewer `request_changes` feeds the next attempt.
-5. When `roles.reviewer` is bound and `review.mode` selects the change, the reviewer sees the
-   untrusted applied diff, returns `approve` or `request_changes`, and records its model, decision,
-   rationale and retry count in the task payload/report/usage. Independence is validated at load.
+5. When a reviewer is bound (single `roles.reviewer` or the additive risk-tiered
+   `review.pool`) and the mode selects the change, the reviewer sees the untrusted applied diff,
+   returns `approve` or `request_changes`, and records its model/agent/risk/fallback/decision/
+   rationale/retry count in the task payload/report/usage. Pool selection uses the `diff_risk`
+   decision point; independence from implementer/council models is validated at load and before
+   every runtime use. When `coding.council.enabled` is true, the configured council pipeline runs
+   proposers (+ independent judge) per the invocation decision; only the selected valid proposal is
+   applied, with budgets/fallback/pause and council summary/events (see [`council.md`](council.md)).
+   Every task/attempt also emits compact durable events through the best-effort recorder.
 6. A task commits, fails or pauses. A pause writes an approval, stores the partial diff and stops
    the run without disposing the branch. The facade writes a report for the paused state.
 7. A resume re-attaches to the stored worktree, rebuilds the sandbox and orchestrator, and starts
@@ -75,8 +86,10 @@ surface are adapters outside the package.
 8. A terminal outcome writes the carrier task payload (or the run-outcome decision for a zero-task
    failure) before the run row. A crash between the two leaves the previous status; the next resume
    reconciles the plan, clears stale run payload and recomputes the worktree diff.
-9. The facade writes `~/.orchid/coding/reports/<run_id>.md`, records `report_path` on the run and
-   returns it on `CodingRunResult`.
+9. The facade writes `~/.orchid/coding/reports/<run_id>.md` (with canonical integrity footer and,
+   when configured, `<run_id>.sig.json`), records `report_path` on the run and returns it on
+   `CodingRunResult`. The report/summary include reviewer-pool and council audit fields; the
+   facade/CLI/API verify paths recompute digests/signatures locally without model calls.
 
 Live feedback is a typed channel on the current run id: `send_feedback` validates/audits a redacted
 `feedback` decision with the active task id and queues text for the current task's next implementer
@@ -155,12 +168,19 @@ POST after close returns 503, and `facade.close()` cancels/awaits local dispatch
 a task closing itself) before closing the store. Routes: `POST /coding/runs` (async submit,
 202, `Location`), `GET /coding/runs`,
 `GET /coding/runs/{id}` (status + pending approval), `GET /coding/runs/{id}/diff` (capped text),
+`GET /coding/runs/{id}/events` (durable SSE stream with cursor/heartbeat/terminal closure and
+`410 cursor_expired`), `GET /coding/runs/{id}/report` (redacted JSON summary with integrity or
+capped `?format=md` Markdown; `503` when the facade is closed or signing key unavailable),
 `POST /coding/runs/{id}/approve` (store CAS; 409 conflict, 422 invalid edit) and
-`POST /coding/runs/{id}/abort`. Every run read/decision is tenant-filtered by the durable
-`tenant_key`; missing or foreign runs return 404, and queued submissions return 404 on approval/
-diff/abort until a durable run exists. `orchid-api` passes a request-shaped auth adapter
-that extracts `Authorization`/`x-auth-domain` and calls `get_auth_context`; missing/bad auth never
-returns 500.
+`POST /coding/runs/{id}/abort`. Every run read/decision/stream is tenant-filtered by the durable
+`tenant_key`. Missing or foreign runs return `404`. Queued in-memory submissions appear as
+`queued` rows on `GET /coding/runs/{id}`/`GET /coding/runs` and stream a synthetic `run.queued`
+SSE event for the owning tenant until the durable row exists; approval, diff, report and abort
+require a durable run and return `404` until then. `orchid-api` passes a request-shaped auth
+adapter that extracts
+`Authorization`/`x-auth-domain` and calls `get_auth_context`; missing/bad auth never returns 500.
+See [`events.md`](events.md) for the SSE frame/cursor/fallback contract and
+[`report-integrity.md`](report-integrity.md) for the report route.
 
 ## Context writes and memory promotion
 
@@ -265,6 +285,37 @@ backend, writes atomically, and journals the before/after hash. A failed edit is
 a traceback. The journal contains only applied edits; stale and invalid outcomes are counted from
 the failure decisions and terminal task payloads.
 
+## Run events and progress
+
+`run/events.py` owns the durable progress contract: per-run monotonic `seq` rows in
+`coding_run_events` (migration v005), compact/redacted/bounded payloads that omit raw diffs, model
+output, source bodies and absolute paths, and a best-effort `RunEventRecorder` (append/notifier
+failures are logged and suppressed so observability never changes a run outcome). Lifecycle, task,
+edit, verification, review, approval and council events are emitted by the session, orchestrator,
+pause manager and facade. Consumers replay with `after`/`Last-Event-ID` through
+`facade.run_events`/`watch_events`, CLI `watch` or the SSE route; retention pruning makes older
+cursors explicit `410 cursor_expired` instead of fabricating history. The full contract is in
+[`events.md`](events.md) and [`cli-ux.md`](cli-ux.md).
+
+## Council and decision points
+
+Two coding-owned decision points are registered idempotently through the public `orchid_ai`
+decision registry: fleet-scoped `council_invocation` (fallback `single_implementer`) and
+agent-scoped `diff_risk` (fallback `high`). Bindings live in the top-level
+`decisions:`/`decision_models:` blocks and are validated through the framework schema; unbound or
+disabled points make zero model calls. Deterministic short-circuits run before any model; model
+answers, confidence/refusals/timeouts and fallback reasons are audited as `CodingDecision` rows and
+counted through the quota/usage path. The `runner.py`/`decision_points.py` helpers back both the
+council invocation adapter and the risk-tiered reviewer pool; details are in
+[`decisions.md`](decisions.md), [`council.md`](council.md) and [`reviewer.md`](reviewer.md).
+
+Council itself is opt-in `coding.council` compiled from a named top-level
+`pipelines.definitions` entry: a `map` job fans out at least two independent proposers through the
+deterministic `propose_candidate` step, an independent judge decision job selects one proposal (or
+`no_valid`), and the orchestrator applies only the selected valid proposal. Budgets/call ceilings
+and runtime independence are enforced; timeout/provider/error/no-valid follow the configured
+`on_failure` fallback or pause policy, and outcomes appear in the report/events/quota.
+
 ## Report and counters
 
 `ReportBuilder` reads the run, tasks, edits, approvals, usage windows, context manifests, host tool
@@ -280,7 +331,8 @@ invocations, decisions and the latest heartbeat. It renders:
 - decisions with point, provider, outcome, model and fallback (including `feedback` and
   `feedback_consumed`);
 - skill activations and memory rows with v1 lifecycle metadata;
-- reviews (model/decision/rationale/retry count) from task payloads;
+- reviews (model/agent/risk/risk source/fallback/decision/rationale/retry count) from task
+  payloads, plus council summaries (selected proposal, proposers/judge usage, fallbacks/failures);
 - counters for edits (`applied`, `stale`, `invalid`), calls per role, heartbeats, approval latency,
   sandbox duration/timeouts, task durations, host executions, downgrades, skill activations,
   context writes, memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`,
@@ -288,6 +340,14 @@ invocations, decisions and the latest heartbeat. It renders:
 
 Free text is redacted for common credential shapes before it reaches the Markdown or the JSON. The
 diff is capped at `DEFAULT_MAX_DIFF_CHARS` (200,000 characters) with a visible marker.
+
+Every report also carries the canonical `orchid-coding-report-v1` SHA-256 digest over the redacted
+body/summary and machine JSON footer; `coding.report.integrity` optionally signs the manifest with
+HMAC-SHA256 through an injected key provider and writes a detached `<run_id>.sig.json` sidecar.
+`ReportIntegrityVerifier`, facade `verify_report`, CLI `verify` and the HTTP report route verify
+digests/signatures with stable failure codes and never persist or echo key material. Canonical
+form, golden vectors, rotation/symmetric limits and verification workflow are in
+[`report-integrity.md`](report-integrity.md).
 
 Counter limitations are deliberate and visible:
 
@@ -309,12 +369,20 @@ explicit operator run with one benchmark model and never runs in the default sui
 per-profile/per-backend summaries and a Markdown publication summary, and the gate is selected by
 an explicit `release` (70/98/0) or `target` (85/98/0) profile. See [`benchmark.md`](benchmark.md).
 
-## v1 features and seams
+## v1/v2 features and seams
 
-The v0 seams remain tests and the v1 features plug into them additively:
+The v0 seams remain tests and the v1/v2 features plug into them additively:
 
 | Area | Implementation |
 |---|---|
+| Agent preset | `config.preset` supplies built-in `v2` templates/role bindings; loader merges per key and keeps explicit model resolution/fail-closed `model_not_configured`. |
+| CLI UX and progress | `cli.theme` semantic tokens (colour + non-colour cues), `cli.progress` bounded live lines/cursor watch, `cli.app` additive `watch`/`verify`, REPL `/help`/completion/background runs; `docs/cli-ux.md`. |
+| Durable events / SSE | `run.events` recorder/payload sanitizers + migration v005; facade `run_events`/`watch_events`, CLI `watch`, tenant-scoped `GET /coding/runs/{id}/events`; `docs/events.md`. |
+| Council | `council.pipeline` compiles a locked `map`+`decision` pipeline; `council.steps/judge/runtime` run proposers/judge; orchestrator applies only selected valid proposal with budgets/fallback/pause/events/report; `docs/council.md`. |
+| Reviewer pool | `review.pool` resolves three risk tiers with alias-aware independence; orchestrator routes `diff_risk` to primary/fallback, enforces quota/runtime independence and audits risk/fallback fields; `docs/reviewer.md`. |
+| Decision points | `decisions.decision_points` registers `council_invocation`/`diff_risk`; `decisions.runner` applies deterministic rules/fallbacks, audits `CodingDecision` rows and usage accounting; `docs/decisions.md`. |
+| Incremental repo map | `symbols.incremental` + migration v006 metadata/content-hash reconciliation; `RepoMapBuilder.build(cache=...)`, CLI `map --stats`, byte-identical parity and measured evidence; `docs/repo-map.md`. |
+| Report integrity | `report.integrity` canonical digest/HMAC signer/key providers/verifier; `ReportBuilder` footer/summary/sidecar; CLI/facade/HTTP verify; `docs/report-integrity.md`. |
 | Instructions | `compat.agents_md` (`AgentsMdProvider`) plugs into the assembler's `InstructionsProvider`; `compat.read_agents_md` gates it. Nearest `AGENTS.md` wins; ancestors are elided under the cap and content is untrusted-delimited. |
 | Skills | `compat.skill_md` + `skills.index` (`SkillCatalog`): the orchestrator composes the body-free index into the task instructions when `compat.read_skill_md` is true; a task constraint `skill:<name>`/`activate_skill:<name>` activates the body into the implementer prompt, reports undeclared commands and journals `coding_skill_activations` (v002 metadata). |
 | Tree-sitter | `edit.tree_sitter_editor` is selected per extension by `edit.registry` for Go/JS/TS/TSX/Rust when the `[treesitter]` extra and grammar are available; edits use exact byte spans, repo-map symbols carry tree-sitter line/signature entries, and a missing grammar falls back visibly to text. |
@@ -335,3 +403,9 @@ The v0 seams remain tests and the v1 features plug into them additively:
 - A run is single-owner: one live process per run, guarded by the heartbeat and the Bloom binding.
 - Terminal ordering is deliberate: task carrier, then run row, then report path.
 - The report is a projection of the store; it never invents a status or a metric.
+- Event emission is best-effort and bounded: a failing event sink never changes a run outcome,
+  ordering, quota or cancellation; raw diffs/model output/source bodies are never persisted.
+- No provider/vendor AI SDK, Docker or FastAPI is imported by the package import; only the optional
+  `api/` adapter imports FastAPI, and `report/integrity.py`/`run/events.py` stay stdlib/local.
+- Report signing keys are read only via injected providers and never appear in artifacts, errors,
+  logs or events; HMAC and `key_id`/strip-to-unsigned limits are documented in `report-integrity.md`.
