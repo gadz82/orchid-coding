@@ -552,6 +552,23 @@ async def test_symbol_cache_bounded_eviction_is_repo_wide_across_scopes_and_inst
         assert len(rows2) == 1
         assert rows2[0].path == "src/y.py"
         assert second.entries == 1
+
+        # Stale instances both load {a,b} before writes; one adds c (prune to 2),
+        # then the stale one overwrites a at the bound and must still prune.
+        stale_root = tmp_path / "repo3"
+        stale_root.mkdir()
+        stale_repo = str(stale_root.resolve())
+        loader_one = SymbolCache(inner, stale_root, max_entries=2)
+        await loader_one.put("src/a.py", "6" * 64, entry("src/a.py"))
+        await loader_one.put("src/b.py", "7" * 64, entry("src/b.py"))
+        stale_one = SymbolCache(inner, stale_root, max_entries=2)
+        stale_two = SymbolCache(inner, stale_root, max_entries=2)
+        assert await stale_one._load_repo_state()
+        assert await stale_two._load_repo_state()
+        await stale_two.put("src/c.py", "9" * 64, entry("src/c.py"))
+        assert len(await inner.list_symbol_cache(stale_repo)) == 2
+        await stale_one.put("src/a.py", "8" * 64, entry("src/a.py"))
+        assert len(await inner.list_symbol_cache(stale_repo)) == 2
     finally:
         await inner.close()
 

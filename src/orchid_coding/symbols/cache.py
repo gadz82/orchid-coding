@@ -245,21 +245,20 @@ class SymbolCache:
                 self.entries = max(self.entries, len(self._paths))
         else:
             self.entries += 1
-        if self._max_entries > 0 and (
-            self.entries > self._max_entries or (new_path and self.entries >= self._max_entries)
-        ):
+        if self._max_entries > 0 and self.entries >= self._max_entries:
             store_entries = await self._repo_stats_entries()
             if store_entries is not None:
                 self.entries = store_entries
             if self.entries > self._max_entries:
                 prune_method = getattr(self._store, "prune_symbol_cache", None)
                 if callable(prune_method):
-                    removed = await prune_method(self._repo_root, self._max_entries)
-                    self.evicted += max(0, int(removed))
-                    self._paths = None
-                    self._bookkeeping_loaded = False
-                    if not await self._load_repo_state():
-                        await self._refresh_entries()
+                    removed = max(0, int(await prune_method(self._repo_root, self._max_entries)))
+                    self.evicted += removed
+                    if removed:
+                        self._paths = None
+                        self._bookkeeping_loaded = False
+                        if not await self._load_repo_state():
+                            await self._refresh_entries()
 
     async def list_entries(
         self,

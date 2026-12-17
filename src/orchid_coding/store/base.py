@@ -519,9 +519,15 @@ class OrchidCodingStore(ABC):
     ) -> list[CodingSymbolCache]:
         """List cached symbol entries for one repository, optionally filtered."""
 
-    @abstractmethod
     async def list_symbol_cache_paths(self, repo_root: str) -> list[str]:
-        """List cached path keys for one repository without loading symbol payloads."""
+        """List cached path keys for one repository without loading symbol payloads.
+
+        The default delegates to ``list_symbol_cache`` for legacy adapters; SQLite
+        overrides it with a path-only query.
+        """
+
+        rows = await self.list_symbol_cache(repo_root)
+        return [row.path for row in rows]
 
     @abstractmethod
     async def delete_symbol_cache(
