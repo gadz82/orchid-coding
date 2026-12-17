@@ -121,6 +121,15 @@ def test_v0_yaml_still_validates_and_v1_features_default_off(tmp_path: Path) -> 
     assert config.rag.enabled is False
     assert build_code_rag(config, root=repository) is None
     assert config.review == ReviewConfig()
+    assert config.review.pool is None
+    assert config.council is None
+    assert config.events.retention_events == 5000
+    assert config.events.heartbeat_seconds == 15.0
+    assert config.cache.max_entries == 50_000
+    assert config.report.integrity.sign is False
+    assert config.report.integrity.key_file is None
+    assert config.report.integrity.key_env == "ORCHID_CODING_REPORT_SIGNING_KEY"
+    assert config.report.integrity.key_id is None
 
 
 @pytest.mark.asyncio
@@ -285,7 +294,10 @@ def test_v0_cli_commands_still_work_with_v1_additions() -> None:
     assert "# Coding run run-1" in report.output
     assert approve.exit_code == 0, approve.output
     assert facade.calls == ["status", "report", "resume"]
-    assert "feedback" in runner.invoke(app, ["--help"]).output
+    help_output = runner.invoke(app, ["--help"]).output
+    assert "feedback" in help_output
+    assert "watch" in help_output
+    assert "verify" in help_output
 
 
 def test_v0_mcp_http_and_sse_configs_remain_valid_and_stdio_is_additive() -> None:
