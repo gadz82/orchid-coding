@@ -13,7 +13,7 @@ import pytest_asyncio
 from orchid_coding.edit.registry import register_backend, unregister_backend
 from orchid_coding.edit.text_editor import TextEditor
 from orchid_coding.store import OrchidSQLiteCodingStore
-from orchid_coding.symbols import RepoMapBuilder, SymbolCache, search
+from orchid_coding.symbols import FileEntry, RepoMapBuilder, SymbolCache, search
 
 PY_APP = '''"""App module doc."""
 from src import models
@@ -562,3 +562,43 @@ async def test_task_paths_match_literals_before_globs_and_ignore_broken_globs(
     headers = [line for line in rendered.splitlines() if line.startswith("src/")]
 
     assert headers[0] == "src/[draft].py [python]"
+
+
+class _LegacyFakeCache:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], FileEntry] = {}
+        self.gets = 0
+        self.puts = 0
+
+    async def get(self, path: str, sha256: str) -> FileEntry | None:
+        self.gets += 1
+        return self.rows.get((path, sha256))
+
+    async def put(self, path: str, sha256: str, entry: FileEntry) -> None:
+        self.puts += 1
+        self.rows[(path, sha256)] = entry
+
+
+async def test_legacy_get_put_cache_keeps_full_builder_path_and_stats(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write(root, "src/app.py", "def build() -> int:\n    return 1\n")
+    cache = _LegacyFakeCache()
+    builder = RepoMapBuilder(root)
+    first, stats = await builder.build_with_cache(cache=cache)
+    second = await builder.build(cache=cache)
+    assert [entry.path for entry in first.files] == ["src/app.py"]
+    assert first.files == second.files
+    assert cache.puts == 1 and cache.gets == 2
+    assert stats == {
+        "hits": 0,
+        "misses": 0,
+        "parsed": 1,
+        "deleted": 0,
+        "evicted": 0,
+        "reused": 0,
+        "entries": 1,
+    }
+    assert builder.last_stats["parsed"] == 0
+    full = await RepoMapBuilder(root).build(refresh="full")
+    assert full.files == first.files
+    assert isinstance(first.files[0], FileEntry)

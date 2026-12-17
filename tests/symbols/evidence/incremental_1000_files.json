@@ -1,0 +1,53 @@
+{
+  "cold_full_median_seconds": 0.9586929579963908,
+  "cold_full_parsed_counts": [
+    1000,
+    1000,
+    1000
+  ],
+  "cold_full_seconds": [
+    0.9586929579963908,
+    0.9567870830069296,
+    0.9630891249980778
+  ],
+  "commit": "P-139 worktree (base dcd10d9)",
+  "environment": {
+    "cpu_count": 10,
+    "machine": "arm64",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "python": "3.13.15"
+  },
+  "fixture": {
+    "files": 1000,
+    "functions_per_file": 12,
+    "modified_files": 2
+  },
+  "generated_at": "2026-12-17T08:00:13.969213+00:00",
+  "incremental_hit_counts": [
+    998,
+    998,
+    998
+  ],
+  "incremental_median_seconds": 0.08593704202212393,
+  "incremental_parsed_counts": [
+    2,
+    2,
+    2
+  ],
+  "incremental_seconds": [
+    0.08535462495638058,
+    0.08981670800130814,
+    0.08593704202212393
+  ],
+  "method": "Median of 3 cold builds with a fresh empty SQLite SymbolCache vs 3 incremental refreshes modifying 2 of 1000 files with a warm versioned cache; same deterministic fixture and RepoMapBuilder.",
+  "notes": [
+    "Timing is local wall-clock and machine-dependent; evidence ratio is measured, not tuned.",
+    "Incremental still scans and hashes the target tree for content correctness; cache reuse avoids reparsing unchanged files.",
+    "Cold full rebuild remains below the 2s target on the measured host."
+  ],
+  "parsed_modified": 2,
+  "repeats": 3,
+  "schema": "orchid-coding-symbol-map-evidence-v1",
+  "speedup": 11.155759326107379,
+  "unchanged_not_reparsed": true
+}

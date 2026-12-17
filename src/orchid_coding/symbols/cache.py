@@ -105,6 +105,45 @@ class SymbolCache:
     def max_entries(self) -> int:
         return self._max_entries
 
+    def configure_key(
+        self,
+        *,
+        backend_version: str = "",
+        scope_hash: str = "",
+        target_include_hash: str = "",
+        target_exclude_hash: str = "",
+    ) -> None:
+        """Set canonical builder key metadata; reset bookkeeping only when the key changes."""
+
+        values = (
+            _metadata_text(backend_version, "backend_version"),
+            _metadata_text(scope_hash, "scope_hash"),
+            _metadata_text(target_include_hash, "target_include_hash"),
+            _metadata_text(target_exclude_hash, "target_exclude_hash"),
+        )
+        current = (
+            self._backend_version,
+            self._scope_hash,
+            self._target_include_hash,
+            self._target_exclude_hash,
+        )
+        if values == current:
+            return
+        (
+            self._backend_version,
+            self._scope_hash,
+            self._target_include_hash,
+            self._target_exclude_hash,
+        ) = values
+        self._paths = None
+        self._bookkeeping_loaded = False
+        self.entries = 0
+
+    def configure_max_entries(self, max_entries: int) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+            raise ValueError("max_entries must be a non-negative integer")
+        self._max_entries = max_entries
+
     def _has_key_metadata(self) -> bool:
         return bool(self._backend_version or self._scope_hash or self._target_include_hash or self._target_exclude_hash)
 
@@ -137,6 +176,11 @@ class SymbolCache:
         entries = await self._repo_stats_entries()
         if entries is not None:
             self.entries = entries
+
+    async def refresh_stats(self) -> None:
+        """Refresh the repo-wide entry count from the store without altering counters."""
+
+        await self._refresh_entries()
 
     async def _load_repo_state(self) -> bool:
         """Load repo-wide path keys/count without reading symbol payloads."""
@@ -271,11 +315,13 @@ class SymbolCache:
         list_method = getattr(self._store, "list_symbol_cache", None)
         if not callable(list_method):
             return []
-        return await list_method(
+        rows = await list_method(
             self._repo_root,
             scope_hash=self._scope_hash if scope_hash is None else scope_hash,
             backend_version=self._backend_version if backend_version is None else backend_version,
         )
+        await self._refresh_entries()
+        return rows
 
     async def delete(self, paths: Sequence[str]) -> int:
         """Delete cached rows for the given paths in this cache's scope/version."""

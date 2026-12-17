@@ -27,7 +27,7 @@ surface are adapters outside the package.
 | Applier | `edit/applier.py` | Scope, symlink and content-hash checks; atomic write; backend dispatch. |
 | Compatibility | `compat/agents_md.py`, `compat/skill_md.py`, `compat/context_write.py` | Scoped `AGENTS.md` instructions, body-free `SKILL.md` catalog/loader, and approved managed-block context writes. |
 | Skills | `skills/index.py`, `skills/activation.py` | Name/description index, lazy body activation, undeclared-command audit and activation journal. |
-| Repository map | `symbols/repo_map.py`, `symbols/cache.py` | Signature-only ranked map (optional tree-sitter spans) and a content-hash cache. |
+| Repository map | `symbols/repo_map.py`, `symbols/incremental.py`, `symbols/cache.py` | Signature-only ranked map (optional tree-sitter spans), incremental versioned cache refresh and content-hash cache. |
 | Context | `context/assembler.py`, `context/budget.py` | Budgeted segments, untrusted delimiters and an honest manifest. |
 | Sandbox port | `sandbox/base.py` | `start`, `execute`, `dispose`, `container_options`. |
 | Docker adapter | `sandbox/docker.py`, `sandbox/policy.py` | Locked-down container, exec-form commands, timeout restart and orphan sweep. |
@@ -125,9 +125,19 @@ The SQLite adapter owns an ordered, idempotent migration list recorded in `_codi
 - **v003** — additive `coding_runs.tenant_key` for durable HTTP/Bloom tenant ownership.
 - **v004** — additive `coding_memory.tenant_key` plus its index for tenant-scoped memory
   promotion, prompt retrieval and report filtering (legacy rows stay tenant-neutral).
+- **v005** — additive durable run events table (`coding_run_events`) for progress streams/replay.
+- **v006** — additive symbol-cache metadata (`backend_version`, `scope_hash`,
+  `target_include_hash`, `target_exclude_hash`, `last_used_at`) and scope/version index; old rows
+  load with defaults and versioned/scoped lookups treat legacy rows as misses.
 
-A v0 (v001) database opens in place, upgrades to v004 and loads old rows unchanged; no row is
-rewritten. The v0 store tests remain green.
+Incremental repo-map refresh (`symbols/incremental.py`) reuses a versioned/scope-keyed cache
+snapshot, reconciles every target file by content SHA-256 (git status is an injectable best-effort
+hint), reparses only changed/added/renamed-add files, deletes renamed-old/deleted rows and keeps
+full/incremental output byte-identical; see [`repo-map.md`](repo-map.md) for internals, CLI
+`map --stats` and measured 1,000-file evidence.
+
+A v0 (v001) database opens in place, upgrades through the latest migration (v006) and loads old rows
+unchanged; no row is rewritten. The v0 store tests remain green.
 
 ## HTTP router
 

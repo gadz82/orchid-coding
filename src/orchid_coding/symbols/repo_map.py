@@ -343,6 +343,7 @@ class RepoMapBuilder:
         include: Sequence[str] = _DEFAULT_INCLUDE,
         exclude: Sequence[str] = _DEFAULT_EXCLUDE,
         max_file_bytes: int = 1_000_000,
+        backend_version: str | None = None,
     ) -> None:
         self._root = Path(root).expanduser().resolve()
         if not self._root.is_dir():
@@ -350,61 +351,137 @@ class RepoMapBuilder:
         self._include = tuple(include)
         self._exclude = tuple(exclude)
         self._max_file_bytes = max_file_bytes
+        self._backend_version = backend_version
         self.parsed: list[str] = []
+        self.last_stats: dict[str, int] = {}
 
-    async def build(self, *, cache: SymbolCachePort | None = None) -> RepoMap:
+    async def build(
+        self,
+        *,
+        cache: SymbolCachePort | None = None,
+        refresh: str = "auto",
+        max_entries: int | None = None,
+    ) -> RepoMap:
+        if refresh not in {"auto", "full"}:
+            raise ValueError("refresh must be 'auto' or 'full'")
+        if cache is not None and refresh == "auto" and _supports_incremental_cache(cache):
+            from .incremental import IncrementalRepoMapRefresher
+
+            refresher = IncrementalRepoMapRefresher(
+                self._root,
+                include=self._include,
+                exclude=self._exclude,
+                max_file_bytes=self._max_file_bytes,
+                backend_version=self._backend_version,
+                parsed=self.parsed,
+            )
+            repo_map, stats = await refresher.refresh(cache, max_entries=max_entries)
+            self.last_stats = dict(stats)
+            return repo_map
+        return await self._build_full(cache=cache)
+
+    async def build_with_cache(
+        self,
+        *,
+        cache: SymbolCachePort | None = None,
+        refresh: str = "auto",
+        max_entries: int | None = None,
+    ) -> tuple[RepoMap, dict[str, int]]:
+        """Build and return the map plus per-refresh cache/parse stats."""
+
+        repo_map = await self.build(cache=cache, refresh=refresh, max_entries=max_entries)
+        return repo_map, dict(self.last_stats)
+
+    async def _build_full(self, *, cache: SymbolCachePort | None) -> RepoMap:
         files: list[FileEntry] = []
-        for dirpath, dirnames, filenames in os.walk(self._root):
-            current = Path(dirpath)
-            relative_dir = current.relative_to(self._root)
-            dirnames[:] = sorted(name for name in dirnames if not self._excluded_directory(relative_dir / name))
-            for name in sorted(filenames):
-                candidate = current / name
-                if candidate.is_symlink() or not candidate.is_file():
-                    continue
-                relative = (relative_dir / name).as_posix()
-                if not any(matches(relative, pattern) for pattern in self._include):
-                    continue
-                if any(matches(relative, pattern) for pattern in self._exclude):
-                    continue
-                try:
-                    size = candidate.stat().st_size
-                except OSError:
-                    continue
-                if size > self._max_file_bytes:
-                    continue
-                try:
-                    raw = candidate.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
-                    continue
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
-                digest = hashlib.sha256(raw).hexdigest()
-                cached = await cache.get(relative, digest) if cache is not None else None
-                if cached is not None and cached.path == relative:
-                    files.append(cached)
-                    continue
-                entry = _parse_file(relative, text, raw[:_BINARY_PROBE_BYTES])
-                self.parsed.append(relative)
-                if cache is not None:
-                    await cache.put(relative, digest, entry)
-                files.append(entry)
+        parsed_before = len(self.parsed)
+        for relative, text, digest, head in _scan_target_files(
+            self._root,
+            self._include,
+            self._exclude,
+            self._max_file_bytes,
+        ):
+            cached = await cache.get(relative, digest) if cache is not None else None
+            if cached is not None and cached.path == relative:
+                files.append(cached)
+                continue
+            entry = _parse_file(relative, text, head)
+            self.parsed.append(relative)
+            if cache is not None:
+                await cache.put(relative, digest, entry)
+            files.append(entry)
+        self.last_stats = {
+            "hits": 0,
+            "misses": 0,
+            "parsed": max(0, len(self.parsed) - parsed_before),
+            "deleted": 0,
+            "evicted": 0,
+            "reused": 0,
+            "entries": len(files),
+        }
         return RepoMap(root=self._root, files=tuple(sorted(files, key=lambda entry: entry.path)))
 
-    def _excluded_directory(self, relative: Path) -> bool:
-        text = relative.as_posix()
-        for pattern in self._exclude:
-            if pattern in {".git", "**/.git"} and text == ".git":
+
+def _supports_incremental_cache(cache: Any) -> bool:
+    return all(
+        callable(getattr(cache, name, None))
+        for name in ("list_entries", "delete", "get", "put", "stats", "configure_key")
+    )
+
+
+def _excluded_directory(relative: Path, exclude: Sequence[str]) -> bool:
+    text = relative.as_posix()
+    for pattern in exclude:
+        if pattern in {".git", "**/.git"} and text == ".git":
+            return True
+        if pattern.endswith("/**"):
+            base = pattern[:-3]
+            if matches(text, base) or matches(f"{text}/__dir__", pattern):
                 return True
-            if pattern.endswith("/**"):
-                base = pattern[:-3]
-                if matches(text, base) or matches(f"{text}/__dir__", pattern):
-                    return True
-        return False
+    return False
+
+
+def _scan_target_files(
+    root: Path,
+    include: Sequence[str],
+    exclude: Sequence[str],
+    max_file_bytes: int,
+) -> list[tuple[str, str, str, bytes]]:
+    """Walk target files with the exact full-builder skip and hash rules."""
+
+    results: list[tuple[str, str, str, bytes]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        relative_dir = current.relative_to(root)
+        dirnames[:] = sorted(name for name in dirnames if not _excluded_directory(relative_dir / name, exclude))
+        for name in sorted(filenames):
+            candidate = current / name
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            relative = (relative_dir / name).as_posix()
+            if not any(matches(relative, pattern) for pattern in include):
+                continue
+            if any(matches(relative, pattern) for pattern in exclude):
+                continue
+            try:
+                size = candidate.stat().st_size
+            except OSError:
+                continue
+            if size > max_file_bytes:
+                continue
+            try:
+                raw = candidate.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:_BINARY_PROBE_BYTES]:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            results.append((relative, text, digest, raw[:_BINARY_PROBE_BYTES]))
+    return results
 
 
 def _parse_file(path: str, text: str, head: bytes) -> FileEntry:
