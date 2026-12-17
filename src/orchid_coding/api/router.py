@@ -28,7 +28,7 @@ from ..facade import CodingFacadeError
 from ..run.events import RUN_QUEUED, TERMINAL_EVENT_TYPES
 from ..run.pause import CodingApprovalDecision
 from ..run.task import CodingTaskSpec
-from ..security.redaction import redact_value
+from ..security.redaction import redact_secrets, redact_value
 
 __all__ = [
     "CodingDecisionBody",
@@ -39,6 +39,7 @@ __all__ = [
 ]
 
 _DEFAULT_DIFF_CAP = 200_000
+_DEFAULT_REPORT_CAP = 200_000
 _DEFAULT_EVENT_POLL = 0.25
 _DEFAULT_EVENT_HEARTBEAT = 15.0
 _EVENT_PAGE_SIZE = 200
@@ -735,6 +736,46 @@ def build_router(config: Any, get_auth: Callable[..., Any]) -> APIRouter:
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
             cap = _DEFAULT_DIFF_CAP
         return PlainTextResponse(str(diff)[:cap], media_type="text/plain")
+
+    @router.get("/runs/{run_id}/report")
+    async def get_report(
+        run_id: str,
+        auth: Any = Depends(auth_dependency),  # noqa: B008
+        response_format: str = Query(default="json", alias="format"),
+    ) -> Any:
+        await ensure_durable_run(run_id, auth)
+        chosen = response_format.strip().lower()
+        if chosen not in {"json", "md"}:
+            raise HTTPException(status_code=422, detail="format must be 'json' or 'md'")
+        try:
+            report = await facade.report(run_id)
+        except CodingFacadeError as exc:
+            if exc.code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if exc.code in {"run_not_found", "approval_not_found"}:
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            if exc.code in {"report_signing_key_missing", "report_signing_key_invalid"}:
+                raise HTTPException(status_code=503, detail="report signing key is unavailable") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code == "facade_closed":
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if code == "run_not_found":
+                raise HTTPException(status_code=404, detail="coding run not found") from exc
+            raise HTTPException(status_code=500, detail=f"report generation failed: {exc}") from exc
+        if chosen == "md":
+            raw_cap = config_value("max_report_chars", "report_max_chars")
+            cap = (
+                raw_cap
+                if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0
+                else _DEFAULT_REPORT_CAP
+            )
+            text = redact_secrets(str(report.markdown))[0][:cap]
+            return PlainTextResponse(text, media_type="text/markdown")
+        raw_summary = getattr(report, "summary", None)
+        payload = dict(raw_summary) if isinstance(raw_summary, Mapping) else json.loads(report.to_json())
+        return redact_value(payload)
 
     @router.post("/runs/{run_id}/approve")
     async def decide_run(

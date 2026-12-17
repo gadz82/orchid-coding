@@ -34,7 +34,15 @@ from orchid_coding.config.schema import (
 from orchid_coding.edit.ir import SymbolEdit
 from orchid_coding.facade import CodingFacadeError, OrchidCodingAgent
 from orchid_coding.quota import QuotaBudgetCounter, QuotaLedger
-from orchid_coding.report import RunCounters, RunReport
+from orchid_coding.report import (
+    HMACReportSigner,
+    ReportIntegrityVerifier,
+    RunCounters,
+    RunReport,
+    StaticSigningKeyProvider,
+    compute_report_integrity,
+    render_markdown_with_integrity,
+)
 from orchid_coding.run.pause import CodingApprovalDecision, CodingApprovalRequest
 from orchid_coding.run.session import CodingRunResult
 from orchid_coding.run.task import CodingTaskSpec, RunTask, TaskOutcome
@@ -56,14 +64,18 @@ def make_report(**overrides: Any) -> RunReport:
         "diff": {"text": DIFF, "truncated": False},
         "counters": RunCounters().as_dict(),
     }
+    body = "# Coding run run-1\n\n## Tasks\n\n## Diff\n\n```diff\n" + DIFF + "```\n"
+    integrity = compute_report_integrity(run_id="run-1", markdown_body=body, summary=summary)
+    summary["integrity"] = dict(integrity)
     values: dict[str, Any] = {
         "run_id": "run-1",
         "generated_at": "2026-12-10T10:00:00+00:00",
-        "markdown": "# Coding run run-1\n\n## Tasks\n\n## Diff\n\n```diff\n" + DIFF + "```\n",
+        "markdown": render_markdown_with_integrity(body, integrity),
         "summary": summary,
         "counters": RunCounters(),
         "redactions": 0,
         "diff_truncated": False,
+        "integrity": integrity,
     }
     values.update(overrides)
     return RunReport(**values)
@@ -572,11 +584,17 @@ def test_report_markdown_and_json(runner: CliRunner, cli_app: Any, fake_facade: 
     assert "## Tasks" in markdown.output
     assert "## Diff" in markdown.output
 
+    assert "<!-- orchid-coding:integrity:begin -->" in markdown.output
+    assert "<!-- orchid-coding:integrity:end -->" in markdown.output
+
     machine = runner.invoke(cli_app, ["report", "run-1", "--output", "json"])
     assert machine.exit_code == 0
     payload = json.loads(machine.output)
     assert payload["run"]["id"] == "run-1"
     assert payload["diff"]["text"] == DIFF
+    assert payload["integrity"]["version"] == "orchid-coding-report-v1"
+    assert payload["integrity"]["signed"] is False
+    assert len(payload["integrity"]["content_sha256"]) == 64
     assert fake_facade.calls == ["report", "report"]
 
 
@@ -587,6 +605,142 @@ def test_report_missing_run_exits_five(runner: CliRunner, cli_app: Any, fake_fac
 
     assert result.exit_code == 5
     assert "run_not_found" in result.output
+
+
+SECRET_REPORT_KEY = "cli-report-signing-key-0123456789"
+
+
+def _write_verification_report(
+    tmp_path: Path,
+    *,
+    name: str = "run-1.md",
+    signed: bool = True,
+    key: str = SECRET_REPORT_KEY,
+) -> tuple[Path, dict[str, Any]]:
+    body = "# Coding run run-1\n\n- Status: completed\n"
+    summary: dict[str, Any] = {"run": {"id": "run-1"}}
+    signer = HMACReportSigner(StaticSigningKeyProvider(key)) if signed else None
+    integrity = compute_report_integrity(run_id="run-1", markdown_body=body, summary=summary, signer=signer)
+    summary["integrity"] = dict(integrity)
+    path = tmp_path / name
+    path.write_text(render_markdown_with_integrity(body, integrity), encoding="utf-8")
+    sidecar = path.with_name(f"{path.stem}.sig.json")
+    if signed:
+        sidecar.write_text(json.dumps(integrity, sort_keys=True), encoding="utf-8")
+    elif sidecar.exists():
+        sidecar.unlink()
+    return path, integrity
+
+
+def test_verify_unsigned_report_exits_zero_plain_and_json(runner: CliRunner, tmp_path: Path) -> None:
+    path, integrity = _write_verification_report(tmp_path, signed=False)
+
+    human = runner.invoke(build_app(), ["verify", str(path)])
+    assert human.exit_code == 0
+    assert "valid unsigned report" in human.output
+    assert integrity["content_sha256"][:12] in human.output or "run-1" in human.output
+
+    machine = runner.invoke(build_app(), ["verify", str(path), "--json"])
+    assert machine.exit_code == 0
+    payload = json.loads(machine.output)
+    assert payload["valid"] is True
+    assert payload["signed"] is False
+    assert payload["run_id"] == "run-1"
+    assert payload["version"] == "orchid-coding-report-v1"
+    assert payload["integrity"] == integrity
+    assert SECRET_REPORT_KEY not in machine.output
+
+
+def test_verify_signed_report_with_key_file_key_env_and_key_id(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, integrity = _write_verification_report(tmp_path, signed=True)
+    key_file = tmp_path / "report.key"
+    key_file.write_text(SECRET_REPORT_KEY, encoding="utf-8")
+
+    by_file = runner.invoke(build_app(), ["verify", str(path), "--key-file", str(key_file), "--json"])
+    assert by_file.exit_code == 0
+    payload = json.loads(by_file.output)
+    assert payload["valid"] is True
+    assert payload["signed"] is True
+    assert payload["integrity"]["signature_algorithm"] == "hmac-sha256"
+    assert payload["integrity"]["key_id"] == integrity["key_id"]
+    assert SECRET_REPORT_KEY not in by_file.output
+    assert SECRET_REPORT_KEY not in path.read_text(encoding="utf-8")
+
+    monkeypatch.setenv("CUSTOM_REPORT_KEY", SECRET_REPORT_KEY)
+    by_env = runner.invoke(build_app(), ["verify", str(path), "--key-env", "CUSTOM_REPORT_KEY"])
+    assert by_env.exit_code == 0
+    assert "valid signed report" in by_env.output
+    assert "key_id=" in by_env.output
+    assert SECRET_REPORT_KEY not in by_env.output
+
+    with_key_id = runner.invoke(
+        build_app(),
+        ["verify", str(path), "--key-file", str(key_file), "--key-id", str(integrity["key_id"]), "--json"],
+    )
+    assert with_key_id.exit_code == 0
+    wrong_key_id = runner.invoke(
+        build_app(),
+        ["verify", str(path), "--key-file", str(key_file), "--key-id", "someone-else", "--json"],
+    )
+    assert wrong_key_id.exit_code == 3
+    wrong_payload = json.loads(wrong_key_id.output)
+    assert wrong_payload["valid"] is False
+    assert wrong_payload["code"] == "report_signature_invalid"
+
+
+def test_verify_reports_failure_codes_and_exit_statuses(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, _integrity = _write_verification_report(tmp_path, signed=True)
+    key_file = tmp_path / "report.key"
+    key_file.write_text(SECRET_REPORT_KEY, encoding="utf-8")
+
+    tampered = tmp_path / "tampered.md"
+    tampered.write_text(
+        path.read_text(encoding="utf-8").replace("Status: completed", "Status: failed"), encoding="utf-8"
+    )
+    path.with_name("tampered.sig.json").write_text(
+        path.with_name("run-1.sig.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    tampered_result = runner.invoke(build_app(), ["verify", str(tampered), "--key-file", str(key_file), "--json"])
+    assert tampered_result.exit_code == 3
+    tampered_payload = json.loads(tampered_result.output)
+    assert (tampered_payload["valid"], tampered_payload["code"]) == (False, "report_integrity_invalid")
+
+    wrong_key = tmp_path / "wrong.key"
+    wrong_key.write_text("another-signing-key", encoding="utf-8")
+    wrong_key_result = runner.invoke(build_app(), ["verify", str(path), "--key-file", str(wrong_key), "--json"])
+    assert wrong_key_result.exit_code == 3
+    assert json.loads(wrong_key_result.output)["code"] == "report_signature_invalid"
+
+    monkeypatch.delenv("ORCHID_CODING_REPORT_SIGNING_KEY", raising=False)
+    missing_key = runner.invoke(build_app(), ["verify", str(path), "--json"])
+    assert missing_key.exit_code == 2
+    missing_key_payload = json.loads(missing_key.output)
+    assert missing_key_payload["code"] == "report_signing_key_missing"
+    assert SECRET_REPORT_KEY not in missing_key.output
+
+    empty_key = tmp_path / "empty.key"
+    empty_key.write_text("   \n", encoding="utf-8")
+    invalid_key = runner.invoke(build_app(), ["verify", str(path), "--key-file", str(empty_key), "--json"])
+    assert invalid_key.exit_code == 2
+    assert json.loads(invalid_key.output)["code"] == "report_signing_key_invalid"
+
+    path.with_name("run-1.sig.json").unlink()
+    missing_sidecar = runner.invoke(build_app(), ["verify", str(path), "--key-file", str(key_file), "--json"])
+    assert missing_sidecar.exit_code == 3
+    assert json.loads(missing_sidecar.output)["code"] == "report_signature_invalid"
+
+    missing_file = runner.invoke(build_app(), ["verify", str(tmp_path / "absent.md"), "--json"])
+    assert missing_file.exit_code == 5
+    missing_file_payload = json.loads(missing_file.output)
+    assert missing_file_payload["error"] == "report_not_found"
+
+    bad_env = runner.invoke(build_app(), ["verify", str(path), "--key-env", "BAD-NAME", "--json"])
+    assert bad_env.exit_code == 2
+    assert json.loads(bad_env.output)["error"] == "config_invalid"
 
 
 # ── CLI: read-only surfaces ───────────────────────────────────
@@ -1384,6 +1538,112 @@ async def test_resume_after_a_pause_builds_a_fresh_sandbox_and_orchestrator(
     assert [orchestrator.disposed for orchestrator in FakeOrchestrator.instances] == [1, 1]
     assert FakeGit.instances[0].loaded == [paused.run_id]
     await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_facade_report_integrity_and_verify_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ORCHID_CODING_REPORT_SIGNING_KEY", raising=False)
+    facade = _make_facade(tmp_path, monkeypatch)
+    await facade._ensure_open()
+    await _seed_run(facade.store, "run-report")
+
+    report = await facade.report("run-report")
+    assert report.integrity["signed"] is False
+    assert report.summary["integrity"] == report.integrity
+    assert "<!-- orchid-coding:integrity:begin -->" in report.markdown
+
+    result = await facade._write_report(make_result(run_id="run-report"))
+    assert result.report_path is not None and result.report_path.is_file()
+    verified = await facade.verify_report(result.report_path)
+    assert verified.valid is True
+    assert verified.signed is False
+    verified_by_id = await facade.verify_report("run-report")
+    assert verified_by_id.valid is True
+    assert verified_by_id.integrity["run_id"] == "run-report"
+    assert verified_by_id.integrity["version"] == "orchid-coding-report-v1"
+    assert ReportIntegrityVerifier().verify_markdown(report.markdown).valid is True
+
+    with pytest.raises(CodingFacadeError) as missing:
+        await facade.verify_report(tmp_path / "absent.md")
+    assert missing.value.code == "report_not_found"
+    assert missing.value.exit_code == 5
+    with pytest.raises(CodingFacadeError) as missing_run:
+        await facade.verify_report("missing-run")
+    assert missing_run.value.code == "run_not_found"
+
+    result.report_path.write_text(
+        result.report_path.read_text(encoding="utf-8").replace("Fix the parser", "Tampered goal"),
+        encoding="utf-8",
+    )
+    tampered = await facade.verify_report(result.report_path)
+    assert (tampered.valid, tampered.code) == (False, "report_integrity_invalid")
+
+
+@pytest.mark.asyncio
+async def test_facade_signed_report_uses_key_file_and_verify_rejects_missing_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "facade-report-signing-key"
+    config = _write_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "  report:\n    integrity:\n      sign: true\n      key_file: report.key\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "report.key").write_text(key, encoding="utf-8")
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    facade = OrchidCodingAgent.from_config_path(config)
+    _OPEN_FACADES.append(facade)
+    await facade._ensure_open()
+    await _seed_run(facade.store, "run-signed")
+
+    report = await facade.report("run-signed")
+    assert report.integrity["signed"] is True
+    assert report.integrity["signature_algorithm"] == "hmac-sha256"
+    assert key not in report.markdown
+    assert key not in report.to_json()
+
+    result = await facade._write_report(make_result(run_id="run-signed"))
+    assert result.report_path is not None
+    sidecar = result.report_path.with_name("run-signed.sig.json")
+    assert sidecar.is_file()
+    assert key not in sidecar.read_text(encoding="utf-8")
+    verified = await facade.verify_report("run-signed")
+    assert verified.valid is True and verified.signed is True
+    assert verified.integrity == json.loads(sidecar.read_text(encoding="utf-8"))
+
+    sidecar.unlink()
+    missing_sidecar = await facade.verify_report("run-signed")
+    assert (missing_sidecar.valid, missing_sidecar.code) == (False, "report_signature_invalid")
+
+
+@pytest.mark.asyncio
+async def test_facade_signed_report_missing_key_fails_closed_with_typed_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("MISSING_REPORT_SIGNING_KEY", raising=False)
+    config = _write_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "  report:\n    integrity:\n      sign: true\n      key_env: MISSING_REPORT_SIGNING_KEY\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+    facade = OrchidCodingAgent.from_config_path(config)
+    _OPEN_FACADES.append(facade)
+    await facade._ensure_open()
+    await _seed_run(facade.store, "run-nokey")
+
+    with pytest.raises(CodingFacadeError) as report_error:
+        await facade.report("run-nokey")
+    assert report_error.value.code == "report_signing_key_missing"
+    assert report_error.value.exit_code == 2
+
+    result = await facade._write_report(make_result(run_id="run-nokey"))
+    assert result.report_path is None
+    assert "report_signing_key_missing" in (result.detail or "")
+    assert not (facade._reports_directory() / "run-nokey.md").exists()
+    assert not (facade._reports_directory() / "run-nokey.sig.json").exists()
 
 
 @pytest.mark.asyncio

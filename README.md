@@ -182,6 +182,7 @@ orchid coding status RUN_ID
 orchid coding show RUN_ID --diff
 orchid coding report RUN_ID
 orchid coding report RUN_ID --output json
+orchid coding verify ~/.orchid/coding/reports/RUN_ID.md --json
 orchid coding approve RUN_ID --decision approve
 orchid coding reject RUN_ID --feedback "use the existing helper"
 orchid coding approve RUN_ID --decision edit --edits corrected-edits.json
@@ -209,6 +210,15 @@ memory lifecycle (`proposed`, `merged`, `conflicted`, `promoted`, `rejected`, `s
 framework-initiated-call gauge (expected `0`), plus a separate Reviews section carrying reviewer
 model, decision, rationale and retry count.
 
+Every report also carries a canonical `orchid-coding-report-v1` SHA-256 integrity footer (and
+`integrity` object in the JSON summary); `coding.report.integrity` can opt into HMAC-SHA256
+signing with an operator key file or environment variable, writing a detached
+`<run_id>.sig.json` sidecar. `orchid coding verify PATH [--json] [--key-file PATH] [--key-env NAME]
+[--key-id ID]` verifies unsigned digests or signed reports (exit 0 valid, 3 tampered/wrong key or
+signature, 2 missing/invalid key, 5 missing file), and `GET /coding/runs/{run_id}/report`
+serves the tenant-scoped summary or `?format=md`. Canonicalization, key handling/rotation and
+failure codes are in [`docs/report-integrity.md`](docs/report-integrity.md).
+
 `orchid coding feedback` sends typed steering to an active asynchronous run without starting a
 second run: live in-process runs receive it at the current task's next role turn, while a CLI
 process can reach a run in another process through the durable store (fresh heartbeat + polling).
@@ -219,8 +229,8 @@ blank feedback is `feedback_invalid` (exit 2).
 
 Human CLI/REPL output uses a semantic theme with non-colour cues (status/risk labels and symbols,
 diff prefixes, explicit approval kind/summary/edits/diff) and no new runtime dependency. Every
-human-output command (`run`, `watch`, `status`, `show`, `report`, `approve`, `reject`, `abort`,
-`feedback`, `map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color
+human-output command (`run`, `watch`, `status`, `show`, `report`, `verify`, `approve`, `reject`,
+`abort`, `feedback`, `map`, `quota`, `memory`, `host-tools`, `interactive`) accepts `--color
 auto|always|never`:
 
 ```bash
@@ -366,7 +376,7 @@ through `extra_job_runners={"coding": ...}` and owns the signal transport.
 
 | Surface | Use it for |
 |---|---|
-| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
+| `OrchidCodingAgent` | In-process embedding and tests: `from_config_path`, `run`, `start`, `start_run_task`, `submit`, `submit_feedback`, `send_feedback`, `status`, `pending_approval`, `resume`, `abort`, `report`, `verify_report`, `propose_memory`, `proposals`, `decide_memory`, `plan_context_write`, `apply_context_write`, `start_mcp_server`, `close`. |
 | `orchid coding` | The Typer CLI over the same facade (including `feedback`), with stable exit codes and plain machine output. |
 | `orchid_coding.api:build_router` | Optional FastAPI router mounted by `orchid-api` plugin discovery with injected auth and tenant ownership. |
 | `orchid_ai.mcp` / `OrchidMCPServerConfig` | MCP HTTP/SSE (v0) plus additive declared stdio transport in the orchid library. |
@@ -382,6 +392,7 @@ builder from one validated configuration. It never imports the HTTP API or the C
 | Worktrees | `~/.orchid/coding/worktrees` (override with `coding.workspace.worktree_root`). |
 | Branch | `orchid-coding/<run_id>`; kept after a run. |
 | Report | `~/.orchid/coding/reports/<run_id>.md`; the path is recorded on the run. |
+| Report signature sidecar | `~/.orchid/coding/reports/<run_id>.sig.json` (mode `0600`), only when signing is enabled; no key material. |
 | Merge | Never automatic; the operator merges the branch. |
 
 ## Exit codes
@@ -390,10 +401,10 @@ builder from one validated configuration. It never imports the HTTP API or the C
 |---:|---|
 | 0 | Success. |
 | 1 | Internal error. |
-| 2 | Validation, configuration, reviewer not independent, invalid feedback or an unavailable async emitter. |
-| 3 | Failed/partial run, an approval/workspace conflict or feedback with no active channel. |
+| 2 | Validation, configuration, reviewer not independent, invalid feedback, unavailable async emitter or missing/invalid report signing key. |
+| 3 | Failed/partial run, an approval/workspace conflict, feedback with no active channel or invalid report digest/signature. |
 | 4 | Deadline exceeded. |
-| 5 | Run or approval not found. |
+| 5 | Run, approval or report not found. |
 
 A paused run (approval, call ceiling, sandbox or verifier timeout, spec gap) exits `0` because it is
 resumable; `status` and `report` name the pause point. Exit `3` is a terminal failed/partial run or
@@ -421,9 +432,17 @@ an approval/workspace conflict.
 - Code RAG retrieval rehashes the worktree file and excludes stale documents, cross-tenant rows and
   paths that leave the repository root.
 - The report redacts detected credentials before rendering and records that redaction occurred.
+- Report integrity is computed over the redacted canonical body/summary; signing keys are read
+  only through an injected provider, never written to reports/summaries/sidecars/logs/events and
+  never echoed in errors. HMAC-SHA256 is symmetric (the verifier holds the signing key).
 
 ## v1 compatibility and release notes
 
+- **Report integrity:** every new report adds a canonical `orchid-coding-report-v1` digest footer
+  and JSON `integrity` object; signing/HMAC sidecars are opt-in via `coding.report.integrity`
+  (default off). Pre-integrity reports remain readable and fail verification until regenerated;
+  existing report fields, CLI commands and configs without the block are unchanged. See
+  [`docs/report-integrity.md`](docs/report-integrity.md).
 - **Additive migrations:** v001 schema is preserved; v002 adds skill-activation/memory metadata
   columns, v003 adds `tenant_key` to `coding_runs` and v004 adds `coding_memory.tenant_key` plus
   its index. v0 rows load unchanged and no row is rewritten. `v0` YAML fixtures validate without
@@ -475,7 +494,7 @@ src/orchid_coding/
   run/         session, scheduler, orchestrator, pause manager
   bloom/       job runner, heartbeat and reconciliation
   agents/      roles, prompts and parsers
-  report/      audit report and counters
+  report/      audit report, counters and integrity digest/signing
   cli/         Typer app, REPL, semantic theme/render helpers and inline approvals
 ```
 

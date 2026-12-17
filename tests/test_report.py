@@ -10,7 +10,14 @@ from typing import Any
 
 import pytest
 
-from orchid_coding.report import ReportBuilder, ReportError
+from orchid_coding.report import (
+    INTEGRITY_BEGIN,
+    INTEGRITY_END,
+    ReportBuilder,
+    ReportError,
+    ReportIntegrityVerifier,
+    extract_integrity,
+)
 from orchid_coding.store.base import (
     CodingApproval,
     CodingContextManifest,
@@ -300,6 +307,12 @@ async def test_the_report_carries_the_audit_answers() -> None:
     assert TASK_ID in report.markdown
     assert "included [src/parser.py:parse]; dropped []" in report.markdown
     assert "1 file changed, +1 -1" in report.markdown
+    assert INTEGRITY_BEGIN in report.markdown and INTEGRITY_END in report.markdown
+    assert report.summary["integrity"] == report.integrity
+    assert report.integrity["version"] == "orchid-coding-report-v1"
+    assert report.integrity["signed"] is False
+    assert extract_integrity(report.markdown) == report.integrity
+    assert ReportIntegrityVerifier().verify_markdown(report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -369,6 +382,11 @@ async def test_the_json_summary_is_machine_readable() -> None:
     assert summary["decisions"][0]["fallback"] is True
     assert summary["counters"]["edits"]["applied"] == 2
     assert summary["diff"]["truncated"] is False
+    assert summary["integrity"]["version"] == "orchid-coding-report-v1"
+    assert summary["integrity"]["run_id"] == RUN_ID
+    assert summary["integrity"]["signed"] is False
+    assert len(summary["integrity"]["content_sha256"]) == 64
+    assert ReportIntegrityVerifier().verify_summary(summary, markdown=report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -396,6 +414,10 @@ async def test_secret_material_is_redacted_and_counted() -> None:
     assert report.redactions >= 2
     assert "redaction operation(s)" in report.markdown
     assert report.summary["redactions"] == report.redactions
+    assert secret not in json.dumps(dict(report.integrity))
+    # Integrity is computed over the redacted canonical body/summary.
+    assert ReportIntegrityVerifier().verify_markdown(report.markdown).valid is True
+    assert ReportIntegrityVerifier().verify_summary(report.summary, markdown=report.markdown).valid is True
 
 
 @pytest.mark.asyncio
@@ -430,6 +452,8 @@ async def test_write_creates_the_file_and_records_the_path(tmp_path: Path) -> No
     assert path == tmp_path / "reports" / f"{RUN_ID}.md"
     assert path.read_text(encoding="utf-8") == expected.markdown
     assert store.updates == [(RUN_ID, expected.generated_at, {"report_path": str(path)})]
+    assert not (tmp_path / "reports" / f"{RUN_ID}.sig.json").exists()
+    assert ReportIntegrityVerifier().verify_file(path).valid is True
 
 
 @pytest.mark.asyncio
@@ -462,6 +486,8 @@ async def test_the_same_inputs_render_the_same_markdown() -> None:
 
     assert first.markdown == second.markdown
     assert first.to_json() == second.to_json()
+    assert first.integrity == second.integrity
+    assert first.integrity["content_sha256"] == second.integrity["content_sha256"]
 
 
 @pytest.mark.asyncio

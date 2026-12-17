@@ -19,6 +19,7 @@ import contextlib
 import inspect
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +33,13 @@ from ..edit.ir import SymbolAnchor, SymbolEdit
 from ..facade import OrchidCodingAgent, exit_code_for
 from ..host.policy import HostToolPolicy
 from ..quota.ledger import QuotaLedger
+from ..report import (
+    EnvSigningKeyProvider,
+    FileOrEnvSigningKeyProvider,
+    FileSigningKeyProvider,
+    ReportIntegrityVerifier,
+    VerificationResult,
+)
 from ..run.pause import CodingApprovalDecision
 from ..run.session import CodingRunResult
 from ..run.task import CodingTaskSpec
@@ -63,6 +71,7 @@ ColorOption = Annotated[str, typer.Option("--color", help=COLOR_HELP)]
 OptionalColorOption = Annotated[str | None, typer.Option("--color", help=COLOR_HELP)]
 FacadeFactory = Callable[[str | None, Path | None], Any]
 ReplFactory = Callable[..., Any]
+_REPORT_KEY_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _load_cli_config(config: str | None, repository: Path | None) -> LoadedCodingConfig:
@@ -681,6 +690,110 @@ def build_app(
                 typer.echo(render_markdown(report.markdown, mode=effective_mode))
 
         _execute(factory, config, None, action, json_output=json_output, color_mode=effective_mode)
+
+    @app.command("verify")
+    def verify_command(
+        ctx: typer.Context,
+        path: Annotated[Path, typer.Argument(help="Report file (.md or .json) to verify.")],
+        json_output: Annotated[bool, typer.Option("--json", help="Print plain JSON.")] = False,
+        key_file: Annotated[
+            Path | None,
+            typer.Option("--key-file", help="Signing key file for signed reports (wins over --key-env)."),
+        ] = None,
+        key_env: Annotated[
+            str | None,
+            typer.Option("--key-env", help="Environment variable holding the signing key."),
+        ] = None,
+        key_id: Annotated[
+            str | None,
+            typer.Option("--key-id", help="Expected signing key id/fingerprint."),
+        ] = None,
+        color: OptionalColorOption = None,
+    ) -> None:
+        """Verify a report digest and optional HMAC-SHA256 signature.
+
+        Examples:
+          orchid coding verify ~/.orchid/coding/reports/run-1.md
+          orchid coding verify run-1.md --key-file signing.key --json
+        """
+
+        color_mode = _resolve_cli_color(_effective_color(color, ctx), read_only, json_output=json_output)
+        if key_env is not None and _REPORT_KEY_ENV.fullmatch(key_env.strip()) is None:
+            _fail(
+                "config_invalid",
+                "--key-env must be an environment identifier (A-Za-z0-9_)",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+        if key_id is not None and not key_id.strip():
+            _fail("config_invalid", "--key-id must be non-blank", json_output=json_output, color_mode=color_mode)
+        if not path.exists():
+            _fail(
+                "report_not_found",
+                f"report file {path} was not found",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+        if not path.is_file():
+            _fail(
+                "report_not_found",
+                f"report path {path} is not a file",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+        environment = _source_value(read_only.env)
+        provider: Any
+        if key_file is not None:
+            provider = FileSigningKeyProvider(key_file)
+        elif key_env is not None:
+            provider = EnvSigningKeyProvider(key_env.strip(), environ=environment)
+        else:
+            provider = FileOrEnvSigningKeyProvider(environ=environment)
+        verifier = ReportIntegrityVerifier()
+        try:
+            result = verifier.verify_file(path, key_provider=provider, key_id=key_id)
+        except FileNotFoundError:
+            _fail(
+                "report_not_found",
+                f"report file {path} was not found",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+            raise AssertionError("unreachable") from None
+        except UnicodeDecodeError:
+            result = VerificationResult(
+                valid=False,
+                signed=False,
+                code="report_integrity_invalid",
+                detail="report file is not valid UTF-8",
+            )
+        except OSError as exc:
+            _fail(
+                "report_not_found",
+                f"cannot read report file {path}: {exc}",
+                json_output=json_output,
+                color_mode=color_mode,
+            )
+            raise AssertionError("unreachable") from None
+        if json_output:
+            typer.echo(json.dumps(result.to_dict(), sort_keys=True))
+        elif result.valid:
+            kind = "signed" if result.signed else "unsigned"
+            key = ""
+            if result.signed and result.integrity.get("key_id"):
+                key = f", key_id={result.integrity.get('key_id')}"
+            typer.echo(render_success(f"valid {kind} report: {result.run_id} ({result.version}{key})", mode=color_mode))
+        else:
+            typer.echo(
+                render_error(
+                    result.code or "report_integrity_invalid",
+                    result.detail or "report verification failed",
+                    mode=color_mode,
+                ),
+                err=True,
+            )
+        if not result.valid:
+            raise typer.Exit(code=exit_code_for(result.code))
 
     @app.command("map")
     def map_command(

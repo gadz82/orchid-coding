@@ -41,6 +41,8 @@ __all__ = [
     "QuotaModelConfig",
     "QuotaRole",
     "RagConfig",
+    "ReportConfig",
+    "ReportIntegrityConfig",
     "ReviewConfig",
     "ReviewPoolConfig",
     "ReviewRisk",
@@ -318,6 +320,37 @@ class ReviewConfig(StrictModel):
     mode: Literal["off", "always", "risky", "sample"] = "always"
     risky_min_risk: ReviewRisk = "medium"
     pool: ReviewPoolConfig | None = None
+
+
+class ReportIntegrityConfig(StrictModel):
+    """Optional report signing policy; unsigned reports always carry a digest."""
+
+    sign: bool = False
+    key_file: Path | None = None
+    key_env: str = "ORCHID_CODING_REPORT_SIGNING_KEY"
+    key_id: str | None = None
+
+    @field_validator("key_env")
+    @classmethod
+    def _key_env_is_identifier(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip() or not _ENV_NAME.fullmatch(value.strip()):
+            raise ValueError("report.integrity.key_env must be an environment identifier (A-Za-z0-9_)")
+        return value.strip()
+
+    @field_validator("key_id")
+    @classmethod
+    def _key_id_is_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("report.integrity.key_id must be omitted or non-blank")
+        return value.strip()
+
+
+class ReportConfig(StrictModel):
+    """Report integrity/signing configuration."""
+
+    integrity: ReportIntegrityConfig = Field(default_factory=ReportIntegrityConfig)
 
 
 class CacheConfig(StrictModel):
@@ -619,6 +652,7 @@ class CodingConfig(StrictModel):
     compat: CompatConfig = Field(default_factory=CompatConfig)
     memory: MemoryConfig | None = None
     rag: RagConfig = Field(default_factory=RagConfig)
+    report: ReportConfig = Field(default_factory=ReportConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     mcp_servers: list[McpServerConfig] = Field(default_factory=list)
 
