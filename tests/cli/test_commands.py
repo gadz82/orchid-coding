@@ -638,7 +638,7 @@ def test_verify_unsigned_report_exits_zero_plain_and_json(runner: CliRunner, tmp
     human = runner.invoke(build_app(), ["verify", str(path)])
     assert human.exit_code == 0
     assert "valid unsigned report" in human.output
-    assert integrity["content_sha256"][:12] in human.output or "run-1" in human.output
+    assert "run-1" in human.output
 
     machine = runner.invoke(build_app(), ["verify", str(path), "--json"])
     assert machine.exit_code == 0
@@ -677,7 +677,7 @@ def test_verify_signed_report_with_key_file_key_env_and_key_id(
 
     with_key_id = runner.invoke(
         build_app(),
-        ["verify", str(path), "--key-file", str(key_file), "--key-id", str(integrity["key_id"]), "--json"],
+        ["verify", str(path), "--key-file", str(key_file), "--key-id", f"  {integrity['key_id']} ", "--json"],
     )
     assert with_key_id.exit_code == 0
     wrong_key_id = runner.invoke(
@@ -741,6 +741,44 @@ def test_verify_reports_failure_codes_and_exit_statuses(
     bad_env = runner.invoke(build_app(), ["verify", str(path), "--key-env", "BAD-NAME", "--json"])
     assert bad_env.exit_code == 2
     assert json.loads(bad_env.output)["error"] == "config_invalid"
+
+
+def test_verify_signed_json_summary_embedded_signature_and_invalid_utf8(runner: CliRunner, tmp_path: Path) -> None:
+    key_file = tmp_path / "report.key"
+    key_file.write_text(SECRET_REPORT_KEY, encoding="utf-8")
+    body = "# Coding run run-1\n\n- Status: completed\n"
+    summary: dict[str, Any] = {"run": {"id": "run-1"}, "counts": {"edits": 0}}
+    integrity = compute_report_integrity(
+        run_id="run-1",
+        markdown_body=body,
+        summary=summary,
+        signer=HMACReportSigner(StaticSigningKeyProvider(SECRET_REPORT_KEY)),
+    )
+    summary["integrity"] = dict(integrity)
+    summary_path = tmp_path / "summary.json"
+    summary_path.write_text(json.dumps(summary, sort_keys=True), encoding="utf-8")
+    stale_sidecar = tmp_path / "summary.sig.json"
+    stale_sidecar.write_text('{"stale": true}\n', encoding="utf-8")
+
+    summary_result = runner.invoke(build_app(), ["verify", str(summary_path), "--key-file", str(key_file), "--json"])
+    assert summary_result.exit_code == 0
+    payload = json.loads(summary_result.output)
+    assert payload["valid"] is True and payload["signed"] is True
+    assert payload["integrity"] == integrity
+    assert SECRET_REPORT_KEY not in summary_result.output
+
+    markdown_path, _ = _write_verification_report(tmp_path, name="utf.md", signed=True)
+    sidecar = tmp_path / "utf.sig.json"
+    sidecar.write_bytes(b"\xff\xfe\x00\x80")
+    invalid_sidecar = runner.invoke(build_app(), ["verify", str(markdown_path), "--key-file", str(key_file), "--json"])
+    assert invalid_sidecar.exit_code == 3
+    assert json.loads(invalid_sidecar.output)["code"] == "report_signature_invalid"
+
+    invalid_main = tmp_path / "invalid.md"
+    invalid_main.write_bytes(b"\xff\xfe\x00")
+    invalid_file = runner.invoke(build_app(), ["verify", str(invalid_main), "--json"])
+    assert invalid_file.exit_code == 3
+    assert json.loads(invalid_file.output)["code"] == "report_integrity_invalid"
 
 
 # ── CLI: read-only surfaces ───────────────────────────────────
@@ -1581,8 +1619,9 @@ async def test_facade_report_integrity_and_verify_report(tmp_path: Path, monkeyp
 
 @pytest.mark.asyncio
 async def test_facade_signed_report_uses_key_file_and_verify_rejects_missing_sidecar(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("DEBUG")
     key = "facade-report-signing-key"
     config = _write_config(tmp_path)
     config.write_text(
@@ -1611,10 +1650,70 @@ async def test_facade_signed_report_uses_key_file_and_verify_rejects_missing_sid
     verified = await facade.verify_report("run-signed")
     assert verified.valid is True and verified.signed is True
     assert verified.integrity == json.loads(sidecar.read_text(encoding="utf-8"))
+    assert key not in caplog.text
+    assert key not in (result.detail or "")
+    events = await facade.store.list_run_events("run-signed")
+    assert key not in str(events)
+    stored_run = await facade.store.get_run("run-signed")
+    assert stored_run is not None and key not in str(stored_run)
 
     sidecar.unlink()
     missing_sidecar = await facade.verify_report("run-signed")
     assert (missing_sidecar.valid, missing_sidecar.code) == (False, "report_signature_invalid")
+
+
+@pytest.mark.asyncio
+async def test_facade_verify_report_uses_injected_key_provider_signer_and_verifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "injected-report-signing-key"
+    config = _write_config(tmp_path)
+    config.write_text(
+        config.read_text(encoding="utf-8") + "  report:\n    integrity:\n      sign: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(facade_module, "WorkspaceGit", FakeGit)
+
+    class RecordingVerifier(ReportIntegrityVerifier):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def verify_file(self, *args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            return super().verify_file(*args, **kwargs)
+
+    verifier = RecordingVerifier()
+    facade = OrchidCodingAgent.from_config_path(
+        config,
+        report_key_provider=StaticSigningKeyProvider(key),
+        report_verifier=verifier,
+    )
+    _OPEN_FACADES.append(facade)
+    await facade._ensure_open()
+    await _seed_run(facade.store, "run-injected")
+    report = await facade.report("run-injected")
+    assert report.integrity["signed"] is True
+    result = await facade._write_report(make_result(run_id="run-injected"))
+    assert result.report_path is not None
+    verified = await facade.verify_report("run-injected")
+    assert verified.valid is True and verified.signed is True
+    assert verifier.calls == 1
+    assert key not in result.report_path.read_text(encoding="utf-8")
+
+    signer_facade = OrchidCodingAgent.from_config_path(
+        config,
+        store=OrchidSQLiteCodingStore(tmp_path / "signer.db"),
+        report_signer=HMACReportSigner(StaticSigningKeyProvider(key)),
+    )
+    _OPEN_FACADES.append(signer_facade)
+    await signer_facade._ensure_open()
+    await _seed_run(signer_facade.store, "run-signer")
+    signer_report = await signer_facade.report("run-signer")
+    assert signer_report.integrity["signed"] is True
+    signer_result = await signer_facade._write_report(make_result(run_id="run-signer"))
+    assert signer_result.report_path is not None
+    signer_verified = await signer_facade.verify_report("run-signer")
+    assert signer_verified.valid is True and signer_verified.signed is True
 
 
 @pytest.mark.asyncio

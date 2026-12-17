@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -538,8 +539,119 @@ def test_verifier_rejects_wrong_key_wrong_key_id_missing_sidecar_and_missing_key
     ).code == ("report_integrity_invalid")
 
 
+def test_verifier_accepts_signed_summary_via_embedded_signature_and_optional_sidecar() -> None:
+    verifier = ReportIntegrityVerifier()
+    integrity = _signed_integrity()
+    summary = json.loads(json.dumps({**GOLDEN_SUMMARY, "integrity": integrity}))
+
+    embedded = verifier.verify_summary(summary, key_provider=StaticSigningKeyProvider(KEY))
+    assert embedded.valid is True and embedded.signed is True
+    assert embedded.integrity == integrity
+    wrong_key = verifier.verify_summary(summary, key_provider=StaticSigningKeyProvider(b"wrong-key"))
+    assert (wrong_key.valid, wrong_key.code) == (False, "report_signature_invalid")
+    missing_key = verifier.verify_summary(summary)
+    assert (missing_key.valid, missing_key.code) == (False, "report_signing_key_missing")
+
+    matching = verifier.verify_summary(summary, key_provider=StaticSigningKeyProvider(KEY), signature_sidecar=integrity)
+    assert matching.valid is True
+    mismatched = verifier.verify_summary(
+        summary,
+        key_provider=StaticSigningKeyProvider(KEY),
+        signature_sidecar={**integrity, "key_id": "other"},
+    )
+    assert (mismatched.valid, mismatched.code) == (False, "report_signature_invalid")
+
+    tampered = json.loads(json.dumps(summary))
+    tampered["integrity"]["signature"] = "0" * 64
+    tampered_result = verifier.verify_summary(tampered, key_provider=StaticSigningKeyProvider(KEY))
+    assert (tampered_result.valid, tampered_result.code) == (False, "report_signature_invalid")
+
+
+@pytest.mark.asyncio
+async def test_signed_summary_exported_after_write_verifies_with_embedded_signature(tmp_path: Path) -> None:
+    builder = ReportBuilder(
+        clock=fixed_clock,
+        integrity_config=ReportIntegrityConfig(sign=True),
+        key_provider=StaticSigningKeyProvider(KEY),
+    )
+    store = make_store()
+    await builder.write(store, RUN_ID, directory=tmp_path)
+    sidecar_path = tmp_path / f"{RUN_ID}.sig.json"
+    assert sidecar_path.is_file()
+
+    later_builder = ReportBuilder(
+        clock=lambda: datetime(2026, 12, 10, 12, 5, tzinfo=UTC),
+        integrity_config=ReportIntegrityConfig(sign=True),
+        key_provider=StaticSigningKeyProvider(KEY),
+    )
+    exported = await later_builder.build(store, RUN_ID)
+    assert exported.integrity != json.loads(sidecar_path.read_text(encoding="utf-8"))
+    summary_path = tmp_path / f"{RUN_ID}.json"
+    summary_path.write_text(exported.to_json(), encoding="utf-8")
+
+    verifier = ReportIntegrityVerifier()
+    assert verifier.verify_file(summary_path, key_provider=StaticSigningKeyProvider(KEY)).valid is True
+    # The markdown sidecar describes a different report and fails as an explicit cross-check.
+    mismatch = verifier.verify_file(summary_path, key_provider=StaticSigningKeyProvider(KEY), sidecar_path=sidecar_path)
+    assert (mismatch.valid, mismatch.code) == (False, "report_signature_invalid")
+    matching_sidecar = tmp_path / "export.sig.json"
+    matching_sidecar.write_text(json.dumps(exported.integrity, sort_keys=True), encoding="utf-8")
+    assert (
+        verifier.verify_file(
+            summary_path, key_provider=StaticSigningKeyProvider(KEY), sidecar_path=matching_sidecar
+        ).valid
+        is True
+    )
+    missing_sidecar = verifier.verify_file(
+        summary_path,
+        key_provider=StaticSigningKeyProvider(KEY),
+        sidecar_path=tmp_path / "missing.sig.json",
+    )
+    assert (missing_sidecar.valid, missing_sidecar.code) == (False, "report_signature_invalid")
+
+
+def test_verifier_rejects_invalid_utf8_sidecar_and_main_report(tmp_path: Path) -> None:
+    path = tmp_path / "run-1.md"
+    _write_report(path, signed=True)
+    sidecar = tmp_path / "run-1.sig.json"
+    sidecar.write_bytes(b"\xff\xfe\x00\x80")
+    markdown = path.read_text(encoding="utf-8")
+    verifier = ReportIntegrityVerifier()
+
+    file_result = verifier.verify_file(path, key_provider=StaticSigningKeyProvider(KEY))
+    assert (file_result.valid, file_result.code) == (False, "report_signature_invalid")
+    markdown_result = verifier.verify_markdown(
+        markdown, key_provider=StaticSigningKeyProvider(KEY), signature_sidecar=sidecar
+    )
+    assert (markdown_result.valid, markdown_result.code) == (False, "report_signature_invalid")
+
+    invalid_main = tmp_path / "invalid.md"
+    invalid_main.write_bytes(b"\xff\xfe\x00")
+    invalid_result = verifier.verify_file(invalid_main)
+    assert (invalid_result.valid, invalid_result.code) == (False, "report_integrity_invalid")
+
+
+@pytest.mark.asyncio
+async def test_signing_key_never_leaks_to_logs_store_or_artifacts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    builder = ReportBuilder(
+        clock=fixed_clock,
+        integrity_config=ReportIntegrityConfig(sign=True),
+        key_provider=StaticSigningKeyProvider(KEY),
+    )
+    store = make_store()
+    path = await builder.write(store, RUN_ID, directory=tmp_path)
+    sidecar = tmp_path / f"{RUN_ID}.sig.json"
+    assert KEY_TEXT not in caplog.text
+    assert KEY_TEXT not in str(store.run)
+    assert KEY_TEXT not in str(store.updates)
+    for artifact in (path, sidecar):
+        assert KEY_TEXT not in artifact.read_text(encoding="utf-8")
+
+
 def test_verifier_reports_invalid_key_provider_and_serializes_result_without_key() -> None:
-    empty = Path("/nonexistent")
     provider = StaticSigningKeyProvider(KEY)
     integrity = _signed_integrity()
     markdown = render_markdown_with_integrity(GOLDEN_BODY, integrity)
@@ -560,7 +672,6 @@ def test_verifier_reports_invalid_key_provider_and_serializes_result_without_key
     )
     assert (invalid.valid, invalid.code) == (False, "report_signing_key_invalid")
     assert KEY_TEXT not in json.dumps(invalid.to_dict())
-    del empty
 
 
 def test_verifier_rejects_tampered_signature_and_algorithm() -> None:

@@ -750,8 +750,9 @@ def build_app(
         else:
             provider = FileOrEnvSigningKeyProvider(environ=environment)
         verifier = ReportIntegrityVerifier()
+        expected_key_id = key_id.strip() if key_id is not None else None
         try:
-            result = verifier.verify_file(path, key_provider=provider, key_id=key_id)
+            result = verifier.verify_file(path, key_provider=provider, key_id=expected_key_id)
         except FileNotFoundError:
             _fail(
                 "report_not_found",

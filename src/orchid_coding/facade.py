@@ -356,6 +356,7 @@ class OrchidCodingAgent:
         reviewer_pool: ReviewerPool | None = None,
         report_signer: Any | None = None,
         report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> None:
         self._config = config
         self._roles = roles
@@ -378,7 +379,9 @@ class OrchidCodingAgent:
         self._ledger: QuotaLedger | None = quota_policy.ledger(self._store) if quota_policy is not None else None
         self._warnings = tuple(warnings)
         self._reports_dir_override = Path(reports_dir).expanduser() if reports_dir is not None else None
+        self._report_signer = report_signer
         self._report_key_provider = report_key_provider
+        self._report_verifier = report_verifier or ReportIntegrityVerifier()
         self._report_builder = ReportBuilder(
             integrity_config=config.report.integrity,
             signer=report_signer,
@@ -431,6 +434,9 @@ class OrchidCodingAgent:
         memory_evaluator: MemoryPromotionEvaluator | None = None,
         event_notifier: Any | None = None,
         event_recorder: Any | None = None,
+        report_signer: Any | None = None,
+        report_key_provider: Any | None = None,
+        report_verifier: Any | None = None,
     ) -> OrchidCodingAgent:
         """Load one validated configuration and compose the facade.
 
@@ -542,6 +548,9 @@ class OrchidCodingAgent:
             decision_models=decision_models,
             decision_agents_config=agents,
             reviewer_pool=reviewer_pool,
+            report_signer=report_signer,
+            report_key_provider=report_key_provider,
+            report_verifier=report_verifier,
         )
 
     @property
@@ -1341,12 +1350,16 @@ class OrchidCodingAgent:
                 provider = FileSigningKeyProvider(key_file)
             elif key_env is not None:
                 provider = EnvSigningKeyProvider(key_env)
+            elif self._report_key_provider is not None:
+                provider = self._report_key_provider
+            elif getattr(self._report_signer, "key_provider", None) is not None:
+                provider = self._report_signer.key_provider
             elif self._config.report.integrity.key_file is not None:
                 provider = FileSigningKeyProvider(self._config.report.integrity.key_file)
             else:
                 provider = EnvSigningKeyProvider(self._config.report.integrity.key_env)
         try:
-            return ReportIntegrityVerifier().verify_file(
+            return self._report_verifier.verify_file(
                 target,
                 key_provider=provider,
                 key_id=key_id,

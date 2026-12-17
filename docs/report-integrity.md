@@ -91,9 +91,10 @@ Key handling contract:
   `StaticSigningKeyProvider` (tests/embedders); `HMACReportSigner` and
   `ReportIntegrityVerifier` accept any provider with `load_key()`.
 - Keys are trimmed of leading/trailing whitespace (a trailing newline in a key file is fine) and
-  must be non-empty bytes. Missing key material raises `ReportIntegrityError` with
-  `report_signing_key_missing`; empty, unreadable, directory or non-bytes material raises
-  `report_signing_key_invalid`.
+  must be non-empty bytes. Missing key material (no provider, a missing key file, or an unset/blank
+  environment variable) raises `ReportIntegrityError` with `report_signing_key_missing`; an existing
+  empty or whitespace-only file, an unreadable file/directory, or a non-bytes provider result
+  raises `report_signing_key_invalid`.
 - Key bytes never appear in reports, summaries, sidecars, error messages, reprs, logs or events.
   Error messages may name the configured file path or environment variable, never its value.
 - Fingerprints (`key_id`) identify a key for operators; they are not secret but do not replace
@@ -108,6 +109,8 @@ temporary file plus replace, with mode `0600`:
 - `<run_id>.sig.json` is written only when signed. It is the canonical JSON object containing the
   same fields as the footer/integrity object (manifest hashes, `signed`, `signature_algorithm`,
   `key_id`, `signature`) and no key material. Rewriting an unsigned report removes a stale sidecar.
+  The sidecar is the detached signature required when verifying the Markdown report; JSON summaries
+  returned by `report --output json` embed the same signed integrity object and verify on their own.
 - A failure while loading the key/build/signing happens before any file is written or the run row is
   updated. During a run, `_write_report` keeps the completed run result and records
   `report write failed: <typed code>: ...` in the result detail instead of claiming a signed report.
@@ -121,8 +124,13 @@ reports, the sidecar signature:
   summary=None)` -> `VerificationResult`.
 - `verify_summary(summary, *, key_provider=None, signature_sidecar=None, expected_key_id=None,
   markdown=None)` -> `VerificationResult`. Supplying `markdown` also checks `content_sha256`.
-- `verify_file(path, ...)` detects `.json` summary files vs Markdown, and reads the sidecar next to
-  the file (`<stem>.sig.json`) unless `sidecar_path` is given.
+- `verify_file(path, ...)` detects `.json` summary files vs Markdown. Markdown reports read the
+  sidecar next to the file (`<stem>.sig.json`) unless `sidecar_path` is given. Signed JSON summaries
+  verify using the embedded `integrity` signature; an explicit `sidecar_path` is an optional
+  cross-check (a missing/mismatched explicit sidecar fails with `report_signature_invalid`).
+  Default sidecar discovery is not applied to JSON summaries, so exporting a summary next to an
+  existing Markdown sidecar does not break verification. Invalid UTF-8 in a sidecar yields
+  `report_signature_invalid`; invalid UTF-8 in the report file yields `report_integrity_invalid`.
 
 `VerificationResult` is a frozen dataclass with `valid`, `signed`, `run_id`, `version`, `integrity`,
 `code`, `detail` and `to_dict()`. Stable failure codes:
@@ -135,13 +143,18 @@ reports, the sidecar signature:
 | `report_signature_invalid` | Missing/mismatched sidecar, wrong key or signature, wrong `expected_key_id`, unexpected signature on an unsigned report, or unsupported signature algorithm. | 3 |
 | `report_not_found` | Verify target file does not exist (CLI/facade path). | 5 |
 
-Unsigned reports verify by digest with no key configured. A signed report needs its sidecar and a
-key provider; `verify_markdown`/`verify_summary` callers pass the detached sidecar object or path.
-When verifying a copied JSON summary signed alongside a run, copy `<run_id>.sig.json` next to it
-(or pass `sidecar_path`). The facade exposes the same primitive as
-`await facade.verify_report(path_or_run_id, *, key_provider=None, key_file=None, key_env=None,
-key_id=None, sidecar_path=None)`: a path verifies that file; a run id verifies the recorded report
-path, defaulting to the configured signing key (or `key_file`/`key_env` overrides).
+Unsigned reports verify by digest with no key configured. Signed Markdown reports need their
+detached sidecar and a key provider; `verify_markdown` callers pass the sidecar object or path.
+Signed JSON summaries (`orchid coding report RUN_ID --output json` or `RunReport.summary`) contain
+the signed `integrity` object and verify with the key alone; `signature_sidecar` is an optional
+cross-check when supplied. A summary regenerated later (different `generated_at`) therefore
+verifies with `orchid coding verify summary.json --key-file ...` without copying the Markdown
+sidecar; if you do supply a sidecar it must match that summary's integrity fields. The facade
+exposes the same primitive as `await facade.verify_report(path_or_run_id, *, key_provider=None,
+key_file=None, key_env=None, key_id=None, sidecar_path=None)`: a path verifies that file; a run id
+verifies the recorded report path. Default keys follow explicit overrides, then an injected
+`report_key_provider`/`report_signer` provider, then configured `key_file`/`key_env`; a
+`report_verifier` can also be injected on the facade.
 
 ### CLI
 
@@ -150,6 +163,8 @@ orchid coding verify ~/.orchid/coding/reports/run-1.md
 orchid coding verify ~/.orchid/coding/reports/run-1.md --key-file ~/.orchid/keys/report.key --json
 orchid coding verify run-1.md --key-env ORCHID_CODING_REPORT_SIGNING_KEY
 orchid coding verify run-1.md --key-file report.key --key-id 0b3e29bafaeae94a --json
+orchid coding report run-1 --output json > summary.json
+orchid coding verify summary.json --key-file report.key --json   # embedded signature, no sidecar needed
 ```
 
 Exit codes: `0` valid (signed or unsigned), `3` invalid/tampered report or wrong key/signature/key
@@ -174,7 +189,10 @@ contracts are unchanged.
 
 - **HMAC is symmetric:** verifying a signature requires the same shared key used to sign; anyone
   who can verify can also forge. This matches the chosen stdlib-only design; it authenticates
-  origin/integrity for operators holding the key, not public third parties.
+  origin/integrity for operators holding the key, not public third parties. The HMAC covers the
+  canonical manifest (`version`, `run_id`, content/summary hashes); `key_id` is operator metadata
+  for key selection and is not itself authenticated. An unsigned report is valid by digest; there
+  is no forced-signed verification mode, so strip-to-unsigned is not prevented by the digest alone.
 - **Rotation:** `key_id` records which key version produced a signature (default fingerprint). The
   report stores only one signature/key id; there is no multi-signature/key ring. To rotate, write
   new reports with the new key and keep the old key available to verify old reports. Losing a key
@@ -184,6 +202,8 @@ contracts are unchanged.
   `orchid-coding`.
 - **Deferred scope:** public-key Ed25519 signing, external timestamping and event-stream hash
   chains are not part of this design (ADR-055; `Q-V2-09` option C, `Q-V2-12` option A).
+- **API cap:** the capped `?format=md` HTTP response may truncate the footer; use the original
+  file or the JSON summary for digest/signature verification.
 - **Migration:** reports written before integrity existed have no footer and fail verification with
   `report_integrity_invalid`; they remain readable as Markdown and regenerating the report with
   `orchid coding report` adds the footer/digest. Unsigned reports remain valid and require no

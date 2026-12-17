@@ -267,6 +267,10 @@ class HMACReportSigner:
         self._provider = key_provider
         self._key_id = key_id
 
+    @property
+    def key_provider(self) -> Any:
+        return self._provider
+
     def sign_manifest(self, manifest: Mapping[str, Any] | str) -> tuple[str, str]:
         key = load_signing_key(self._provider)
         payload = manifest if isinstance(manifest, str) else manifest_json(manifest)
@@ -451,6 +455,7 @@ class ReportIntegrityVerifier:
         key_provider: Any = None,
         signature_sidecar: Any = None,
         expected_key_id: str | None = None,
+        require_sidecar: bool = True,
     ) -> VerificationResult:
         try:
             _validate_integrity_shape(integrity)
@@ -479,22 +484,24 @@ class ReportIntegrityVerifier:
         except ReportIntegrityError as exc:
             return self._failure(exc.code, str(exc), value)
         if signature_sidecar is None:
-            return self._failure("report_signature_invalid", "signature sidecar is missing", value)
-        if isinstance(signature_sidecar, (str, Path)):
-            try:
-                raw_sidecar = Path(signature_sidecar).read_text(encoding="utf-8")
-                sidecar = json.loads(raw_sidecar)
-            except (OSError, json.JSONDecodeError):
-                return self._failure(
-                    "report_signature_invalid", "signature sidecar is unreadable or invalid JSON", value
-                )
+            if require_sidecar:
+                return self._failure("report_signature_invalid", "signature sidecar is missing", value)
         else:
-            sidecar = signature_sidecar
-        if not isinstance(sidecar, Mapping):
-            return self._failure("report_signature_invalid", "signature sidecar is not an object", value)
-        for key in _REQUIRED_INTEGRITY:
-            if key not in sidecar or sidecar.get(key) != value.get(key):
-                return self._failure("report_signature_invalid", f"signature sidecar mismatch for {key}", value)
+            if isinstance(signature_sidecar, (str, Path)):
+                try:
+                    raw_sidecar = Path(signature_sidecar).read_bytes().decode("utf-8")
+                    sidecar = json.loads(raw_sidecar)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    return self._failure(
+                        "report_signature_invalid", "signature sidecar is unreadable or invalid JSON", value
+                    )
+            else:
+                sidecar = signature_sidecar
+            if not isinstance(sidecar, Mapping):
+                return self._failure("report_signature_invalid", "signature sidecar is not an object", value)
+            for key in _REQUIRED_INTEGRITY:
+                if key not in sidecar or sidecar.get(key) != value.get(key):
+                    return self._failure("report_signature_invalid", f"signature sidecar mismatch for {key}", value)
         if expected_key_id is not None and str(value.get("key_id")) != expected_key_id:
             return self._failure("report_signature_invalid", "signature key_id does not match expected key_id", value)
         expected_signature = hmac.new(signing_key, encoded_manifest.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -556,6 +563,7 @@ class ReportIntegrityVerifier:
             key_provider=key_provider,
             signature_sidecar=signature_sidecar,
             expected_key_id=expected_key_id,
+            require_sidecar=False,
         )
 
     def verify_file(
@@ -576,7 +584,11 @@ class ReportIntegrityVerifier:
         elif provider is None and key_env is not None:
             provider = EnvSigningKeyProvider(key_env, environ=environ)
         raw = target.read_bytes()
-        text = raw.decode("utf-8")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return self._failure("report_integrity_invalid", "report file is not valid UTF-8")
+        explicit_sidecar = Path(sidecar_path).expanduser() if sidecar_path is not None else None
         if target.suffix.lower() == ".json":
             try:
                 payload = json.loads(text)
@@ -584,11 +596,16 @@ class ReportIntegrityVerifier:
                 return self._failure("report_integrity_invalid", "report JSON is invalid")
             if not isinstance(payload, Mapping):
                 return self._failure("report_integrity_invalid", "report JSON is not an object")
-            sidecar = self._read_sidecar(sidecar_path if sidecar_path is not None else self._default_sidecar(target))
+            sidecar: Any = None
+            if explicit_sidecar is not None:
+                if not explicit_sidecar.exists():
+                    return self._failure("report_signature_invalid", "signature sidecar is missing")
+                sidecar = self._read_sidecar(explicit_sidecar)
             return self.verify_summary(
                 payload, key_provider=provider, signature_sidecar=sidecar, expected_key_id=key_id
             )
-        sidecar = self._read_sidecar(sidecar_path if sidecar_path is not None else self._default_sidecar(target))
+        sidecar_file = explicit_sidecar if explicit_sidecar is not None else self._default_sidecar(target)
+        sidecar = self._read_sidecar(sidecar_file)
         return self.verify_markdown(
             text,
             key_provider=provider,
@@ -609,6 +626,7 @@ class ReportIntegrityVerifier:
         if path is None or not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            payload = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return {"__invalid__": True}
+        return payload
