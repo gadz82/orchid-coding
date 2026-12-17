@@ -36,6 +36,7 @@ FORBIDDEN_PROVIDER_PACKAGES = {
     "openai",
     "vertexai",
 }
+VARIABLE_DYNAMIC_IMPORT_ALLOWLIST = {"edit/tree_sitter_editor.py"}
 V2_STDLIB_ONLY_MODULES = (
     "report/integrity.py",
     "cli/theme.py",
@@ -145,7 +146,7 @@ def _resolve_from_targets(
     if level == 0:
         if module is None:
             return [alias for alias in aliases]
-        return [module]
+        return [module, *(f"{module}.{alias}" for alias in aliases)]
     package = list(module_parts[:-1])
     drop = level - 1
     base_parts = (
@@ -157,25 +158,26 @@ def _resolve_from_targets(
     return [f"{base}.{alias}" if base else alias for alias in aliases]
 
 
-def _resolved_imports(path: Path) -> Iterator[str]:
-    """Yield absolute module targets, resolving relative imports and alias imports."""
-
-    module_parts = list(path.resolve().relative_to(PACKAGE_ROOT.parent).with_suffix("").parts)
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _resolved_imports_from_tree(tree: ast.AST, module_parts: Sequence[str]) -> Iterator[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield alias.name
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                yield from _resolve_from_targets(
-                    module_parts,
-                    node.level,
-                    node.module,
-                    tuple(alias.name for alias in node.names),
-                )
-            elif node.module:
-                yield node.module
+            yield from _resolve_from_targets(
+                module_parts,
+                node.level,
+                node.module,
+                tuple(alias.name for alias in node.names),
+            )
+
+
+def _resolved_imports(path: Path) -> Iterator[str]:
+    """Yield absolute module targets, resolving relative imports and alias imports."""
+
+    module_parts = list(path.resolve().relative_to(PACKAGE_ROOT.parent).with_suffix("").parts)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    yield from _resolved_imports_from_tree(tree, module_parts)
 
 
 def _dynamic_import_calls(path: Path) -> Iterator[tuple[str | None, bool]]:
@@ -229,7 +231,6 @@ def _is_provider_module(module: str) -> bool:
 
 def test_provider_and_vendor_ai_packages_are_never_imported() -> None:
     offenders: list[str] = []
-    variable_dynamic_allowlist = {"edit/tree_sitter_editor.py"}
     for path in _source_files():
         relative = path.relative_to(PACKAGE_ROOT).as_posix()
         for module in _resolved_imports(path):
@@ -237,7 +238,7 @@ def test_provider_and_vendor_ai_packages_are_never_imported() -> None:
                 offenders.append(f"{relative} imports provider {module}")
         for target, is_variable in _dynamic_import_calls(path):
             if is_variable:
-                if relative not in variable_dynamic_allowlist:
+                if relative not in VARIABLE_DYNAMIC_IMPORT_ALLOWLIST:
                     offenders.append(f"{relative} dynamically imports an uninspected variable module")
                 continue
             assert target is not None
@@ -256,11 +257,17 @@ def test_fastapi_and_starlette_are_confined_to_the_api_adapter() -> None:
     offenders: list[str] = []
     for path in _source_files():
         relative = path.relative_to(PACKAGE_ROOT)
-        for module, is_relative in _imports(path):
-            if is_relative:
-                continue
+        for module in _resolved_imports(path):
             if module.split(".")[0] in {"fastapi", "starlette"} and relative.parts[0] != "api":
                 offenders.append(f"{relative.as_posix()} imports {module}")
+        for target, is_variable in _dynamic_import_calls(path):
+            if is_variable:
+                if relative.as_posix() not in VARIABLE_DYNAMIC_IMPORT_ALLOWLIST:
+                    offenders.append(f"{relative.as_posix()} dynamically imports an uninspected variable module")
+                continue
+            assert target is not None
+            if target.split(".")[0] in {"fastapi", "starlette"} and relative.parts[0] != "api":
+                offenders.append(f"{relative.as_posix()} dynamically imports {target}")
 
     assert offenders == []
 
@@ -275,14 +282,35 @@ def test_api_and_cli_never_import_each_other() -> None:
         for module in _resolved_imports(path):
             if module == f"orchid_coding.{other}" or module.startswith(f"orchid_coding.{other}."):
                 offenders.append(f"{relative.as_posix()} imports {module}")
+        for target, is_variable in _dynamic_import_calls(path):
+            if is_variable:
+                offenders.append(f"{relative.as_posix()} dynamically imports an uninspected variable module")
+                continue
+            assert target is not None
+            if target == f"orchid_coding.{other}" or target.startswith(f"orchid_coding.{other}."):
+                offenders.append(f"{relative.as_posix()} dynamically imports {target}")
 
     assert offenders == []
 
 
-def test_relative_import_resolution_catches_from_package_alias_bypasses() -> None:
+def test_relative_and_absolute_import_resolution_catches_package_alias_bypasses() -> None:
     assert _resolve_from_targets(["orchid_coding", "api", "router"], 2, None, ("cli",)) == ["orchid_coding.cli"]
     assert _resolve_from_targets(["orchid_coding", "cli", "app"], 2, None, ("api",)) == ["orchid_coding.api"]
     assert _resolve_from_targets(["orchid_coding", "api", "router"], 1, "cli", ("app",)) == ["orchid_coding.api.cli"]
+    assert _resolve_from_targets(["orchid_coding", "api", "router"], 0, "orchid_coding", ("cli",)) == [
+        "orchid_coding",
+        "orchid_coding.cli",
+    ]
+    assert _resolve_from_targets(["orchid_coding", "cli", "app"], 0, "orchid_coding", ("api",)) == [
+        "orchid_coding",
+        "orchid_coding.api",
+    ]
+    tree = ast.parse("from orchid_coding import cli\nfrom .. import api\n")
+    assert list(_resolved_imports_from_tree(tree, ["orchid_coding", "cli", "app"])) == [
+        "orchid_coding",
+        "orchid_coding.cli",
+        "orchid_coding.api",
+    ]
 
 
 def test_package_import_does_not_load_optional_or_provider_modules(tmp_path: Path) -> None:
